@@ -1,0 +1,17 @@
+[package]
+name = "bench-compare"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+matrix = { path = ".." }
+faer = "0.24"
+nalgebra = "0.34"
+ndarray = { version = "0.17", features = ["matrixmultiply-threading"] }
+glam = "0.30"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

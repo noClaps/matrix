@@ -68,26 +68,13 @@ fn main() -> matrix::Result<()> {
 
 ## Benchmarks
 
-Measured on **Apple M2 (`aarch64`, 8 threads)** with `cargo run --release --example bench` (zero external dependencies):
+Full benchmark results — including head-to-head comparisons against `faer`, `ndarray`, `nalgebra`, and `glam`, standalone GFLOP/s numbers, and the safe vs. `unsafe` ablation table — live in **[BENCHES.md](BENCHES.md)**.
 
-| Operation                                    |   Latency |                  Throughput |
-| -------------------------------------------- | --------: | --------------------------: |
-| `f32` GEMM `512×512`                         |  0.911 ms |          **294.63 GFLOP/s** |
-| `f32` GEMM `1024×1024`                       |  5.468 ms |          **392.75 GFLOP/s** |
-| `f32` GEMM `2048×2048`                       | 39.959 ms |          **429.94 GFLOP/s** |
-| `f64` GEMM `128×128`                         |  0.033 ms |          **127.10 GFLOP/s** |
-| `f64` GEMM `512×512`                         |  1.315 ms |          **204.15 GFLOP/s** |
-| `f64` GEMM `1024×1024`                       | 10.125 ms |          **212.10 GFLOP/s** |
-| `f64` GEMM `A.t() * B` `512×512` (zero-copy) |  1.323 ms |          **202.87 GFLOP/s** |
-| `i32` GEMM `512×512`                         |  0.649 ms |          **413.56 GFLOP/s** |
-| `Complex<f64>` GEMM `256×256`                |  2.770 ms |           **48.46 GFLOP/s** |
-| `SMatrix<f64, 4, 4>` × 1,000,000             |  9.039 ms |           **14.16 GFLOP/s** |
-| `f64` Kronecker `(64×64) ⊗ (64×64) → 4096²`  |  3.327 ms | **5.04 GFLOP/s** (~40 GB/s) |
-| Blocked Cholesky `512×512` (`f64`)           |  3.750 ms |           **11.93 GFLOP/s** |
-| Blocked LU `512×512` (`f64`)                 |  6.926 ms |           **12.92 GFLOP/s** |
-| Householder QR `512×512` (`f64`)             | 18.113 ms |            **9.88 GFLOP/s** |
-| Symmetric Eigen `256×256` (`f64`)            | 34.499 ms |                           — |
-| SVD (Golub-Kahan) `256×256` (`f64`)          | 62.630 ms |                           — |
+Highlights on **Apple M2 (`aarch64`, 8 threads, `--release`)**:
+- **`f32` GEMM (`2048×2048`)**: **455.8 GFLOP/s** (faster than `faer` 426.2, `ndarray` 334.7, and `nalgebra` 327.3 GFLOP/s)
+- **`f64` GEMM (`1024×1024`)**: **219.3 GFLOP/s** (faster than `faer` 199.7, `ndarray` 161.4, and `nalgebra` 159.4 GFLOP/s)
+- **`i32` GEMM (`512×512`)**: **413.6 GFLOP/s**
+- **Stack `SMatrix<f64, 4, 4>`**: **14.2 GFLOP/s** (ties `glam::DMat4` and `nalgebra::Matrix4`)
 
 ## Safety Philosophy (`unsafe` Ablation)
 
