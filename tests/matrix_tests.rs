@@ -1,3 +1,10 @@
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::many_single_char_names
+)]
+
 use std::ops::{Add, AddAssign, Mul, MulAssign, Sub, SubAssign};
 
 use matrix::{
@@ -12,7 +19,10 @@ impl Lcg {
         Self(seed)
     }
     fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         self.0
     }
     fn next_f64(&mut self) -> f64 {
@@ -91,30 +101,48 @@ impl Mod97 {
 }
 impl Add for Mod97 {
     type Output = Self;
-    fn add(self, rhs: Self) -> Self { Self::new(self.0 + rhs.0) }
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.0 + rhs.0)
+    }
 }
 impl AddAssign for Mod97 {
-    fn add_assign(&mut self, rhs: Self) { *self = *self + rhs; }
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
 }
 impl Sub for Mod97 {
     type Output = Self;
-    fn sub(self, rhs: Self) -> Self { Self::new(self.0 - rhs.0) }
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.0 - rhs.0)
+    }
 }
 impl SubAssign for Mod97 {
-    fn sub_assign(&mut self, rhs: Self) { *self = *self - rhs; }
+    fn sub_assign(&mut self, rhs: Self) {
+        *self = *self - rhs;
+    }
 }
 impl Mul for Mod97 {
     type Output = Self;
-    fn mul(self, rhs: Self) -> Self { Self::new(self.0 * rhs.0) }
+    fn mul(self, rhs: Self) -> Self {
+        Self::new(self.0 * rhs.0)
+    }
 }
 impl MulAssign for Mod97 {
-    fn mul_assign(&mut self, rhs: Self) { *self = *self * rhs; }
+    fn mul_assign(&mut self, rhs: Self) {
+        *self = *self * rhs;
+    }
 }
 impl Scalar for Mod97 {}
 impl Ring for Mod97 {
-    fn zero() -> Self { Mod97(0) }
-    fn one() -> Self { Mod97(1) }
-    fn is_zero(&self) -> bool { self.0 == 0 }
+    fn zero() -> Self {
+        Mod97(0)
+    }
+    fn one() -> Self {
+        Mod97(1)
+    }
+    fn is_zero(&self) -> bool {
+        self.0 == 0
+    }
 }
 
 #[test]
@@ -130,7 +158,7 @@ fn test_custom_ring_mod97() {
     let y = Matrix::from_fn(3, 2, |r, c| Mod97::new((r * 2 + c + 3) as i32));
     let k = x.kron(&y);
     assert_eq!(k.shape(), (6, 6));
-    assert_eq!(k[(1 * 3 + 2, 2 * 2 + 1)], x[(1, 2)] * y[(2, 1)]);
+    assert_eq!(k[(3 + 2, 2 * 2 + 1)], x[(1, 2)] * y[(2, 1)]);
 }
 
 // ============================================================================
@@ -226,11 +254,7 @@ fn test_complex_matmul_and_lu() {
         &[Complex::new(0.0, 2.0), Complex::new(3.0, 1.0)],
     ])
     .unwrap();
-    let b = Matrix::from_rows(&[
-        &[Complex::new(1.0f64, 2.0)],
-        &[Complex::new(-1.0, 3.0)],
-    ])
-    .unwrap();
+    let b = Matrix::from_rows(&[&[Complex::new(1.0f64, 2.0)], &[Complex::new(-1.0, 3.0)]]).unwrap();
 
     let lu = a.lu().unwrap();
     let x = lu.solve(&b).unwrap();
@@ -298,7 +322,10 @@ fn test_broadcasting_and_reductions() {
 
     assert_eq!(m.sum_axis(Axis::Rows).as_slice(), &[5.0, 7.0, 9.0]);
     assert_eq!(m.sum_axis(Axis::Cols).as_slice(), &[6.0, 15.0]);
-    assert_eq!(m.mean_axis(Axis::Rows).unwrap().as_slice(), &[2.5, 3.5, 4.5]);
+    assert_eq!(
+        m.mean_axis(Axis::Rows).unwrap().as_slice(),
+        &[2.5, 3.5, 4.5]
+    );
     assert_eq!(m.min_axis(Axis::Cols).unwrap().as_slice(), &[1.0, 4.0]);
     assert_eq!(m.max_axis(Axis::Cols).unwrap().as_slice(), &[3.0, 6.0]);
     assert_eq!(m.argmax_axis(Axis::Cols).unwrap(), vec![2, 2]);
@@ -370,7 +397,7 @@ fn test_lu_blocked_and_singular() {
         let lu = Lu::decompose(&a).unwrap();
         let x = lu.solve(&b).unwrap();
         let resid = a.matmul(&x).unwrap().try_sub(&b).unwrap().norm_max();
-        assert!(resid < 1e-11, "LU residual {} for n={}", resid, n);
+        assert!(resid < 1e-11, "LU residual {resid} for n={n}");
 
         // Verify PA = LU
         let l = lu.l();
@@ -449,7 +476,7 @@ fn test_qr_square_and_least_squares() {
         let x = qr.solve_least_squares(&b).unwrap();
         let resid = a.matmul(&x).unwrap().try_sub(&b).unwrap();
         let normal_err = matmul_views(a.t(), resid.as_view()).unwrap().norm_max();
-        assert!(normal_err < 1e-11, "QR normal eq error {}", normal_err);
+        assert!(normal_err < 1e-11, "QR normal eq error {normal_err}");
     }
 }
 
@@ -502,8 +529,16 @@ fn test_svd_tall_square_wide_and_rank_deficient() {
         }
 
         // U^T U = I_k, V^T V = I_k
-        assert_close_f64(&matmul_views(svd.u.t(), svd.u.as_view()).unwrap(), &Matrix::eye(k), 1e-11);
-        assert_close_f64(&matmul_views(svd.v.t(), svd.v.as_view()).unwrap(), &Matrix::eye(k), 1e-11);
+        assert_close_f64(
+            &matmul_views(svd.u.t(), svd.u.as_view()).unwrap(),
+            &Matrix::eye(k),
+            1e-11,
+        );
+        assert_close_f64(
+            &matmul_views(svd.v.t(), svd.v.as_view()).unwrap(),
+            &Matrix::eye(k),
+            1e-11,
+        );
 
         // Reconstruction: U * diag(s) * V^T = A
         let sigma = Matrix::from_diag(&svd.s);
@@ -513,7 +548,11 @@ fn test_svd_tall_square_wide_and_rank_deficient() {
         // Moore-Penrose pseudoinverse identity: A * A^+ * A = A and A^+ * A * A^+ = A^+
         let pinv = svd.pinv(None);
         assert_close_f64(&a.matmul(&pinv).unwrap().matmul(&a).unwrap(), &a, 1e-10);
-        assert_close_f64(&pinv.matmul(&a).unwrap().matmul(&pinv).unwrap(), &pinv, 1e-10);
+        assert_close_f64(
+            &pinv.matmul(&a).unwrap().matmul(&pinv).unwrap(),
+            &pinv,
+            1e-10,
+        );
     }
 
     // Rank-deficient matrix: rank 2 in 6×5
@@ -523,7 +562,11 @@ fn test_svd_tall_square_wide_and_rank_deficient() {
     let svd_r2 = rank2.svd().unwrap();
     assert_eq!(svd_r2.rank(None), 2);
     let pinv_r2 = svd_r2.pinv(None);
-    assert_close_f64(&rank2.matmul(&pinv_r2).unwrap().matmul(&rank2).unwrap(), &rank2, 1e-11);
+    assert_close_f64(
+        &rank2.matmul(&pinv_r2).unwrap().matmul(&rank2).unwrap(),
+        &rank2,
+        1e-11,
+    );
 }
 
 #[test]
@@ -559,7 +602,11 @@ fn test_edge_cases_and_f32_decompositions() {
         spd[(i, i)] += 25.0;
     }
     let chol = spd.cholesky().unwrap();
-    assert_close_f32(&matmul_views(chol.l().as_view(), chol.l().t()).unwrap(), &spd, 1e-4);
+    assert_close_f32(
+        &matmul_views(chol.l().as_view(), chol.l().t()).unwrap(),
+        &spd,
+        1e-4,
+    );
 
     let lu = spd.lu().unwrap();
     let inv = lu.inverse().unwrap();
@@ -570,7 +617,10 @@ fn test_edge_cases_and_f32_decompositions() {
 
     let eig = spd.symmetric_eigen().unwrap();
     let recon_e = matmul_views(
-        eig.eigenvectors.matmul(&Matrix::from_diag(&eig.eigenvalues)).unwrap().as_view(),
+        eig.eigenvectors
+            .matmul(&Matrix::from_diag(&eig.eigenvalues))
+            .unwrap()
+            .as_view(),
         eig.eigenvectors.t(),
     )
     .unwrap();

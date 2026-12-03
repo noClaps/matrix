@@ -3,12 +3,31 @@
 //! Tests each candidate `unsafe` optimization against the best-effort safe Rust
 //! implementation so we only keep `unsafe` where it provides a measurable speedup.
 
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
+
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::{
+    vaddq_f32, vaddq_f64, vaddq_s32, vaddvq_f32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vfmaq_f32,
+    vfmaq_laneq_f32, vfmaq_laneq_f64, vld1q_f32, vld1q_f64, vld1q_s32, vmlaq_laneq_s32, vst1q_f32,
+    vst1q_f64, vst1q_s32,
+};
 use std::hint::black_box;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+type PackFn<T> = fn(usize, usize, &[T], usize, &mut [T]);
+type MicroFn<T> = fn(usize, &[T], &[T], &mut [T], usize, usize, usize);
 
 // ============================================================================
 // Helper: timing harness
@@ -29,9 +48,9 @@ fn bench<F: FnMut()>(name: &str, iters: usize, flops: f64, mut f: F) -> Duration
     let ms = best.as_secs_f64() * 1e3;
     if flops > 0.0 {
         let gflops = flops / best.as_secs_f64() / 1e9;
-        println!("  {:<46} {:8.3} ms  ({:7.2} GFLOP/s)", name, ms, gflops);
+        println!("  {name:<46} {ms:8.3} ms  ({gflops:7.2} GFLOP/s)");
     } else {
-        println!("  {:<46} {:8.3} ms", name, ms);
+        println!("  {name:<46} {ms:8.3} ms");
     }
     best
 }
@@ -52,15 +71,15 @@ impl<T: Copy> AlignedBuf<T> {
         let size = len * std::mem::size_of::<T>();
         let align = 64.max(std::mem::align_of::<T>());
         let layout = Layout::from_size_align(size, align).unwrap();
-        let raw = unsafe { alloc_zeroed(layout) as *mut T };
+        let raw = unsafe { alloc_zeroed(layout).cast::<T>() };
         let ptr = NonNull::new(raw).expect("OOM");
         Self { ptr, len, layout }
     }
-    #[inline(always)]
+    #[inline]
     fn as_slice(&self) -> &[T] {
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
-    #[inline(always)]
+    #[inline]
     fn as_mut_slice(&mut self) -> &mut [T] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
@@ -68,7 +87,7 @@ impl<T: Copy> AlignedBuf<T> {
 
 impl<T> Drop for AlignedBuf<T> {
     fn drop(&mut self) {
-        unsafe { dealloc(self.ptr.as_ptr() as *mut u8, self.layout) };
+        unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout) };
     }
 }
 
@@ -214,12 +233,21 @@ fn micro_f32_safe_8x12(
     nr_eff: usize,
 ) {
     let mut acc = [[0.0f32; 12]; 8];
-    let a_chunks = a[..kc * 8].chunks_exact(8);
-    let b_chunks = b[..kc * 12].chunks_exact(12);
-    for (ap, bp) in a_chunks.zip(b_chunks) {
-        let b0 = bp[0]; let b1 = bp[1]; let b2 = bp[2]; let b3 = bp[3];
-        let b4 = bp[4]; let b5 = bp[5]; let b6 = bp[6]; let b7 = bp[7];
-        let b8 = bp[8]; let b9 = bp[9]; let b10 = bp[10]; let b11 = bp[11];
+    let (a_chunks, _) = a[..kc * 8].as_chunks::<8>();
+    let (b_chunks, _) = b[..kc * 12].as_chunks::<12>();
+    for (ap, bp) in a_chunks.iter().zip(b_chunks.iter()) {
+        let b0 = bp[0];
+        let b1 = bp[1];
+        let b2 = bp[2];
+        let b3 = bp[3];
+        let b4 = bp[4];
+        let b5 = bp[5];
+        let b6 = bp[6];
+        let b7 = bp[7];
+        let b8 = bp[8];
+        let b9 = bp[9];
+        let b10 = bp[10];
+        let b11 = bp[11];
         for r in 0..8 {
             let ar = ap[r];
             acc[r][0] = ar.mul_add(b0, acc[r][0]);
@@ -255,7 +283,6 @@ fn micro_f32_neon_8x12(
     mr_eff: usize,
     nr_eff: usize,
 ) {
-    use std::arch::aarch64::*;
     assert!(a.len() >= kc * 8 && b.len() >= kc * 12);
     if mr_eff > 0 && nr_eff > 0 {
         assert!((mr_eff - 1) * c_rs + nr_eff <= c.len());
@@ -329,21 +356,21 @@ fn micro_f32_neon_8x12(
         ];
         let cp = c.as_mut_ptr();
         if mr_eff == 8 && nr_eff == 12 {
-            for r in 0..8 {
+            for (r, row_vec) in rows.iter().enumerate() {
                 let row = cp.add(r * c_rs);
-                vst1q_f32(row, vaddq_f32(vld1q_f32(row), rows[r].0));
-                vst1q_f32(row.add(4), vaddq_f32(vld1q_f32(row.add(4)), rows[r].1));
-                vst1q_f32(row.add(8), vaddq_f32(vld1q_f32(row.add(8)), rows[r].2));
+                vst1q_f32(row, vaddq_f32(vld1q_f32(row), row_vec.0));
+                vst1q_f32(row.add(4), vaddq_f32(vld1q_f32(row.add(4)), row_vec.1));
+                vst1q_f32(row.add(8), vaddq_f32(vld1q_f32(row.add(8)), row_vec.2));
             }
         } else {
             let mut tmp = [0.0f32; 12];
-            for r in 0..mr_eff {
-                vst1q_f32(tmp.as_mut_ptr(), rows[r].0);
-                vst1q_f32(tmp.as_mut_ptr().add(4), rows[r].1);
-                vst1q_f32(tmp.as_mut_ptr().add(8), rows[r].2);
+            for (r, row_vec) in rows.iter().take(mr_eff).enumerate() {
+                vst1q_f32(tmp.as_mut_ptr(), row_vec.0);
+                vst1q_f32(tmp.as_mut_ptr().add(4), row_vec.1);
+                vst1q_f32(tmp.as_mut_ptr().add(8), row_vec.2);
                 let row = cp.add(r * c_rs);
-                for col in 0..nr_eff {
-                    *row.add(col) += tmp[col];
+                for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                    *row.add(col) += val;
                 }
             }
         }
@@ -361,11 +388,15 @@ fn micro_f64_safe_8x6(
     nr_eff: usize,
 ) {
     let mut acc = [[0.0f64; 6]; 8];
-    let a_chunks = a[..kc * 8].chunks_exact(8);
-    let b_chunks = b[..kc * 6].chunks_exact(6);
-    for (ap, bp) in a_chunks.zip(b_chunks) {
-        let b0 = bp[0]; let b1 = bp[1]; let b2 = bp[2];
-        let b3 = bp[3]; let b4 = bp[4]; let b5 = bp[5];
+    let (a_chunks, _) = a[..kc * 8].as_chunks::<8>();
+    let (b_chunks, _) = b[..kc * 6].as_chunks::<6>();
+    for (ap, bp) in a_chunks.iter().zip(b_chunks.iter()) {
+        let b0 = bp[0];
+        let b1 = bp[1];
+        let b2 = bp[2];
+        let b3 = bp[3];
+        let b4 = bp[4];
+        let b5 = bp[5];
         for r in 0..8 {
             let ar = ap[r];
             acc[r][0] = ar.mul_add(b0, acc[r][0]);
@@ -395,7 +426,6 @@ fn micro_f64_neon_8x6(
     mr_eff: usize,
     nr_eff: usize,
 ) {
-    use std::arch::aarch64::*;
     assert!(a.len() >= kc * 8 && b.len() >= kc * 6);
     if mr_eff > 0 && nr_eff > 0 {
         assert!((mr_eff - 1) * c_rs + nr_eff <= c.len());
@@ -471,21 +501,21 @@ fn micro_f64_neon_8x6(
         ];
         let cp = c.as_mut_ptr();
         if mr_eff == 8 && nr_eff == 6 {
-            for r in 0..8 {
+            for (r, row_vec) in rows.iter().enumerate() {
                 let row = cp.add(r * c_rs);
-                vst1q_f64(row, vaddq_f64(vld1q_f64(row), rows[r].0));
-                vst1q_f64(row.add(2), vaddq_f64(vld1q_f64(row.add(2)), rows[r].1));
-                vst1q_f64(row.add(4), vaddq_f64(vld1q_f64(row.add(4)), rows[r].2));
+                vst1q_f64(row, vaddq_f64(vld1q_f64(row), row_vec.0));
+                vst1q_f64(row.add(2), vaddq_f64(vld1q_f64(row.add(2)), row_vec.1));
+                vst1q_f64(row.add(4), vaddq_f64(vld1q_f64(row.add(4)), row_vec.2));
             }
         } else {
             let mut tmp = [0.0f64; 6];
-            for r in 0..mr_eff {
-                vst1q_f64(tmp.as_mut_ptr(), rows[r].0);
-                vst1q_f64(tmp.as_mut_ptr().add(2), rows[r].1);
-                vst1q_f64(tmp.as_mut_ptr().add(4), rows[r].2);
+            for (r, row_vec) in rows.iter().take(mr_eff).enumerate() {
+                vst1q_f64(tmp.as_mut_ptr(), row_vec.0);
+                vst1q_f64(tmp.as_mut_ptr().add(2), row_vec.1);
+                vst1q_f64(tmp.as_mut_ptr().add(4), row_vec.2);
                 let row = cp.add(r * c_rs);
-                for col in 0..nr_eff {
-                    *row.add(col) += tmp[col];
+                for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                    *row.add(col) += val;
                 }
             }
         }
@@ -503,9 +533,9 @@ fn micro_i32_safe_8x8(
     nr_eff: usize,
 ) {
     let mut acc = [[0i32; 8]; 8];
-    let a_chunks = a[..kc * 8].chunks_exact(8);
-    let b_chunks = b[..kc * 8].chunks_exact(8);
-    for (ap, bp) in a_chunks.zip(b_chunks) {
+    let (a_chunks, _) = a[..kc * 8].as_chunks::<8>();
+    let (b_chunks, _) = b[..kc * 8].as_chunks::<8>();
+    for (ap, bp) in a_chunks.iter().zip(b_chunks.iter()) {
         for r in 0..8 {
             let ar = ap[r];
             for col in 0..8 {
@@ -532,7 +562,6 @@ fn micro_i32_neon_8x8(
     mr_eff: usize,
     nr_eff: usize,
 ) {
-    use std::arch::aarch64::*;
     assert!(a.len() >= kc * 8 && b.len() >= kc * 8);
     if mr_eff > 0 && nr_eff > 0 {
         assert!((mr_eff - 1) * c_rs + nr_eff <= c.len());
@@ -578,24 +607,30 @@ fn micro_i32_neon_8x8(
             bp = bp.add(8);
         }
         let rows = [
-            (c00, c01), (c10, c11), (c20, c21), (c30, c31),
-            (c40, c41), (c50, c51), (c60, c61), (c70, c71),
+            (c00, c01),
+            (c10, c11),
+            (c20, c21),
+            (c30, c31),
+            (c40, c41),
+            (c50, c51),
+            (c60, c61),
+            (c70, c71),
         ];
         let cp = c.as_mut_ptr();
         if mr_eff == 8 && nr_eff == 8 {
-            for r in 0..8 {
+            for (r, row_vec) in rows.iter().enumerate() {
                 let row = cp.add(r * c_rs);
-                vst1q_s32(row, vaddq_s32(vld1q_s32(row), rows[r].0));
-                vst1q_s32(row.add(4), vaddq_s32(vld1q_s32(row.add(4)), rows[r].1));
+                vst1q_s32(row, vaddq_s32(vld1q_s32(row), row_vec.0));
+                vst1q_s32(row.add(4), vaddq_s32(vld1q_s32(row.add(4)), row_vec.1));
             }
         } else {
             let mut tmp = [0i32; 8];
-            for r in 0..mr_eff {
-                vst1q_s32(tmp.as_mut_ptr(), rows[r].0);
-                vst1q_s32(tmp.as_mut_ptr().add(4), rows[r].1);
+            for (r, row_vec) in rows.iter().take(mr_eff).enumerate() {
+                vst1q_s32(tmp.as_mut_ptr(), row_vec.0);
+                vst1q_s32(tmp.as_mut_ptr().add(4), row_vec.1);
                 let row = cp.add(r * c_rs);
-                for col in 0..nr_eff {
-                    *row.add(col) = (*row.add(col)).wrapping_add(tmp[col]);
+                for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                    *row.add(col) = (*row.add(col)).wrapping_add(val);
                 }
             }
         }
@@ -615,9 +650,9 @@ fn gemm_driver<T: Copy + Default, const MR: usize, const NR: usize>(
     c: &mut [T],
     a_pack: &mut [T],
     b_pack: &mut [T],
-    pack_a: fn(usize, usize, &[T], usize, &mut [T]),
-    pack_b: fn(usize, usize, &[T], usize, &mut [T]),
-    micro: fn(usize, &[T], &[T], &mut [T], usize, usize, usize),
+    pack_a: PackFn<T>,
+    pack_b: PackFn<T>,
+    micro: MicroFn<T>,
 ) {
     let mut jc = 0;
     while jc < n {
@@ -665,11 +700,9 @@ fn gemm_driver<T: Copy + Default, const MR: usize, const NR: usize>(
 #[inline(never)]
 fn dot_f32_safe(a: &[f32], b: &[f32]) -> f32 {
     let mut s = [0.0f32; 8];
-    let ca = a.chunks_exact(8);
-    let cb = b.chunks_exact(8);
-    let ra = ca.remainder();
-    let rb = cb.remainder();
-    for (x, y) in ca.zip(cb) {
+    let (ca, ra) = a.as_chunks::<8>();
+    let (cb, rb) = b.as_chunks::<8>();
+    for (x, y) in ca.iter().zip(cb.iter()) {
         for i in 0..8 {
             s[i] = x[i].mul_add(y[i], s[i]);
         }
@@ -684,7 +717,6 @@ fn dot_f32_safe(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 fn dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
-    use std::arch::aarch64::*;
     assert_eq!(a.len(), b.len());
     let n = a.len();
     unsafe {
@@ -722,7 +754,6 @@ fn add_f32_safe(a: &[f32], b: &[f32], out: &mut [f32]) {
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 fn add_f32_neon(a: &[f32], b: &[f32], out: &mut [f32]) {
-    use std::arch::aarch64::*;
     assert_eq!(a.len(), b.len());
     assert_eq!(a.len(), out.len());
     let n = a.len();
@@ -732,10 +763,22 @@ fn add_f32_neon(a: &[f32], b: &[f32], out: &mut [f32]) {
         let bp = b.as_ptr();
         let op = out.as_mut_ptr();
         while i + 16 <= n {
-            vst1q_f32(op.add(i), vaddq_f32(vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i))));
-            vst1q_f32(op.add(i + 4), vaddq_f32(vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4))));
-            vst1q_f32(op.add(i + 8), vaddq_f32(vld1q_f32(ap.add(i + 8)), vld1q_f32(bp.add(i + 8))));
-            vst1q_f32(op.add(i + 12), vaddq_f32(vld1q_f32(ap.add(i + 12)), vld1q_f32(bp.add(i + 12))));
+            vst1q_f32(
+                op.add(i),
+                vaddq_f32(vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i))),
+            );
+            vst1q_f32(
+                op.add(i + 4),
+                vaddq_f32(vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4))),
+            );
+            vst1q_f32(
+                op.add(i + 8),
+                vaddq_f32(vld1q_f32(ap.add(i + 8)), vld1q_f32(bp.add(i + 8))),
+            );
+            vst1q_f32(
+                op.add(i + 12),
+                vaddq_f32(vld1q_f32(ap.add(i + 12)), vld1q_f32(bp.add(i + 12))),
+            );
             i += 16;
         }
         while i < n {
@@ -768,9 +811,9 @@ fn transpose_f64_safe(rows: usize, cols: usize, src: &[f64], dst: &mut [f64]) {
 
 #[inline(never)]
 fn transpose_f64_unsafe(rows: usize, cols: usize, src: &[f64], dst: &mut [f64]) {
+    const B: usize = 32;
     assert_eq!(src.len(), rows * cols);
     assert_eq!(dst.len(), rows * cols);
-    const B: usize = 32;
     unsafe {
         let sp = src.as_ptr();
         let dp = dst.as_mut_ptr();
@@ -846,17 +889,19 @@ impl ReusablePool {
                         }
                         seen_gen = st.generation;
                         let job = st.job.as_ref().unwrap();
-                        (job.func, job.num_tasks, job as *const PoolJob)
+                        (job.func, job.num_tasks, std::ptr::from_ref(job))
                     };
                     // Execute tasks until exhausted
                     loop {
-                        let task_id = unsafe { (*job_ptr).next_task.fetch_add(1, Ordering::Relaxed) };
+                        let task_id =
+                            unsafe { (*job_ptr).next_task.fetch_add(1, Ordering::Relaxed) };
                         if task_id >= num_tasks {
                             break;
                         }
                         unsafe { (*func_ptr)(task_id) };
                     }
-                    let prev = unsafe { (*job_ptr).remaining_workers.fetch_sub(1, Ordering::AcqRel) };
+                    let prev =
+                        unsafe { (*job_ptr).remaining_workers.fetch_sub(1, Ordering::AcqRel) };
                     if prev == 1 {
                         let _g = sh.0.lock().unwrap();
                         sh.2.notify_one();
@@ -888,8 +933,9 @@ impl ReusablePool {
         }
         let workers = self.num_threads - 1;
         let trait_obj: &(dyn Fn(usize) + Sync) = &f;
-        let func_ptr: *const (dyn Fn(usize) + Sync) =
-            unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), *const (dyn Fn(usize) + Sync)>(trait_obj) };
+        let func_ptr: *const (dyn Fn(usize) + Sync) = unsafe {
+            std::mem::transmute::<&(dyn Fn(usize) + Sync), *const (dyn Fn(usize) + Sync)>(trait_obj)
+        };
 
         let job_ptr = {
             let mut st = self.shared.0.lock().unwrap();
@@ -900,7 +946,7 @@ impl ReusablePool {
                 next_task: AtomicUsize::new(0),
                 remaining_workers: AtomicUsize::new(workers),
             });
-            let ptr = st.job.as_ref().unwrap() as *const PoolJob;
+            let ptr = std::ptr::from_ref(st.job.as_ref().unwrap());
             self.shared.1.notify_all();
             ptr
         };
@@ -917,7 +963,14 @@ impl ReusablePool {
         // Wait for all workers before `f` can be dropped
         {
             let mut st = self.shared.0.lock().unwrap();
-            while st.job.as_ref().unwrap().remaining_workers.load(Ordering::Acquire) > 0 {
+            while st
+                .job
+                .as_ref()
+                .unwrap()
+                .remaining_workers
+                .load(Ordering::Acquire)
+                > 0
+            {
                 st = self.shared.2.wait(st).unwrap();
             }
             st.job = None;
@@ -940,11 +993,19 @@ impl Drop for ReusablePool {
 }
 
 // Parallel GEMM using safe std::thread::scope + safe chunks_mut
-fn gemm_parallel_scope_f32(n_threads: usize, m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
+fn gemm_parallel_scope_f32(
+    n_threads: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+) {
     let mc_max = 128;
     let kc_max = 256;
     let nc_max = 240;
-    let rows_per_chunk = ((m + n_threads - 1) / n_threads).div_ceil(8) * 8;
+    let rows_per_chunk = m.div_ceil(n_threads).div_ceil(8) * 8;
     std::thread::scope(|s| {
         for (idx, c_chunk) in c.chunks_mut(rows_per_chunk * n).enumerate() {
             let r0 = idx * rows_per_chunk;
@@ -954,11 +1015,23 @@ fn gemm_parallel_scope_f32(n_threads: usize, m: usize, n: usize, k: usize, a: &[
                 let mut ap = vec![0.0f32; mc_max * kc_max];
                 let mut bp = vec![0.0f32; kc_max * nc_max];
                 gemm_driver::<f32, 8, 12>(
-                    rm, n, k, mc_max, kc_max, nc_max,
-                    a_sub, b, c_chunk, &mut ap, &mut bp,
-                    pack_a_unsafe::<f32, 8>, pack_b_unsafe::<f32, 12>,
-                    #[cfg(target_arch = "aarch64")] micro_f32_neon_8x12,
-                    #[cfg(not(target_arch = "aarch64"))] micro_f32_safe_8x12,
+                    rm,
+                    n,
+                    k,
+                    mc_max,
+                    kc_max,
+                    nc_max,
+                    a_sub,
+                    b,
+                    c_chunk,
+                    &mut ap,
+                    &mut bp,
+                    pack_a_unsafe::<f32, 8>,
+                    pack_b_unsafe::<f32, 12>,
+                    #[cfg(target_arch = "aarch64")]
+                    micro_f32_neon_8x12,
+                    #[cfg(not(target_arch = "aarch64"))]
+                    micro_f32_safe_8x12,
                 );
             });
         }
@@ -966,7 +1039,15 @@ fn gemm_parallel_scope_f32(n_threads: usize, m: usize, n: usize, k: usize, a: &[
 }
 
 // Parallel GEMM using reusable thread pool + thread-local pack buffers
-fn gemm_parallel_pool_f32(pool: &ReusablePool, m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
+fn gemm_parallel_pool_f32(
+    pool: &ReusablePool,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+) {
     use std::cell::RefCell;
     thread_local! {
         static PACK_BUFS: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
@@ -981,7 +1062,8 @@ fn gemm_parallel_pool_f32(pool: &ReusablePool, m: usize, n: usize, k: usize, a: 
         let r0 = t * tile_m;
         let rm = (m - r0).min(tile_m);
         let a_sub = &a[r0 * k..(r0 + rm) * k];
-        let c_chunk = unsafe { std::slice::from_raw_parts_mut((c_ptr as *mut f32).add(r0 * n), rm * n) };
+        let c_chunk =
+            unsafe { std::slice::from_raw_parts_mut((c_ptr as *mut f32).add(r0 * n), rm * n) };
         PACK_BUFS.with(|bufs| {
             let mut bufs = bufs.borrow_mut();
             if bufs.0.len() < mc_max * kc_max {
@@ -992,20 +1074,32 @@ fn gemm_parallel_pool_f32(pool: &ReusablePool, m: usize, n: usize, k: usize, a: 
             }
             let (ap, bp) = &mut *bufs;
             gemm_driver::<f32, 8, 12>(
-                rm, n, k, mc_max, kc_max, nc_max,
-                a_sub, b, c_chunk, ap, bp,
-                pack_a_unsafe::<f32, 8>, pack_b_unsafe::<f32, 12>,
-                #[cfg(target_arch = "aarch64")] micro_f32_neon_8x12,
-                #[cfg(not(target_arch = "aarch64"))] micro_f32_safe_8x12,
+                rm,
+                n,
+                k,
+                mc_max,
+                kc_max,
+                nc_max,
+                a_sub,
+                b,
+                c_chunk,
+                ap,
+                bp,
+                pack_a_unsafe::<f32, 8>,
+                pack_b_unsafe::<f32, 12>,
+                #[cfg(target_arch = "aarch64")]
+                micro_f32_neon_8x12,
+                #[cfg(not(target_arch = "aarch64"))]
+                micro_f32_safe_8x12,
             );
         });
     });
 }
 
 fn main() {
-    let n_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let n_cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     println!("=== Unsafe vs Safe Empirical Ablation Benchmark ===");
-    println!("Available CPU parallelism: {} threads\n", n_cpus);
+    println!("Available CPU parallelism: {n_cpus} threads\n");
 
     // ------------------------------------------------------------------------
     // 1. GEMM Micro-kernel + Packing (f32, f64, i32)
@@ -1017,37 +1111,77 @@ fn main() {
         let a: Vec<f32> = (0..n * n).map(|i| ((i % 17) as f32) * 0.1).collect();
         let b: Vec<f32> = (0..n * n).map(|i| ((i % 13) as f32) * 0.1).collect();
         let mut c1 = vec![0.0f32; n * n];
-        let mut c2 = vec![0.0f32; n * n];
         let mut ap = vec![0.0f32; 128 * 256];
         let mut bp = vec![0.0f32; 256 * 240];
 
         bench("f32: Safe pack + Safe 8x12 microkernel", 5, flops, || {
             c1.fill(0.0);
             gemm_driver::<f32, 8, 12>(
-                n, n, n, 128, 256, 240, &a, &b, &mut c1, &mut ap, &mut bp,
-                pack_a_safe::<f32, 8>, pack_b_safe::<f32, 12>, micro_f32_safe_8x12,
+                n,
+                n,
+                n,
+                128,
+                256,
+                240,
+                &a,
+                &b,
+                &mut c1,
+                &mut ap,
+                &mut bp,
+                pack_a_safe::<f32, 8>,
+                pack_b_safe::<f32, 12>,
+                micro_f32_safe_8x12,
             );
             black_box(&c1);
         });
 
         #[cfg(target_arch = "aarch64")]
         {
+            let mut c2 = vec![0.0f32; n * n];
             bench("f32: Safe pack + Unsafe NEON 8x12", 5, flops, || {
                 c2.fill(0.0);
                 gemm_driver::<f32, 8, 12>(
-                    n, n, n, 128, 256, 240, &a, &b, &mut c2, &mut ap, &mut bp,
-                    pack_a_safe::<f32, 8>, pack_b_safe::<f32, 12>, micro_f32_neon_8x12,
+                    n,
+                    n,
+                    n,
+                    128,
+                    256,
+                    240,
+                    &a,
+                    &b,
+                    &mut c2,
+                    &mut ap,
+                    &mut bp,
+                    pack_a_safe::<f32, 8>,
+                    pack_b_safe::<f32, 12>,
+                    micro_f32_neon_8x12,
                 );
                 black_box(&c2);
             });
-            let max_diff = c1.iter().zip(c2.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-            assert!(max_diff < 1e-3, "f32 mismatch: {}", max_diff);
+            let max_diff = c1
+                .iter()
+                .zip(c2.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-3, "f32 mismatch: {max_diff}");
 
             bench("f32: Unsafe pack + Unsafe NEON 8x12", 5, flops, || {
                 c2.fill(0.0);
                 gemm_driver::<f32, 8, 12>(
-                    n, n, n, 128, 256, 240, &a, &b, &mut c2, &mut ap, &mut bp,
-                    pack_a_unsafe::<f32, 8>, pack_b_unsafe::<f32, 12>, micro_f32_neon_8x12,
+                    n,
+                    n,
+                    n,
+                    128,
+                    256,
+                    240,
+                    &a,
+                    &b,
+                    &mut c2,
+                    &mut ap,
+                    &mut bp,
+                    pack_a_unsafe::<f32, 8>,
+                    pack_b_unsafe::<f32, 12>,
+                    micro_f32_neon_8x12,
                 );
                 black_box(&c2);
             });
@@ -1060,37 +1194,77 @@ fn main() {
         let a: Vec<f64> = (0..n * n).map(|i| ((i % 17) as f64) * 0.1).collect();
         let b: Vec<f64> = (0..n * n).map(|i| ((i % 13) as f64) * 0.1).collect();
         let mut c1 = vec![0.0f64; n * n];
-        let mut c2 = vec![0.0f64; n * n];
         let mut ap = vec![0.0f64; 128 * 256];
         let mut bp = vec![0.0f64; 256 * 192];
 
         bench("f64: Safe pack + Safe 8x6 microkernel", 5, flops, || {
             c1.fill(0.0);
             gemm_driver::<f64, 8, 6>(
-                n, n, n, 128, 256, 192, &a, &b, &mut c1, &mut ap, &mut bp,
-                pack_a_safe::<f64, 8>, pack_b_safe::<f64, 6>, micro_f64_safe_8x6,
+                n,
+                n,
+                n,
+                128,
+                256,
+                192,
+                &a,
+                &b,
+                &mut c1,
+                &mut ap,
+                &mut bp,
+                pack_a_safe::<f64, 8>,
+                pack_b_safe::<f64, 6>,
+                micro_f64_safe_8x6,
             );
             black_box(&c1);
         });
 
         #[cfg(target_arch = "aarch64")]
         {
+            let mut c2 = vec![0.0f64; n * n];
             bench("f64: Safe pack + Unsafe NEON 8x6", 5, flops, || {
                 c2.fill(0.0);
                 gemm_driver::<f64, 8, 6>(
-                    n, n, n, 128, 256, 192, &a, &b, &mut c2, &mut ap, &mut bp,
-                    pack_a_safe::<f64, 8>, pack_b_safe::<f64, 6>, micro_f64_neon_8x6,
+                    n,
+                    n,
+                    n,
+                    128,
+                    256,
+                    192,
+                    &a,
+                    &b,
+                    &mut c2,
+                    &mut ap,
+                    &mut bp,
+                    pack_a_safe::<f64, 8>,
+                    pack_b_safe::<f64, 6>,
+                    micro_f64_neon_8x6,
                 );
                 black_box(&c2);
             });
-            let max_diff = c1.iter().zip(c2.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max);
-            assert!(max_diff < 1e-9, "f64 mismatch: {}", max_diff);
+            let max_diff = c1
+                .iter()
+                .zip(c2.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f64, f64::max);
+            assert!(max_diff < 1e-9, "f64 mismatch: {max_diff}");
 
             bench("f64: Unsafe pack + Unsafe NEON 8x6", 5, flops, || {
                 c2.fill(0.0);
                 gemm_driver::<f64, 8, 6>(
-                    n, n, n, 128, 256, 192, &a, &b, &mut c2, &mut ap, &mut bp,
-                    pack_a_unsafe::<f64, 8>, pack_b_unsafe::<f64, 6>, micro_f64_neon_8x6,
+                    n,
+                    n,
+                    n,
+                    128,
+                    256,
+                    192,
+                    &a,
+                    &b,
+                    &mut c2,
+                    &mut ap,
+                    &mut bp,
+                    pack_a_unsafe::<f64, 8>,
+                    pack_b_unsafe::<f64, 6>,
+                    micro_f64_neon_8x6,
                 );
                 black_box(&c2);
             });
@@ -1103,26 +1277,50 @@ fn main() {
         let a: Vec<i32> = (0..n * n).map(|i| (i % 17) as i32).collect();
         let b: Vec<i32> = (0..n * n).map(|i| (i % 13) as i32).collect();
         let mut c1 = vec![0i32; n * n];
-        let mut c2 = vec![0i32; n * n];
         let mut ap = vec![0i32; 128 * 256];
         let mut bp = vec![0i32; 256 * 256];
 
         bench("i32: Safe pack + Safe 8x8 microkernel", 5, flops, || {
             c1.fill(0);
             gemm_driver::<i32, 8, 8>(
-                n, n, n, 128, 256, 256, &a, &b, &mut c1, &mut ap, &mut bp,
-                pack_a_safe::<i32, 8>, pack_b_safe::<i32, 8>, micro_i32_safe_8x8,
+                n,
+                n,
+                n,
+                128,
+                256,
+                256,
+                &a,
+                &b,
+                &mut c1,
+                &mut ap,
+                &mut bp,
+                pack_a_safe::<i32, 8>,
+                pack_b_safe::<i32, 8>,
+                micro_i32_safe_8x8,
             );
             black_box(&c1);
         });
 
         #[cfg(target_arch = "aarch64")]
         {
+            let mut c2 = vec![0i32; n * n];
             bench("i32: Safe pack + Unsafe NEON 8x8", 5, flops, || {
                 c2.fill(0);
                 gemm_driver::<i32, 8, 8>(
-                    n, n, n, 128, 256, 256, &a, &b, &mut c2, &mut ap, &mut bp,
-                    pack_a_safe::<i32, 8>, pack_b_safe::<i32, 8>, micro_i32_neon_8x8,
+                    n,
+                    n,
+                    n,
+                    128,
+                    256,
+                    256,
+                    &a,
+                    &b,
+                    &mut c2,
+                    &mut ap,
+                    &mut bp,
+                    pack_a_safe::<i32, 8>,
+                    pack_b_safe::<i32, 8>,
+                    micro_i32_neon_8x8,
                 );
                 black_box(&c2);
             });
@@ -1133,7 +1331,9 @@ fn main() {
     // ------------------------------------------------------------------------
     // 2. 64-byte AlignedBuf vs Vec
     // ------------------------------------------------------------------------
-    println!("\n[2] Storage Alignment: Safe Vec<T> vs Unsafe 64-byte AlignedBuf<T> (GEMM 1024x1024 f32)");
+    println!(
+        "\n[2] Storage Alignment: Safe Vec<T> vs Unsafe 64-byte AlignedBuf<T> (GEMM 1024x1024 f32)"
+    );
     {
         let n = 1024usize;
         let flops = 2.0 * (n as f64).powi(3);
@@ -1159,8 +1359,20 @@ fn main() {
         bench("Vec<f32> (safe standard allocation)", 3, flops, || {
             c_vec.fill(0.0);
             gemm_driver::<f32, 8, 12>(
-                n, n, n, 128, 256, 240, &a_vec, &b_vec, &mut c_vec, &mut ap_vec, &mut bp_vec,
-                pack_a_safe::<f32, 8>, pack_b_safe::<f32, 12>, micro,
+                n,
+                n,
+                n,
+                128,
+                256,
+                240,
+                &a_vec,
+                &b_vec,
+                &mut c_vec,
+                &mut ap_vec,
+                &mut bp_vec,
+                pack_a_safe::<f32, 8>,
+                pack_b_safe::<f32, 12>,
+                micro,
             );
             black_box(&c_vec);
         });
@@ -1168,10 +1380,20 @@ fn main() {
         bench("AlignedBuf<f32> (unsafe 64-byte alloc)", 3, flops, || {
             c_aln.as_mut_slice().fill(0.0);
             gemm_driver::<f32, 8, 12>(
-                n, n, n, 128, 256, 240,
-                a_aln.as_slice(), b_aln.as_slice(), c_aln.as_mut_slice(),
-                ap_aln.as_mut_slice(), bp_aln.as_mut_slice(),
-                pack_a_safe::<f32, 8>, pack_b_safe::<f32, 12>, micro,
+                n,
+                n,
+                n,
+                128,
+                256,
+                240,
+                a_aln.as_slice(),
+                b_aln.as_slice(),
+                c_aln.as_mut_slice(),
+                ap_aln.as_mut_slice(),
+                bp_aln.as_mut_slice(),
+                pack_a_safe::<f32, 8>,
+                pack_b_safe::<f32, 12>,
+                micro,
             );
             black_box(c_aln.as_slice());
         });
@@ -1188,16 +1410,30 @@ fn main() {
         let mut out = vec![0.0f32; len];
 
         let mut r1 = 0.0f32;
-        bench("dot_f32 (4M): Safe 8-way unrolled", 10, (2 * len) as f64, || {
-            r1 = black_box(dot_f32_safe(black_box(&a), black_box(&b)));
-        });
+        bench(
+            "dot_f32 (4M): Safe 8-way unrolled",
+            10,
+            (2 * len) as f64,
+            || {
+                r1 = black_box(dot_f32_safe(black_box(&a), black_box(&b)));
+            },
+        );
+        black_box(r1);
         #[cfg(target_arch = "aarch64")]
         {
             let mut r2 = 0.0f32;
-            bench("dot_f32 (4M): Unsafe NEON 16-wide", 10, (2 * len) as f64, || {
-                r2 = black_box(dot_f32_neon(black_box(&a), black_box(&b)));
-            });
-            assert!((r1 - r2).abs() / r1.abs() < 1e-4, "dot mismatch: {} vs {}", r1, r2);
+            bench(
+                "dot_f32 (4M): Unsafe NEON 16-wide",
+                10,
+                (2 * len) as f64,
+                || {
+                    r2 = black_box(dot_f32_neon(black_box(&a), black_box(&b)));
+                },
+            );
+            assert!(
+                (r1 - r2).abs() / r1.abs() < 1e-4,
+                "dot mismatch: {r1} vs {r2}"
+            );
         }
 
         bench("add_f32 (4M): Safe iterator", 10, len as f64, || {
@@ -1238,20 +1474,40 @@ fn main() {
             let mut c1 = vec![0.0f32; n * n];
             let mut c2 = vec![0.0f32; n * n];
 
-            let iters = if n <= 256 { 20 } else if n <= 512 { 10 } else { 5 };
-            println!("  -- Size {}x{} --", n, n);
-            bench(&format!("{}x{}: Safe std::thread::scope", n, n), iters, flops, || {
-                c1.fill(0.0);
-                gemm_parallel_scope_f32(n_cpus, n, n, n, &a, &b, &mut c1);
-                black_box(&c1);
-            });
-            bench(&format!("{}x{}: Unsafe ReusablePool", n, n), iters, flops, || {
-                c2.fill(0.0);
-                gemm_parallel_pool_f32(&pool, n, n, n, &a, &b, &mut c2);
-                black_box(&c2);
-            });
-            let max_diff = c1.iter().zip(c2.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-            assert!(max_diff < 1e-3, "parallel mismatch: {}", max_diff);
+            let iters = if n <= 256 {
+                20
+            } else if n <= 512 {
+                10
+            } else {
+                5
+            };
+            println!("  -- Size {n}x{n} --");
+            bench(
+                &format!("{n}x{n}: Safe std::thread::scope"),
+                iters,
+                flops,
+                || {
+                    c1.fill(0.0);
+                    gemm_parallel_scope_f32(n_cpus, n, n, n, &a, &b, &mut c1);
+                    black_box(&c1);
+                },
+            );
+            bench(
+                &format!("{n}x{n}: Unsafe ReusablePool"),
+                iters,
+                flops,
+                || {
+                    c2.fill(0.0);
+                    gemm_parallel_pool_f32(&pool, n, n, n, &a, &b, &mut c2);
+                    black_box(&c2);
+                },
+            );
+            let max_diff = c1
+                .iter()
+                .zip(c2.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-3, "parallel mismatch: {max_diff}");
         }
     }
 }
