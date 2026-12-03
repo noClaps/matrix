@@ -292,3 +292,110 @@ pub(crate) fn apply_givens_parallel<T: Float>(mat: &mut Matrix<T>, rots: &[(u32,
         }
     }
 }
+
+/// Applies independent Givens rotation batches to two matrices `(u, u_rots)` and `(v, v_rots)`
+/// in a single `parallel_for` barrier (halving thread-sync overhead in SVD).
+#[allow(clippy::many_single_char_names, clippy::similar_names)]
+pub(crate) fn apply_givens_pair_parallel<T: Float>(
+    u: &mut Matrix<T>,
+    u_rots: &[(u32, u32, T, T)],
+    v: &mut Matrix<T>,
+    v_rots: &[(u32, u32, T, T)],
+) {
+    if u_rots.is_empty() {
+        apply_givens_parallel(v, v_rots);
+        return;
+    }
+    if v_rots.is_empty() {
+        apply_givens_parallel(u, u_rots);
+        return;
+    }
+
+    let (u_rows, u_cols) = u.shape();
+    let (v_rows, v_cols) = v.shape();
+    let u_strips = u_rows.div_ceil(8);
+    let v_strips = v_rows.div_ceil(8);
+    let total_strips = u_strips + v_strips;
+    let u_ptr = SyncMutPtr(u.as_mut_slice().as_mut_ptr());
+    let v_ptr = SyncMutPtr(v.as_mut_slice().as_mut_ptr());
+
+    let run_one = |base: *mut T,
+                   rows: usize,
+                   cols: usize,
+                   strip_id: usize,
+                   rots: &[(u32, u32, T, T)]| {
+        let r0 = strip_id * 8;
+        let cnt = (rows - r0).min(8);
+        let mut stack_buf = [std::mem::MaybeUninit::<T>::uninit(); 512 * 8];
+        let mut heap_buf = Vec::new();
+        let sp: *mut T = if cols <= 512 {
+            stack_buf.as_mut_ptr().cast::<T>()
+        } else {
+            heap_buf.resize(cols * 8, T::zero());
+            heap_buf.as_mut_ptr()
+        };
+
+        if cnt == 8 {
+            for lane in 0..8 {
+                let row = unsafe { std::slice::from_raw_parts(base.add((r0 + lane) * cols), cols) };
+                for (c, &val) in row.iter().enumerate() {
+                    unsafe {
+                        sp.add(c * 8 + lane).write(val);
+                    }
+                }
+            }
+        } else {
+            for c in 0..cols {
+                for lane in cnt..8 {
+                    unsafe {
+                        sp.add(c * 8 + lane).write(T::zero());
+                    }
+                }
+            }
+            for lane in 0..cnt {
+                let row = unsafe { std::slice::from_raw_parts(base.add((r0 + lane) * cols), cols) };
+                for (c, &val) in row.iter().enumerate() {
+                    unsafe {
+                        sp.add(c * 8 + lane).write(val);
+                    }
+                }
+            }
+        }
+
+        for &(i1, i2, c, s) in rots {
+            unsafe {
+                T::apply_givens_8(sp.add((i1 as usize) * 8), sp.add((i2 as usize) * 8), c, s);
+            }
+        }
+
+        for lane in 0..cnt {
+            let row = unsafe { std::slice::from_raw_parts_mut(base.add((r0 + lane) * cols), cols) };
+            for (c, dst) in row.iter_mut().enumerate() {
+                *dst = unsafe { *sp.add(c * 8 + lane) };
+            }
+        }
+    };
+
+    let pool = global_pool();
+    let total_work = u_rots.len() * u_rows + v_rots.len() * v_rows;
+    if total_strips >= 2 && total_work >= 8192 && pool.num_threads() > 1 {
+        pool.parallel_for(total_strips, |task_id| {
+            if task_id < u_strips {
+                let up = u_ptr;
+                run_one(up.0, u_rows, u_cols, task_id, u_rots);
+            } else {
+                let vp = v_ptr;
+                run_one(vp.0, v_rows, v_cols, task_id - u_strips, v_rots);
+            }
+        });
+    } else {
+        for s in 0..u_strips {
+            let up = u_ptr;
+            run_one(up.0, u_rows, u_cols, s, u_rots);
+        }
+        for s in 0..v_strips {
+            let vp = v_ptr;
+            run_one(vp.0, v_rows, v_cols, s, v_rots);
+        }
+    }
+}

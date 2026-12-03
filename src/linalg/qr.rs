@@ -55,6 +55,11 @@ impl<T: Float> Qr<T> {
             return Ok(Self { qr, taus });
         }
 
+        // O(1)-probed diagonal fast path: Q = I, R = A (taus = 0) in O(n)
+        if m == n && a.is_diagonal() {
+            return Ok(Self { qr, taus });
+        }
+
         // Small matrices: unblocked row-major fast path (avoids panel copy overhead)
         if n <= 32 {
             let mut work = vec![T::zero(); n];

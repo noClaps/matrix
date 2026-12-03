@@ -373,6 +373,27 @@ impl<T: PivotNorm> Lu<T> {
             });
         }
 
+        // O(1)-probed diagonal fast path: L = I, U = A, pivots = 0..n in O(n)
+        if a.is_diagonal() {
+            let mut max_diag = 0.0f64;
+            for i in 0..n {
+                max_diag = max_diag.max(factors[(i, i)].pivot_norm());
+            }
+            let tol = max_diag * T::pivot_tol();
+            for i in 0..n {
+                if factors[(i, i)].pivot_norm() <= tol {
+                    singular = true;
+                    break;
+                }
+            }
+            return Ok(Self {
+                factors,
+                pivots,
+                sign,
+                singular,
+            });
+        }
+
         // Estimate matrix scale for singularity tolerance (4-way unrolled for auto-vectorization)
         let mut m0 = 0.0f64;
         let mut m1 = 0.0f64;

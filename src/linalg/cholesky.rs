@@ -254,10 +254,25 @@ impl<T: Float> Cholesky<T> {
             });
         }
         let dim = a.rows();
-        let mut lower = a.clone();
         if dim == 0 {
+            return Ok(Self {
+                l: Matrix::zeros(0, 0),
+            });
+        }
+        // O(1)-probed diagonal fast path: L = diag(sqrt(a_ii)) in O(n)
+        if a.is_diagonal() {
+            let mut lower = Matrix::zeros(dim, dim);
+            for i in 0..dim {
+                let d = a[(i, i)];
+                if d <= T::zero() || !d.is_finite() {
+                    return Err(MatrixError::NotPositiveDefinite);
+                }
+                lower[(i, i)] = d.sqrt();
+            }
             return Ok(Self { l: lower });
         }
+
+        let mut lower = a.clone();
 
         // Factor lower triangle in place recursively (reads only lower triangle of `lower`)
         unsafe {

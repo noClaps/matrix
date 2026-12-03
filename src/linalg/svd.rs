@@ -1,7 +1,8 @@
 use crate::error::{MatrixError, Result};
 use crate::gemm::gemm_raw;
 use crate::linalg::{
-    apply_givens_parallel, apply_wy_block_to_identity_panel, build_wy_t, fast_hypot,
+    apply_givens_pair_parallel, apply_givens_parallel, apply_wy_block_to_identity_panel,
+    build_wy_t, fast_hypot,
 };
 use crate::matrix::Matrix;
 use crate::traits::Float;
@@ -58,6 +59,30 @@ impl<T: Float> Svd<T> {
                 u: Matrix::zeros(m, k),
                 s: Vec::new(),
                 v: Matrix::zeros(n, k),
+            });
+        }
+        // O(1)-probed square diagonal fast path: s = sort_desc(|a_ii|) in O(n log n)
+        if m == n && a.is_diagonal() {
+            let mut perm: Vec<usize> = (0..n).collect();
+            perm.sort_by(|&i, &j| {
+                a[(j, j)]
+                    .abs()
+                    .partial_cmp(&a[(i, i)].abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut u_mat = Matrix::zeros(n, n);
+            let mut v_mat = Matrix::zeros(n, n);
+            let mut s_vals = Vec::with_capacity(n);
+            for (col, &idx) in perm.iter().enumerate() {
+                let val = a[(idx, idx)];
+                s_vals.push(val.abs());
+                u_mat[(idx, col)] = if val < T::zero() { -T::one() } else { T::one() };
+                v_mat[(idx, col)] = T::one();
+            }
+            return Ok(Self {
+                u: u_mat,
+                s: s_vals,
+                v: v_mat,
             });
         }
         // If wide (m < n), compute SVD of A^T and swap U <-> V
@@ -832,11 +857,8 @@ fn diagonalize_bidiagonal_batched<T: Float>(
         }
     }
 
-    if !u_rots.is_empty() {
-        apply_givens_parallel(u, &u_rots);
-    }
-    if !v_rots.is_empty() {
-        apply_givens_parallel(v, &v_rots);
+    if !u_rots.is_empty() || !v_rots.is_empty() {
+        apply_givens_pair_parallel(u, &u_rots, v, &v_rots);
     }
 
     // Apply deferred sign flips to columns of V (column k was never touched after converging)

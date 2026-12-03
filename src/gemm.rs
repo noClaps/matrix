@@ -75,6 +75,17 @@ pub fn gemm_views<T: Ring>(
         return Ok(());
     }
 
+    // O(1)-probed diagonal fast paths: converts O(n³) D*B or A*D into O(n²) row/column scaling
+    // with ~1 ns overhead (4 corner probes) on dense or triangular matrices.
+    if rows == inner && is_diagonal_view(&lhs) {
+        gemm_diag_left(alpha, lhs, rhs, beta, out);
+        return Ok(());
+    }
+    if inner == cols && is_diagonal_view(&rhs) {
+        gemm_diag_right(alpha, lhs, rhs, beta, out);
+        return Ok(());
+    }
+
     let pool = global_pool();
     let can_parallel = pool.num_threads() > 1 && ops >= 64 * 64 * 64 && is_non_aliasing_view(&out);
 
@@ -399,6 +410,315 @@ pub(crate) unsafe fn syrk_lower_raw<T: Ring>(
             jc += nc_max;
         }
     });
+}
+
+/// O(1)-probed check for whether a square `MatrixView` has all off-diagonal entries equal to zero.
+#[inline]
+fn is_diagonal_view<T: Ring>(view: &MatrixView<'_, T>) -> bool {
+    let (rows, cols) = view.shape();
+    if rows != cols {
+        return false;
+    }
+    if rows <= 1 {
+        return true;
+    }
+    // 4-corner probe rejects dense, upper-triangular, lower-triangular, and anti-diagonal matrices in O(1)
+    if !view[(0, 1)].is_zero()
+        || !view[(1, 0)].is_zero()
+        || !view[(0, rows - 1)].is_zero()
+        || !view[(rows - 1, 0)].is_zero()
+    {
+        return false;
+    }
+    let data = view.data_from_offset();
+    let rs = view.row_stride();
+    let cs = view.col_stride();
+    if cs == 1 {
+        for r in 0..rows {
+            let row = &data[r * rs..r * rs + rows];
+            if !row[..r].iter().all(Ring::is_zero) || !row[r + 1..].iter().all(Ring::is_zero) {
+                return false;
+            }
+        }
+    } else {
+        for r in 0..rows {
+            let r_off = r * rs;
+            for c in 0..rows {
+                if c != r && !data[r_off + c * cs].is_zero() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Fast O(m * n) GEMM when `lhs` is diagonal: `out[i, j] = alpha * lhs[i, i] * rhs[i, j] + beta * out[i, j]`.
+fn gemm_diag_left<T: Ring>(
+    alpha: T,
+    lhs: MatrixView<'_, T>,
+    rhs: MatrixView<'_, T>,
+    beta: T,
+    mut out: MatrixViewMut<'_, T>,
+) {
+    let (rows, cols) = out.shape();
+    let beta_zero = beta.is_zero();
+    let beta_one = beta == T::one();
+
+    if rhs.col_stride() == 1 && out.col_stride() == 1 {
+        let b_data = rhs.data_from_offset();
+        let b_rs = rhs.row_stride();
+        let c_rs = out.row_stride();
+        let c_data = out.data_from_offset_mut();
+        for i in 0..rows {
+            let s = alpha * lhs[(i, i)];
+            let b_row = &b_data[i * b_rs..i * b_rs + cols];
+            let c_row = &mut c_data[i * c_rs..i * c_rs + cols];
+            if beta_zero {
+                if s.is_zero() {
+                    c_row.fill(T::zero());
+                } else {
+                    T::scale_contiguous(s, b_row, c_row);
+                }
+            } else if beta_one {
+                if !s.is_zero() {
+                    T::axpy_contiguous(s, b_row, c_row);
+                }
+            } else {
+                for (c_cell, &b_cell) in c_row.iter_mut().zip(b_row.iter()) {
+                    *c_cell = s.mul_add(b_cell, beta * *c_cell);
+                }
+            }
+        }
+    } else {
+        for i in 0..rows {
+            let s = alpha * lhs[(i, i)];
+            for j in 0..cols {
+                let prod = s * rhs[(i, j)];
+                out[(i, j)] = if beta_zero {
+                    prod
+                } else if beta_one {
+                    out[(i, j)] + prod
+                } else {
+                    beta.mul_add(out[(i, j)], prod)
+                };
+            }
+        }
+    }
+}
+
+/// Fast O(m * n) GEMM when `rhs` is diagonal: `out[i, j] = alpha * lhs[i, j] * rhs[j, j] + beta * out[i, j]`.
+fn gemm_diag_right<T: Ring>(
+    alpha: T,
+    lhs: MatrixView<'_, T>,
+    rhs: MatrixView<'_, T>,
+    beta: T,
+    mut out: MatrixViewMut<'_, T>,
+) {
+    let (rows, cols) = out.shape();
+    let beta_zero = beta.is_zero();
+    let beta_one = beta == T::one();
+    let diag: Vec<T> = (0..cols).map(|j| alpha * rhs[(j, j)]).collect();
+
+    if lhs.col_stride() == 1 && out.col_stride() == 1 {
+        let a_data = lhs.data_from_offset();
+        let a_rs = lhs.row_stride();
+        let c_rs = out.row_stride();
+        let c_data = out.data_from_offset_mut();
+        for i in 0..rows {
+            let a_row = &a_data[i * a_rs..i * a_rs + cols];
+            let c_row = &mut c_data[i * c_rs..i * c_rs + cols];
+            if beta_zero {
+                T::mul_contiguous(a_row, &diag, c_row);
+            } else if beta_one {
+                for ((c_cell, &a_cell), &dj) in c_row.iter_mut().zip(a_row.iter()).zip(diag.iter())
+                {
+                    *c_cell = a_cell.mul_add(dj, *c_cell);
+                }
+            } else {
+                for ((c_cell, &a_cell), &dj) in c_row.iter_mut().zip(a_row.iter()).zip(diag.iter())
+                {
+                    *c_cell = a_cell.mul_add(dj, beta * *c_cell);
+                }
+            }
+        }
+    } else {
+        for i in 0..rows {
+            for (j, &dj) in diag.iter().enumerate() {
+                let prod = lhs[(i, j)] * dj;
+                out[(i, j)] = if beta_zero {
+                    prod
+                } else if beta_one {
+                    out[(i, j)] + prod
+                } else {
+                    beta.mul_add(out[(i, j)], prod)
+                };
+            }
+        }
+    }
+}
+
+/// Internal zero-copy lower-triangular symmetric rank-2k update:
+/// `C_lower += alpha * (A * B^T + B * A^T)` where `A` and `B` are `n × k` (strided) and `C` is `n × n`.
+///
+/// Only updates micro-tiles intersecting the lower triangle (`row_tile + MR > col_tile`),
+/// cutting trailing `DSYTRD` GEMM FLOPs in half vs two full `gemm_raw` calls.
+///
+/// # Safety
+/// - `a_ptr`, `b_ptr` must be valid for reads of `n × k` with strides `(ab_rs, ab_cs)`.
+/// - `c_ptr` must be valid for non-aliasing reads/writes of `n × n` (row-major, stride `c_rs`),
+///   strictly disjoint from `A` and `B`.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::similar_names
+)]
+pub(crate) unsafe fn syr2k_lower_raw<T: Ring>(
+    n: usize,
+    k: usize,
+    alpha: T,
+    a_ptr: *const T,
+    b_ptr: *const T,
+    ab_rs: usize,
+    ab_cs: usize,
+    c_ptr: *mut T,
+    c_rs: usize,
+) {
+    if n == 0 || k == 0 || alpha.is_zero() {
+        return;
+    }
+
+    let ab_span = (n - 1) * ab_rs + (k - 1) * ab_cs + 1;
+    let c_span = (n - 1) * c_rs + n;
+    let a_data = unsafe { std::slice::from_raw_parts(a_ptr, ab_span) };
+    let b_data = unsafe { std::slice::from_raw_parts(b_ptr, ab_span) };
+    let c_slice = unsafe { std::slice::from_raw_parts_mut(c_ptr, c_span) };
+
+    let mr = T::GEMM_MR;
+    let nr = T::GEMM_NR;
+    let kc_max = T::GEMM_KC;
+    let nc_max = 516usize.div_ceil(nr) * nr;
+    let ops = (n as u128) * (n as u128) * (k as u128);
+    let pool = global_pool();
+    let use_parallel = pool.num_threads() > 1 && ops >= 48 * 48 * 48;
+
+    let kc_alloc = k.min(kc_max);
+    let nc_alloc = n.min(nc_max).div_ceil(nr) * nr;
+    let c_len = c_slice.len();
+    let c_base = SyncMutPtr(c_slice.as_mut_ptr());
+
+    // Two lower-triangle passes: C_lower += alpha * A * B^T, then C_lower += alpha * B * A^T
+    for &(left_data, right_data) in &[(a_data, b_data), (b_data, a_data)] {
+        T::with_gemm_b_scratch(kc_alloc * nc_alloc, |b_pack| {
+            let mut jc = 0;
+            while jc < n {
+                let nc = (n - jc).min(nc_max);
+                let b_panels = nc.div_ceil(nr);
+                let row_start_global = jc;
+                let active_rows = n - row_start_global;
+                let row_panels = active_rows.div_ceil(mr);
+
+                let mut pc = 0;
+                while pc < k {
+                    let kc = (k - pc).min(kc_max);
+                    // Right^T has row_stride = ab_cs (along k), col_stride = ab_rs (along n)
+                    let b_block = &right_data[jc * ab_rs + pc * ab_cs..];
+                    pack_b(kc, nc, b_block, ab_cs, ab_rs, b_pack);
+
+                    let b_pack_ro: &[T] = &b_pack[..b_panels * kc * nr];
+                    let a_pc_base = &left_data[pc * ab_cs..];
+                    let a_alloc = mr * kc;
+
+                    if use_parallel && row_panels >= 2 {
+                        pool.parallel_for(row_panels, |task_id| {
+                            let rp = row_panels - 1 - task_id;
+                            let r0 = row_start_global + rp * mr;
+                            let mr_eff = (n - r0).min(mr);
+                            let max_col = r0 + mr_eff - 1;
+                            let max_jr_end = (max_col + 1).saturating_sub(jc).min(nc);
+                            let active_b_panels = max_jr_end.div_ceil(nr);
+                            if active_b_panels == 0 {
+                                return;
+                            }
+                            T::with_gemm_a_scratch(a_alloc, |a_pack| {
+                                pack_a(mr_eff, kc, &a_pc_base[r0 * ab_rs..], ab_rs, ab_cs, a_pack);
+                                let a_panel = &a_pack[..kc * mr];
+                                for bp_idx in 0..active_b_panels {
+                                    let jr = bp_idx * nr;
+                                    let nr_eff = (nc - jr).min(nr);
+                                    let b_off = bp_idx * kc * nr;
+                                    let b_panel = &b_pack_ro[b_off..b_off + kc * nr];
+                                    let c_off = r0 * c_rs + (jc + jr);
+                                    let c_sub = unsafe {
+                                        let p = c_base;
+                                        std::slice::from_raw_parts_mut(
+                                            p.0.add(c_off),
+                                            c_len - c_off,
+                                        )
+                                    };
+                                    T::gemm_microkernel(
+                                        kc,
+                                        alpha,
+                                        a_panel,
+                                        b_panel,
+                                        T::one(),
+                                        c_sub,
+                                        c_rs,
+                                        1,
+                                        mr_eff,
+                                        nr_eff,
+                                    );
+                                }
+                            });
+                        });
+                    } else {
+                        T::with_gemm_a_scratch(a_alloc, |a_pack| {
+                            for rp in 0..row_panels {
+                                let r0 = row_start_global + rp * mr;
+                                let mr_eff = (n - r0).min(mr);
+                                let max_col = r0 + mr_eff - 1;
+                                let max_jr_end = (max_col + 1).saturating_sub(jc).min(nc);
+                                let active_b_panels = max_jr_end.div_ceil(nr);
+                                if active_b_panels == 0 {
+                                    continue;
+                                }
+                                pack_a(mr_eff, kc, &a_pc_base[r0 * ab_rs..], ab_rs, ab_cs, a_pack);
+                                let a_panel = &a_pack[..kc * mr];
+                                for bp_idx in 0..active_b_panels {
+                                    let jr = bp_idx * nr;
+                                    let nr_eff = (nc - jr).min(nr);
+                                    let b_off = bp_idx * kc * nr;
+                                    let b_panel = &b_pack_ro[b_off..b_off + kc * nr];
+                                    let c_off = r0 * c_rs + (jc + jr);
+                                    let c_sub = unsafe {
+                                        let p = c_base;
+                                        std::slice::from_raw_parts_mut(
+                                            p.0.add(c_off),
+                                            c_len - c_off,
+                                        )
+                                    };
+                                    T::gemm_microkernel(
+                                        kc,
+                                        alpha,
+                                        a_panel,
+                                        b_panel,
+                                        T::one(),
+                                        c_sub,
+                                        c_rs,
+                                        1,
+                                        mr_eff,
+                                        nr_eff,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    pc += kc_max;
+                }
+                jc += nc_max;
+            }
+        });
+    }
 }
 
 /// Verifies that every `(r, c)` coordinate in `view` maps to a strictly distinct element
@@ -920,11 +1240,13 @@ fn gemm_blis_parallel_shared_b<T: Ring>(
     let mc_max = T::GEMM_MC;
     let kc_max = T::GEMM_KC;
 
-    // Pick `nc_max` so `rows * nc_max * sizeof(T) <= 6 MiB` (keeps C slab + b_pack in L2),
-    // clamped between `T::GEMM_NC` and `516`, rounded up to a multiple of `NR`.
+    // Pick balanced `nc_max` so `rows * nc_max * sizeof(T) <= 6 MiB` (keeps C slab + b_pack in L2)
+    // and column slabs are evenly sized (avoids tiny trailing remainder slabs on square matrices).
     let elem_bytes = std::mem::size_of::<T>().max(1);
     let l2_budget_cols = (6 * 1024 * 1024) / (rows.max(1) * elem_bytes);
-    let nc_max = l2_budget_cols.clamp(T::GEMM_NC, 516).div_ceil(nr) * nr;
+    let raw_nc_max = l2_budget_cols.clamp(T::GEMM_NC, 516).div_ceil(nr) * nr;
+    let num_slabs = cols.div_ceil(raw_nc_max).max(1);
+    let nc_max = cols.div_ceil(num_slabs).div_ceil(nr) * nr;
 
     let c_len = c_slice.len();
     let c_base = SyncMutPtr(c_slice.as_mut_ptr());

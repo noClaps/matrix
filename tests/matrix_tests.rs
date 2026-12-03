@@ -660,6 +660,7 @@ fn test_edge_cases_and_f32_decompositions() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn test_large_blocked_decompositions_and_smatrix_4x4() {
     // SMatrix 4×4 f32 & f64 exact comparison against naive_gemm
     let a32 = SMatrix::from_array([
@@ -776,4 +777,119 @@ fn test_large_blocked_decompositions_and_smatrix_4x4() {
     )
     .unwrap();
     assert_close_f64(&recon_w, &wide, 1e-10);
+}
+
+#[test]
+fn test_diagonal_and_square_fast_paths() {
+    let n = 96usize;
+    let diag_vals: Vec<f64> = (0..n)
+        .map(|i| {
+            if i % 3 == 0 {
+                -(i as f64 + 1.0)
+            } else {
+                i as f64 + 1.5
+            }
+        })
+        .collect();
+    let d = Matrix::from_diag(&diag_vals);
+    assert!(d.is_diagonal());
+
+    let dense = rand_f64(n, n, 5555);
+    assert!(!dense.is_diagonal());
+
+    // GEMM diagonal left (D * A) and diagonal right (A * D) with alpha/beta
+    let mut c_left = rand_f64(n, n, 5556);
+    let c_left_orig = c_left.clone();
+    gemm_views(
+        2.0,
+        d.as_view(),
+        dense.as_view(),
+        -0.5,
+        c_left.as_view_mut(),
+    )
+    .unwrap();
+    let expected_left = naive_gemm(&d, &dense)
+        .scale(2.0)
+        .try_add(&c_left_orig.scale(-0.5))
+        .unwrap();
+    assert_close_f64(&c_left, &expected_left, 1e-11);
+
+    let mut c_right = rand_f64(n, n, 5557);
+    let c_right_orig = c_right.clone();
+    gemm_views(
+        1.5,
+        dense.as_view(),
+        d.as_view(),
+        0.25,
+        c_right.as_view_mut(),
+    )
+    .unwrap();
+    let expected_right = naive_gemm(&dense, &d)
+        .scale(1.5)
+        .try_add(&c_right_orig.scale(0.25))
+        .unwrap();
+    assert_close_f64(&c_right, &expected_right, 1e-11);
+
+    // Diagonal decompositions: LU, Cholesky (SPD), QR, SymmetricEigen, SVD
+    let lu = d.lu().unwrap();
+    let rhs = rand_f64(n, 3, 5558);
+    assert_close_f64(&d.matmul(&lu.solve(&rhs).unwrap()).unwrap(), &rhs, 1e-11);
+
+    let pos_diag: Vec<f64> = (0..n).map(|i| (i as f64 + 1.0) * 2.0).collect();
+    let d_spd = Matrix::from_diag(&pos_diag);
+    let chol = d_spd.cholesky().unwrap();
+    assert_close_f64(
+        &matmul_views(chol.l().as_view(), chol.l().t()).unwrap(),
+        &d_spd,
+        1e-12,
+    );
+    assert_eq!(d.cholesky().unwrap_err(), MatrixError::NotPositiveDefinite);
+
+    let qr = d.qr().unwrap();
+    assert_close_f64(&qr.q().matmul(&qr.r()).unwrap(), &d, 1e-12);
+
+    let eig = d.symmetric_eigen().unwrap();
+    for i in 1..n {
+        assert!(eig.eigenvalues[i] >= eig.eigenvalues[i - 1]);
+    }
+    let v = &eig.eigenvectors;
+    let recon_e = matmul_views(
+        v.matmul(&Matrix::from_diag(&eig.eigenvalues))
+            .unwrap()
+            .as_view(),
+        v.t(),
+    )
+    .unwrap();
+    assert_close_f64(&recon_e, &d, 1e-12);
+
+    let svd = d.svd().unwrap();
+    for i in 1..n {
+        assert!(svd.s[i - 1] >= svd.s[i]);
+    }
+    let recon_s = matmul_views(
+        svd.u.matmul(&Matrix::from_diag(&svd.s)).unwrap().as_view(),
+        svd.v.t(),
+    )
+    .unwrap();
+    assert_close_f64(&recon_s, &d, 1e-12);
+
+    // Square transpose & transpose_in_place
+    let mut sq = dense.clone();
+    sq.transpose_in_place().unwrap();
+    assert_eq!(sq, dense.transpose());
+    assert!(rand_f64(5, 7, 1).transpose_in_place().is_err());
+
+    // Square SMatrix 2x2 and 3x3 matmul & try_inverse
+    let s2 = SMatrix::from_array([[4.0f64, 7.0], [2.0, 6.0]]);
+    assert_close_f64(
+        &(s2 * s2.try_inverse().unwrap()).to_matrix(),
+        &Matrix::eye(2),
+        1e-12,
+    );
+    let s3 = SMatrix::from_array([[1.0f64, 2.0, 3.0], [0.0, 1.0, 4.0], [5.0, 6.0, 0.0]]);
+    assert_close_f64(
+        &(s3 * s3.try_inverse().unwrap()).to_matrix(),
+        &Matrix::eye(3),
+        1e-12,
+    );
 }

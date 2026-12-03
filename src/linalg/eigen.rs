@@ -1,5 +1,5 @@
 use crate::error::{MatrixError, Result};
-use crate::gemm::gemm_raw;
+use crate::gemm::syr2k_lower_raw;
 use crate::linalg::{
     apply_givens_parallel, apply_wy_block_to_identity_panel, build_wy_t, fast_hypot,
 };
@@ -61,6 +61,25 @@ impl<T: Float> SymmetricEigen<T> {
             return Ok(Self {
                 eigenvalues: vec![a[(0, 0)]],
                 eigenvectors: Matrix::eye(1),
+            });
+        }
+
+        // O(1)-probed diagonal fast path: eigenvalues are sorted diagonal entries, V is permutation
+        if a.is_diagonal() {
+            let mut perm: Vec<usize> = (0..n).collect();
+            perm.sort_by(|&i, &j| {
+                a[(i, i)]
+                    .partial_cmp(&a[(j, j)])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let eigenvalues: Vec<T> = perm.iter().map(|&p| a[(p, p)]).collect();
+            let mut eigenvectors = Matrix::zeros(n, n);
+            for (col, &row) in perm.iter().enumerate() {
+                eigenvectors[(row, col)] = T::one();
+            }
+            return Ok(Self {
+                eigenvalues,
+                eigenvectors,
             });
         }
 
@@ -240,42 +259,21 @@ fn sytrd_lower_blocked<T: Float>(a: &mut Matrix<T>, d: &mut [T], e: &mut [T], ta
             }
         }
 
-        // Trailing symmetric rank-2k update on `A_sub[nb..m, nb..m]`:
-        // A22 -= V_bot * W_bot^T + W_bot * V_bot^T
+        // Trailing symmetric lower-triangle-only rank-2k update on `A_sub[nb..m, nb..m]`:
+        // A22_lower -= V_bot * W_bot^T + W_bot * V_bot^T
         let m2 = m - nb;
         let a22 = unsafe { a_sub.add(nb * n + nb) };
         unsafe {
-            gemm_raw(
-                m2,
+            syr2k_lower_raw(
                 m2,
                 nb,
                 -T::one(),
                 v_col.as_ptr().add(nb),
-                1,
-                m,
-                w_col.as_ptr().add(nb),
-                m,
-                1,
-                T::one(),
-                a22,
-                n,
-                1,
-            );
-            gemm_raw(
-                m2,
-                m2,
-                nb,
-                -T::one(),
                 w_col.as_ptr().add(nb),
                 1,
                 m,
-                v_col.as_ptr().add(nb),
-                m,
-                1,
-                T::one(),
                 a22,
                 n,
-                1,
             );
         }
 

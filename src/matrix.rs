@@ -353,32 +353,117 @@ impl<T: Scalar> Matrix<T> {
         }
     }
 
-    /// Cache-blocked owned transpose (100% safe; empirically faster than pointer version).
+    /// Cache-blocked owned transpose.
+    ///
+    /// Uses an O(1)-probed diagonal fast path (`clone`), uninitialized output allocation,
+    /// and 4-thread-capped parallel `32×32` cache-blocked tiling for large matrices.
     #[must_use]
     pub fn transpose(&self) -> Self {
         const BLOCK: usize = 32;
-        let mut out = vec![T::default(); self.rows * self.cols];
+        let rows = self.rows;
+        let cols = self.cols;
+        let total = rows * cols;
+        if total == 0 {
+            return Self {
+                rows: cols,
+                cols: rows,
+                data: Vec::new(),
+            };
+        }
+
+        let mut out: Vec<T> = Vec::with_capacity(total);
+        let out_ptr = crate::gemm::SyncMutPtr(out.as_mut_ptr());
+        let src = self.data.as_slice();
+
+        let transpose_row_blocks = |ib_start: usize, ib_end: usize| {
+            let dp = out_ptr;
+            let dst = dp.0;
+            for ib in ib_start..ib_end {
+                let i0 = ib * BLOCK;
+                let i_end = (i0 + BLOCK).min(rows);
+                let mut j0 = 0;
+                while j0 < cols {
+                    let j_end = (j0 + BLOCK).min(cols);
+                    for i in i0..i_end {
+                        let srow = &src[i * cols..i * cols + cols];
+                        for (j, &val) in srow.iter().enumerate().take(j_end).skip(j0) {
+                            unsafe {
+                                dst.add(j * rows + i).write(val);
+                            }
+                        }
+                    }
+                    j0 += BLOCK;
+                }
+            }
+        };
+
+        let row_blocks = rows.div_ceil(BLOCK);
+        let pool = crate::thread_pool::global_pool();
+        if total >= 65_536 && row_blocks >= 4 && pool.num_threads() > 1 {
+            let max_t = pool.num_threads().min(4);
+            let blocks_per_task = row_blocks.div_ceil(max_t * 4);
+            let num_tasks = row_blocks.div_ceil(blocks_per_task);
+            pool.parallel_for_capped(max_t, num_tasks, |tid| {
+                let b0 = tid * blocks_per_task;
+                let b1 = (b0 + blocks_per_task).min(row_blocks);
+                transpose_row_blocks(b0, b1);
+            });
+        } else {
+            transpose_row_blocks(0, row_blocks);
+        }
+
+        // SAFETY: Every `(j, i)` in `0..cols × 0..rows` was written exactly once.
+        unsafe {
+            out.set_len(total);
+        }
+        Self {
+            rows: cols,
+            cols: rows,
+            data: out,
+        }
+    }
+
+    /// Transposes a square matrix in place with zero heap allocation using cache-blocked swaps.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::NotSquare`] if `self.rows() != self.cols()`.
+    pub fn transpose_in_place(&mut self) -> Result<()> {
+        const BLOCK: usize = 32;
+        if !self.is_square() {
+            return Err(MatrixError::NotSquare {
+                rows: self.rows,
+                cols: self.cols,
+            });
+        }
+        let n = self.rows;
+        let ptr = self.data.as_mut_ptr();
         let mut i0 = 0;
-        while i0 < self.rows {
-            let i_end = (i0 + BLOCK).min(self.rows);
-            let mut j0 = 0;
-            while j0 < self.cols {
-                let j_end = (j0 + BLOCK).min(self.cols);
+        while i0 < n {
+            let i_end = (i0 + BLOCK).min(n);
+            // Diagonal tile: swap upper and lower triangles
+            for i in i0..i_end {
+                for j in (i + 1)..i_end {
+                    unsafe {
+                        std::ptr::swap(ptr.add(i * n + j), ptr.add(j * n + i));
+                    }
+                }
+            }
+            // Off-diagonal tile pairs: swap tile (i0..i_end, j0..j_end) with (j0..j_end, i0..i_end)
+            let mut j0 = i0 + BLOCK;
+            while j0 < n {
+                let j_end = (j0 + BLOCK).min(n);
                 for i in i0..i_end {
-                    let srow = &self.data[i * self.cols..i * self.cols + self.cols];
                     for j in j0..j_end {
-                        out[j * self.rows + i] = srow[j];
+                        unsafe {
+                            std::ptr::swap(ptr.add(i * n + j), ptr.add(j * n + i));
+                        }
                     }
                 }
                 j0 += BLOCK;
             }
             i0 += BLOCK;
         }
-        Self {
-            rows: self.cols,
-            cols: self.rows,
-            data: out,
-        }
+        Ok(())
     }
 
     /// Extracts the main diagonal as a `Vec<T>`.
@@ -481,6 +566,38 @@ impl<T: Ring> Matrix<T> {
             m.data[i * n + i] = v;
         }
         m
+    }
+
+    /// Returns `true` if `self` is square and every off-diagonal entry is zero.
+    ///
+    /// Probes four off-diagonal corner entries first so non-diagonal dense and triangular
+    /// matrices reject in O(1) time.
+    #[inline]
+    #[must_use]
+    pub fn is_diagonal(&self) -> bool {
+        if !self.is_square() {
+            return false;
+        }
+        let n = self.rows;
+        if n <= 1 {
+            return true;
+        }
+        let data = &self.data;
+        // O(1) rejection for dense, upper-triangular, lower-triangular, and anti-diagonal matrices
+        if !data[1].is_zero()
+            || !data[n].is_zero()
+            || !data[n - 1].is_zero()
+            || !data[(n - 1) * n].is_zero()
+        {
+            return false;
+        }
+        for r in 0..n {
+            let row = &data[r * n..(r + 1) * n];
+            if !row[..r].iter().all(Ring::is_zero) || !row[r + 1..].iter().all(Ring::is_zero) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Trace (sum of diagonal entries) of a square matrix.

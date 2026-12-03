@@ -224,6 +224,37 @@ impl<T: Ring, const R: usize, const C: usize> SMatrix<T, R, C> {
     #[inline]
     #[must_use]
     pub fn matmul<const P: usize>(&self, rhs: &SMatrix<T, C, P>) -> SMatrix<T, R, P> {
+        if R == 2 && C == 2 && P == 2 {
+            let mut out = SMatrix::<T, R, P>::zeros();
+            let a00 = self.data[0][0];
+            let a01 = self.data[0][1];
+            let a10 = self.data[1][0];
+            let a11 = self.data[1][1];
+            let b00 = rhs.data[0][0];
+            let b01 = rhs.data[0][1];
+            let b10 = rhs.data[1][0];
+            let b11 = rhs.data[1][1];
+            out.data[0][0] = a00.mul_add(b00, a01 * b10);
+            out.data[0][1] = a00.mul_add(b01, a01 * b11);
+            out.data[1][0] = a10.mul_add(b00, a11 * b10);
+            out.data[1][1] = a10.mul_add(b01, a11 * b11);
+            return out;
+        }
+        if R == 3 && C == 3 && P == 3 {
+            let mut out = SMatrix::<T, R, P>::zeros();
+            for i in 0..3 {
+                let ai0 = self.data[i][0];
+                let ai1 = self.data[i][1];
+                let ai2 = self.data[i][2];
+                for j in 0..3 {
+                    out.data[i][j] = ai2.mul_add(
+                        rhs.data[2][j],
+                        ai1.mul_add(rhs.data[1][j], ai0 * rhs.data[0][j]),
+                    );
+                }
+            }
+            return out;
+        }
         if R == 4 && C == 4 && P == 4 {
             // SAFETY: Const generics guarantee `R == C == P == 4`, so `[[T; 4]; 4]` has the
             // exact same size, alignment, and contiguous row-major layout as `[T; 16]`.
@@ -418,6 +449,47 @@ impl<T: PivotNorm, const N: usize> SMatrix<T, N, N> {
             }
             let mut out = Self::zeros();
             out.data[0][0] = v.inv();
+            return Ok(out);
+        }
+        if N == 2 {
+            let d = self.data[0][0] * self.data[1][1] - self.data[0][1] * self.data[1][0];
+            if d.pivot_norm() <= T::pivot_tol() {
+                return Err(MatrixError::SingularMatrix);
+            }
+            let inv_d = d.inv();
+            let mut out = Self::zeros();
+            out.data[0][0] = self.data[1][1] * inv_d;
+            out.data[0][1] = -self.data[0][1] * inv_d;
+            out.data[1][0] = -self.data[1][0] * inv_d;
+            out.data[1][1] = self.data[0][0] * inv_d;
+            return Ok(out);
+        }
+        if N == 3 {
+            let a = &self.data;
+            let c00 = a[1][1] * a[2][2] - a[1][2] * a[2][1];
+            let c01 = -(a[1][0] * a[2][2] - a[1][2] * a[2][0]);
+            let c02 = a[1][0] * a[2][1] - a[1][1] * a[2][0];
+            let det = a[0][0] * c00 + a[0][1] * c01 + a[0][2] * c02;
+            if det.pivot_norm() <= T::pivot_tol() {
+                return Err(MatrixError::SingularMatrix);
+            }
+            let inv_det = det.inv();
+            let c10 = -(a[0][1] * a[2][2] - a[0][2] * a[2][1]);
+            let c11 = a[0][0] * a[2][2] - a[0][2] * a[2][0];
+            let c12 = -(a[0][0] * a[2][1] - a[0][1] * a[2][0]);
+            let c20 = a[0][1] * a[1][2] - a[0][2] * a[1][1];
+            let c21 = -(a[0][0] * a[1][2] - a[0][2] * a[1][0]);
+            let c22 = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+            let mut out = Self::zeros();
+            out.data[0][0] = c00 * inv_det;
+            out.data[0][1] = c10 * inv_det;
+            out.data[0][2] = c20 * inv_det;
+            out.data[1][0] = c01 * inv_det;
+            out.data[1][1] = c11 * inv_det;
+            out.data[1][2] = c21 * inv_det;
+            out.data[2][0] = c02 * inv_det;
+            out.data[2][1] = c12 * inv_det;
+            out.data[2][2] = c22 * inv_det;
             return Ok(out);
         }
         let lu = crate::linalg::Lu::decompose(&self.to_matrix())?;
