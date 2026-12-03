@@ -31,90 +31,96 @@ pub struct Cholesky<T> {
 
 impl<T: Float> Cholesky<T> {
     /// Computes the lower-triangular Cholesky factor `L` such that `A = L * L^T`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::NotSquare`] if `a` is not square, or
+    /// [`MatrixError::NotPositiveDefinite`] if `a` is not symmetric positive definite.
     pub fn decompose(a: &Matrix<T>) -> Result<Self> {
+        const NB: usize = 64;
         if !a.is_square() {
             return Err(MatrixError::NotSquare {
                 rows: a.rows(),
                 cols: a.cols(),
             });
         }
-        let n = a.rows();
-        let mut l = Matrix::zeros(n, n);
+        let dim = a.rows();
+        let mut lower = Matrix::zeros(dim, dim);
         // Copy lower triangle
-        for i in 0..n {
-            for j in 0..=i {
-                l[(i, j)] = a[(i, j)];
+        for row in 0..dim {
+            for col in 0..=row {
+                lower[(row, col)] = a[(row, col)];
             }
         }
 
-        const NB: usize = 64;
-        let mut k = 0;
-        while k < n {
-            let nb = (n - k).min(NB);
-            let k_end = k + nb;
+        let mut blk = 0;
+        while blk < dim {
+            let nb = (dim - blk).min(NB);
+            let blk_end = blk + nb;
 
-            // 1. Unblocked Cholesky on diagonal block L11 (k..k_end, k..k_end)
-            for j in k..k_end {
-                let mut sum = l[(j, j)];
-                for p in k..j {
-                    let ljp = l[(j, p)];
+            // 1. Unblocked Cholesky on diagonal block L11 (blk..blk_end, blk..blk_end)
+            for col in blk..blk_end {
+                let mut sum = lower[(col, col)];
+                for p in blk..col {
+                    let ljp = lower[(col, p)];
                     sum -= ljp * ljp;
                 }
-                if !(sum > T::zero()) || !sum.is_finite() {
+                if sum <= T::zero() || !sum.is_finite() {
                     return Err(MatrixError::NotPositiveDefinite);
                 }
                 let diag = sum.sqrt();
-                l[(j, j)] = diag;
+                lower[(col, col)] = diag;
                 let inv_diag = diag.inv();
 
-                for i in (j + 1)..k_end {
-                    let mut s = l[(i, j)];
-                    for p in k..j {
-                        s -= l[(i, p)] * l[(j, p)];
+                for row in (col + 1)..blk_end {
+                    let mut acc = lower[(row, col)];
+                    for p in blk..col {
+                        acc -= lower[(row, p)] * lower[(col, p)];
                     }
-                    l[(i, j)] = s * inv_diag;
+                    lower[(row, col)] = acc * inv_diag;
                 }
             }
 
             // 2. Solve L21 = A21 * L11^{-T}
-            if k_end < n {
-                for j in k..k_end {
-                    let inv_diag = l[(j, j)].inv();
-                    for i in k_end..n {
-                        let mut s = l[(i, j)];
-                        for p in k..j {
-                            s -= l[(i, p)] * l[(j, p)];
+            if blk_end < dim {
+                for col in blk..blk_end {
+                    let inv_diag = lower[(col, col)].inv();
+                    for row in blk_end..dim {
+                        let mut acc = lower[(row, col)];
+                        for p in blk..col {
+                            acc -= lower[(row, p)] * lower[(col, p)];
                         }
-                        l[(i, j)] = s * inv_diag;
+                        lower[(row, col)] = acc * inv_diag;
                     }
                 }
 
                 // 3. Trailing update: A22 -= L21 * L21^T via GEMM
-                let l21 = l.slice(k_end..n, k..k_end)?.to_owned_matrix();
-                let a22 = l.slice_mut(k_end..n, k_end..n)?;
+                let l21 = lower.slice(blk_end..dim, blk..blk_end)?.to_owned_matrix();
+                let a22 = lower.slice_mut(blk_end..dim, blk_end..dim)?;
                 gemm_views(-T::one(), l21.as_view(), l21.t(), T::one(), a22)?;
 
                 // Zero strict upper triangle of updated A22 block
-                for i in k_end..n {
-                    for j in (i + 1)..n {
-                        l[(i, j)] = T::zero();
+                for row in blk_end..dim {
+                    for col in (row + 1)..dim {
+                        lower[(row, col)] = T::zero();
                     }
                 }
             }
 
-            k = k_end;
+            blk = blk_end;
         }
 
-        Ok(Self { l })
+        Ok(Self { l: lower })
     }
 
     /// Returns the lower-triangular factor `L`.
     #[inline]
+    #[must_use]
     pub fn l(&self) -> &Matrix<T> {
         &self.l
     }
 
     /// Determinant `det(A) = (prod_i L_{ii})^2`.
+    #[must_use]
     pub fn det(&self) -> T {
         let mut prod = T::one();
         for i in 0..self.l.rows() {
@@ -124,6 +130,9 @@ impl<T: Float> Cholesky<T> {
     }
 
     /// Solves `A * X = B` (`L * L^T * X = B`).
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `b.rows() != self.l().rows()`.
     pub fn solve(&self, b: &Matrix<T>) -> Result<Matrix<T>> {
         let n = self.l.rows();
         if b.rows() != n {
@@ -143,11 +152,7 @@ impl<T: Float> Cholesky<T> {
                     let neg_lik = -lik;
                     let data = x.as_mut_slice();
                     let (top, bot) = data.split_at_mut(i * nrhs);
-                    T::axpy_contiguous(
-                        neg_lik,
-                        &top[k * nrhs..(k + 1) * nrhs],
-                        &mut bot[..nrhs],
-                    );
+                    T::axpy_contiguous(neg_lik, &top[k * nrhs..(k + 1) * nrhs], &mut bot[..nrhs]);
                 }
             }
             let inv_d = self.l[(i, i)].inv();
@@ -164,11 +169,7 @@ impl<T: Float> Cholesky<T> {
                     let neg_lki = -lki;
                     let data = x.as_mut_slice();
                     let (top, bot) = data.split_at_mut(k * nrhs);
-                    T::axpy_contiguous(
-                        neg_lki,
-                        &bot[..nrhs],
-                        &mut top[i * nrhs..(i + 1) * nrhs],
-                    );
+                    T::axpy_contiguous(neg_lki, &bot[..nrhs], &mut top[i * nrhs..(i + 1) * nrhs]);
                 }
             }
             let inv_d = self.l[(i, i)].inv();
@@ -181,6 +182,9 @@ impl<T: Float> Cholesky<T> {
     }
 
     /// Computes `A^{-1}` using the Cholesky factor.
+    ///
+    /// # Errors
+    /// Never fails for a valid Cholesky factor (propagates [`Self::solve`] signature).
     pub fn inverse(&self) -> Result<Matrix<T>> {
         let n = self.l.rows();
         self.solve(&Matrix::eye(n))
@@ -189,6 +193,9 @@ impl<T: Float> Cholesky<T> {
 
 impl<T: Float> Matrix<T> {
     /// Computes the Cholesky decomposition `A = L * L^T` for a symmetric positive definite matrix.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::NotSquare`] or [`MatrixError::NotPositiveDefinite`].
     #[inline]
     pub fn cholesky(&self) -> Result<Cholesky<T>> {
         Cholesky::decompose(self)

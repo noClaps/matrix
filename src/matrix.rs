@@ -21,13 +21,17 @@ pub struct Matrix<T> {
 }
 
 impl<T> Matrix<T> {
-    #[inline(always)]
+    #[inline]
     pub(crate) fn from_vec_unchecked(rows: usize, cols: usize, data: Vec<T>) -> Self {
         debug_assert_eq!(rows * cols, data.len());
         Self { rows, cols, data }
     }
 
     /// Creates a matrix from a flat row-major `Vec<T>`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::InvalidArgument`] on dimension overflow or
+    /// [`MatrixError::InvalidLength`] if `data.len() != rows * cols`.
     pub fn from_vec(rows: usize, cols: usize, data: Vec<T>) -> Result<Self> {
         let expected = rows
             .checked_mul(cols)
@@ -42,55 +46,63 @@ impl<T> Matrix<T> {
     }
 
     /// Returns the number of rows `m`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn rows(&self) -> usize {
         self.rows
     }
 
     /// Returns the number of columns `n`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn cols(&self) -> usize {
         self.cols
     }
 
     /// Returns the `(rows, cols)` dimensions of the matrix.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn shape(&self) -> (usize, usize) {
         (self.rows, self.cols)
     }
 
     /// Returns the total number of elements (`rows * cols`).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
     /// Returns `true` if `rows == 0 || cols == 0`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 
     /// Returns `true` if `rows == cols`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_square(&self) -> bool {
         self.rows == self.cols
     }
 
     /// Returns a contiguous row-major slice of all matrix elements.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn as_slice(&self) -> &[T] {
         &self.data
     }
 
     /// Returns a mutable contiguous row-major slice of all matrix elements.
-    #[inline(always)]
+    #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         &mut self.data
     }
 
     /// Consumes the matrix and returns its backing row-major `Vec<T>`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn into_vec(self) -> Vec<T> {
         self.data
     }
@@ -100,8 +112,13 @@ impl<T> Matrix<T> {
     /// # Panics
     /// Panics if `r >= self.rows()`.
     #[inline]
+    #[must_use]
     pub fn row(&self, r: usize) -> &[T] {
-        assert!(r < self.rows, "row {} out of bounds for {} rows", r, self.rows);
+        assert!(
+            r < self.rows,
+            "row {r} out of bounds for {} rows",
+            self.rows
+        );
         &self.data[r * self.cols..(r + 1) * self.cols]
     }
 
@@ -111,13 +128,18 @@ impl<T> Matrix<T> {
     /// Panics if `r >= self.rows()`.
     #[inline]
     pub fn row_mut(&mut self, r: usize) -> &mut [T] {
-        assert!(r < self.rows, "row {} out of bounds for {} rows", r, self.rows);
+        assert!(
+            r < self.rows,
+            "row {r} out of bounds for {} rows",
+            self.rows
+        );
         let cols = self.cols;
         &mut self.data[r * cols..(r + 1) * cols]
     }
 
     /// Returns a reference to element `(r, c)`, or `None` if out of bounds.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn get(&self, r: usize, c: usize) -> Option<&T> {
         if r < self.rows && c < self.cols {
             Some(&self.data[r * self.cols + c])
@@ -127,7 +149,7 @@ impl<T> Matrix<T> {
     }
 
     /// Returns a mutable reference to element `(r, c)`, or `None` if out of bounds.
-    #[inline(always)]
+    #[inline]
     pub fn get_mut(&mut self, r: usize, c: usize) -> Option<&mut T> {
         if r < self.rows && c < self.cols {
             let cols = self.cols;
@@ -138,7 +160,8 @@ impl<T> Matrix<T> {
     }
 
     /// Returns a zero-copy read-only view of the entire matrix.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn as_view(&self) -> MatrixView<'_, T> {
         MatrixView {
             data: &self.data,
@@ -151,7 +174,7 @@ impl<T> Matrix<T> {
     }
 
     /// Returns a zero-copy mutable view of the entire matrix.
-    #[inline(always)]
+    #[inline]
     pub fn as_view_mut(&mut self) -> MatrixViewMut<'_, T> {
         MatrixViewMut {
             data: &mut self.data,
@@ -164,24 +187,31 @@ impl<T> Matrix<T> {
     }
 
     /// Zero-copy transpose view.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn t(&self) -> MatrixView<'_, T> {
         self.as_view().t()
     }
 
     /// Zero-copy mutable transpose view.
-    #[inline(always)]
+    #[inline]
     pub fn t_mut(&mut self) -> MatrixViewMut<'_, T> {
         self.as_view_mut().t_mut()
     }
 
     /// Zero-copy submatrix slice view.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::OutOfBounds`] if `rows` or `cols` exceeds the matrix bounds.
     #[inline]
     pub fn slice(&self, rows: Range<usize>, cols: Range<usize>) -> Result<MatrixView<'_, T>> {
         self.as_view().slice(rows, cols)
     }
 
     /// Zero-copy mutable submatrix slice view.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::OutOfBounds`] if `rows` or `cols` exceeds the matrix bounds.
     #[inline]
     pub fn slice_mut(
         &mut self,
@@ -192,6 +222,10 @@ impl<T> Matrix<T> {
     }
 
     /// Reshapes the matrix in-place without copying data.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::InvalidArgument`] on overflow or [`MatrixError::InvalidLength`]
+    /// if `rows * cols != self.len()`.
     pub fn reshape(&mut self, rows: usize, cols: usize) -> Result<()> {
         let new_len = rows
             .checked_mul(cols)
@@ -208,12 +242,19 @@ impl<T> Matrix<T> {
     }
 
     /// Consumes the matrix and returns it reshaped without copying data.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::InvalidArgument`] on overflow or [`MatrixError::InvalidLength`]
+    /// if `rows * cols != self.len()`.
     pub fn into_shape(mut self, rows: usize, cols: usize) -> Result<Self> {
         self.reshape(rows, cols)?;
         Ok(self)
     }
 
     /// Swaps two rows in place.
+    ///
+    /// # Panics
+    /// Panics if `r1 >= self.rows()` or `r2 >= self.rows()`.
     pub fn swap_rows(&mut self, r1: usize, r2: usize) {
         assert!(r1 < self.rows && r2 < self.rows);
         if r1 == r2 || self.cols == 0 {
@@ -228,6 +269,7 @@ impl<T> Matrix<T> {
 
 impl<T: Scalar> Matrix<T> {
     /// Creates a matrix initialized to `T::default()`.
+    #[must_use]
     pub fn zeros_shape(rows: usize, cols: usize) -> Self {
         Self {
             rows,
@@ -237,6 +279,7 @@ impl<T: Scalar> Matrix<T> {
     }
 
     /// Creates a matrix filled with `value`.
+    #[must_use]
     pub fn full(rows: usize, cols: usize, value: T) -> Self {
         Self {
             rows,
@@ -246,11 +289,17 @@ impl<T: Scalar> Matrix<T> {
     }
 
     /// Creates a matrix from a row-major slice.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::InvalidLength`] if `slice.len() != rows * cols`.
     pub fn from_slice(rows: usize, cols: usize, slice: &[T]) -> Result<Self> {
         Self::from_vec(rows, cols, slice.to_vec())
     }
 
     /// Creates a matrix from a slice of equal-length row slices.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::InvalidLength`] if rows have inconsistent lengths.
     pub fn from_rows(rows_data: &[&[T]]) -> Result<Self> {
         let rows = rows_data.len();
         if rows == 0 {
@@ -271,6 +320,7 @@ impl<T: Scalar> Matrix<T> {
     }
 
     /// Creates a matrix by calling `f(row, col)` for every entry.
+    #[must_use]
     pub fn from_fn<F: FnMut(usize, usize) -> T>(rows: usize, cols: usize, mut f: F) -> Self {
         let mut data = Vec::with_capacity(rows * cols);
         for r in 0..rows {
@@ -282,6 +332,7 @@ impl<T: Scalar> Matrix<T> {
     }
 
     /// Creates a column vector (`len × 1`).
+    #[must_use]
     pub fn from_col_vec(data: Vec<T>) -> Self {
         let rows = data.len();
         Self {
@@ -292,6 +343,7 @@ impl<T: Scalar> Matrix<T> {
     }
 
     /// Creates a row vector (`1 × len`).
+    #[must_use]
     pub fn from_row_vec(data: Vec<T>) -> Self {
         let cols = data.len();
         Self {
@@ -302,24 +354,25 @@ impl<T: Scalar> Matrix<T> {
     }
 
     /// Cache-blocked owned transpose (100% safe; empirically faster than pointer version).
+    #[must_use]
     pub fn transpose(&self) -> Self {
+        const BLOCK: usize = 32;
         let mut out = vec![T::default(); self.rows * self.cols];
-        const B: usize = 32;
         let mut i0 = 0;
         while i0 < self.rows {
-            let i_end = (i0 + B).min(self.rows);
+            let i_end = (i0 + BLOCK).min(self.rows);
             let mut j0 = 0;
             while j0 < self.cols {
-                let j_end = (j0 + B).min(self.cols);
+                let j_end = (j0 + BLOCK).min(self.cols);
                 for i in i0..i_end {
                     let srow = &self.data[i * self.cols..i * self.cols + self.cols];
                     for j in j0..j_end {
                         out[j * self.rows + i] = srow[j];
                     }
                 }
-                j0 += B;
+                j0 += BLOCK;
             }
-            i0 += B;
+            i0 += BLOCK;
         }
         Self {
             rows: self.cols,
@@ -329,12 +382,14 @@ impl<T: Scalar> Matrix<T> {
     }
 
     /// Extracts the main diagonal as a `Vec<T>`.
+    #[must_use]
     pub fn diag(&self) -> Vec<T> {
         let n = self.rows.min(self.cols);
         (0..n).map(|i| self.data[i * self.cols + i]).collect()
     }
 
     /// Applies `f` to every element, returning a new matrix.
+    #[must_use]
     pub fn map<U: Scalar, F: FnMut(T) -> U>(&self, mut f: F) -> Matrix<U> {
         let data: Vec<U> = self.data.iter().map(|&x| f(x)).collect();
         Matrix {
@@ -352,6 +407,9 @@ impl<T: Scalar> Matrix<T> {
     }
 
     /// Elementwise binary map over two equal-shape matrices.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `self.shape() != other.shape()`.
     pub fn zip_with<U: Scalar, V: Scalar, F: FnMut(T, U) -> V>(
         &self,
         other: &Matrix<U>,
@@ -385,6 +443,7 @@ impl<T: Scalar> Matrix<T> {
 
 impl<T: Ring> Matrix<T> {
     /// Creates a `rows × cols` zero matrix.
+    #[must_use]
     pub fn zeros(rows: usize, cols: usize) -> Self {
         Self {
             rows,
@@ -394,6 +453,7 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// Creates a `rows × cols` matrix of ones.
+    #[must_use]
     pub fn ones(rows: usize, cols: usize) -> Self {
         Self {
             rows,
@@ -403,6 +463,7 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// Creates an `n × n` identity matrix.
+    #[must_use]
     pub fn eye(n: usize) -> Self {
         let mut m = Self::zeros(n, n);
         for i in 0..n {
@@ -412,6 +473,7 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// Creates a diagonal matrix from the given diagonal entries.
+    #[must_use]
     pub fn from_diag(diag: &[T]) -> Self {
         let n = diag.len();
         let mut m = Self::zeros(n, n);
@@ -422,6 +484,9 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// Trace (sum of diagonal entries) of a square matrix.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::NotSquare`] if `self.rows() != self.cols()`.
     pub fn trace(&self) -> Result<T> {
         if !self.is_square() {
             return Err(MatrixError::NotSquare {
@@ -437,6 +502,9 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// Fallible elementwise addition.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `self.shape() != rhs.shape()`.
     pub fn try_add(&self, rhs: &Self) -> Result<Self> {
         if self.shape() != rhs.shape() {
             return Err(MatrixError::DimensionMismatch {
@@ -450,6 +518,9 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// Fallible elementwise subtraction.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `self.shape() != rhs.shape()`.
     pub fn try_sub(&self, rhs: &Self) -> Result<Self> {
         if self.shape() != rhs.shape() {
             return Err(MatrixError::DimensionMismatch {
@@ -463,6 +534,9 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// Hadamard (elementwise) product.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `self.shape() != rhs.shape()`.
     pub fn hadamard(&self, rhs: &Self) -> Result<Self> {
         if self.shape() != rhs.shape() {
             return Err(MatrixError::DimensionMismatch {
@@ -476,6 +550,7 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// Scalar multiplication `alpha * self`.
+    #[must_use]
     pub fn scale(&self, alpha: T) -> Self {
         let mut out = vec![T::zero(); self.data.len()];
         T::scale_contiguous(alpha, &self.data, &mut out);
@@ -490,6 +565,9 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// In-place AXPY: `self += alpha * x`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `self.shape() != x.shape()`.
     pub fn axpy(&mut self, alpha: T, x: &Self) -> Result<()> {
         if self.shape() != x.shape() {
             return Err(MatrixError::DimensionMismatch {
@@ -502,6 +580,9 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// Inner (Frobenius / dot) product of two equal-shape matrices.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `self.shape() != rhs.shape()`.
     pub fn dot(&self, rhs: &Self) -> Result<T> {
         if self.shape() != rhs.shape() {
             return Err(MatrixError::DimensionMismatch {
@@ -513,6 +594,7 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// Outer product `u * v^T` from two 1D slices, returning an `u.len() × v.len()` matrix.
+    #[must_use]
     pub fn outer(u: &[T], v: &[T]) -> Self {
         let m = u.len();
         let n = v.len();
@@ -528,12 +610,18 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// High-performance matrix multiplication `self * rhs`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `self.cols() != rhs.rows()`.
     #[inline]
     pub fn matmul(&self, rhs: &Self) -> Result<Self> {
         crate::gemm::matmul_views(self.as_view(), rhs.as_view())
     }
 
     /// High-performance matrix multiplication writing directly into pre-allocated `out`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if inner or output dimensions do not match.
     #[inline]
     pub fn matmul_into(&self, rhs: &Self, out: &mut Self) -> Result<()> {
         crate::gemm::gemm_views(
@@ -546,6 +634,9 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// General matrix multiplication `self = alpha * a * b + beta * self`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `a`, `b`, and `self` dimensions are incompatible.
     #[inline]
     pub fn gemm_in_place(
         &mut self,
@@ -559,18 +650,19 @@ impl<T: Ring> Matrix<T> {
 
     /// Kronecker product `self ⊗ rhs` of size `(m*p) × (n*q)`.
     #[inline]
+    #[must_use]
     pub fn kron(&self, rhs: &Self) -> Self {
         crate::ops::kronecker_views(self.as_view(), rhs.as_view())
     }
 
     /// Sum of all entries.
+    #[must_use]
     pub fn sum(&self) -> T {
         let mut s0 = T::zero();
         let mut s1 = T::zero();
         let mut s2 = T::zero();
         let mut s3 = T::zero();
-        let chunks = self.data.chunks_exact(4);
-        let rem = chunks.remainder();
+        let (chunks, rem) = self.data.as_chunks::<4>();
         for c in chunks {
             s0 += c[0];
             s1 += c[1];
@@ -587,6 +679,9 @@ impl<T: Ring> Matrix<T> {
 
 impl<T: Field> Matrix<T> {
     /// Elementwise division.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `self.shape() != rhs.shape()`.
     pub fn elementwise_div(&self, rhs: &Self) -> Result<Self> {
         if self.shape() != rhs.shape() {
             return Err(MatrixError::DimensionMismatch {
@@ -606,22 +701,26 @@ impl<T: Field> Matrix<T> {
 
 impl<T: Float> Matrix<T> {
     /// Frobenius (L2) norm `sqrt(sum_ij a_ij^2)`.
+    #[must_use]
     pub fn norm_fro(&self) -> T {
         T::dot_contiguous(&self.data, &self.data).sqrt()
     }
 
     /// Alias for Frobenius / Euclidean L2 norm.
     #[inline]
+    #[must_use]
     pub fn norm_l2(&self) -> T {
         self.norm_fro()
     }
 
     /// Entrywise L1 norm `sum_ij |a_ij|`.
+    #[must_use]
     pub fn norm_l1(&self) -> T {
         self.data.iter().fold(T::zero(), |acc, &x| acc + x.abs())
     }
 
     /// Induced infinity norm (maximum absolute row sum) `max_i sum_j |a_ij|`.
+    #[must_use]
     pub fn norm_inf(&self) -> T {
         let mut best = T::zero();
         for r in 0..self.rows {
@@ -634,6 +733,7 @@ impl<T: Float> Matrix<T> {
     }
 
     /// Maximum absolute entry `max_ij |a_ij|`.
+    #[must_use]
     pub fn norm_max(&self) -> T {
         self.data
             .iter()
@@ -641,6 +741,9 @@ impl<T: Float> Matrix<T> {
     }
 
     /// Mean of all entries.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::InvalidArgument`] if the matrix is empty.
     pub fn mean(&self) -> Result<T> {
         if self.is_empty() {
             return Err(MatrixError::InvalidArgument("mean of empty matrix"));
@@ -655,13 +758,11 @@ impl<T: Float> Matrix<T> {
 
 impl<T> Index<(usize, usize)> for Matrix<T> {
     type Output = T;
-    #[inline(always)]
+    #[inline]
     fn index(&self, (r, c): (usize, usize)) -> &Self::Output {
         assert!(
             r < self.rows && c < self.cols,
-            "index ({}, {}) out of bounds for {}x{}",
-            r,
-            c,
+            "index ({r}, {c}) out of bounds for {}x{}",
             self.rows,
             self.cols
         );
@@ -670,13 +771,11 @@ impl<T> Index<(usize, usize)> for Matrix<T> {
 }
 
 impl<T> IndexMut<(usize, usize)> for Matrix<T> {
-    #[inline(always)]
+    #[inline]
     fn index_mut(&mut self, (r, c): (usize, usize)) -> &mut Self::Output {
         assert!(
             r < self.rows && c < self.cols,
-            "index ({}, {}) out of bounds for {}x{}",
-            r,
-            c,
+            "index ({r}, {c}) out of bounds for {}x{}",
             self.rows,
             self.cols
         );
@@ -702,7 +801,11 @@ impl<T: Ring> Add<Matrix<T>> for Matrix<T> {
 
 impl<T: Ring> AddAssign<&Matrix<T>> for Matrix<T> {
     fn add_assign(&mut self, rhs: &Matrix<T>) {
-        assert_eq!(self.shape(), rhs.shape(), "Matrix::add_assign dimension mismatch");
+        assert_eq!(
+            self.shape(),
+            rhs.shape(),
+            "Matrix::add_assign dimension mismatch"
+        );
         for (a, &b) in self.data.iter_mut().zip(rhs.data.iter()) {
             *a += b;
         }
@@ -726,7 +829,11 @@ impl<T: Ring> Sub<Matrix<T>> for Matrix<T> {
 
 impl<T: Ring> SubAssign<&Matrix<T>> for Matrix<T> {
     fn sub_assign(&mut self, rhs: &Matrix<T>) {
-        assert_eq!(self.shape(), rhs.shape(), "Matrix::sub_assign dimension mismatch");
+        assert_eq!(
+            self.shape(),
+            rhs.shape(),
+            "Matrix::sub_assign dimension mismatch"
+        );
         for (a, &b) in self.data.iter_mut().zip(rhs.data.iter()) {
             *a -= b;
         }

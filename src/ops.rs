@@ -42,39 +42,44 @@ pub enum Axis {
 ///
 /// Optimized for sequential contiguous row writes using `T::scale_contiguous` when
 /// `B` is row-contiguous (`col_stride == 1`).
-pub fn kronecker_views<T: Ring>(a: MatrixView<'_, T>, b: MatrixView<'_, T>) -> Matrix<T> {
-    let (m, n) = a.shape();
-    let (p, q) = b.shape();
-    let out_rows = m * p;
-    let out_cols = n * q;
+#[must_use]
+pub fn kronecker_views<T: Ring>(lhs: MatrixView<'_, T>, rhs: MatrixView<'_, T>) -> Matrix<T> {
+    let (lhs_rows, lhs_cols) = lhs.shape();
+    let (rhs_rows, rhs_cols) = rhs.shape();
+    let out_rows = lhs_rows * rhs_rows;
+    let out_cols = lhs_cols * rhs_cols;
     if out_rows == 0 || out_cols == 0 {
         return Matrix::zeros(out_rows, out_cols);
     }
 
     let mut out = vec![T::zero(); out_rows * out_cols];
 
-    if b.col_stride() == 1 {
-        // Sequential write order in `out`: outer (i, r), inner j, contiguous q-element SIMD scale
-        for i in 0..m {
-            for r in 0..p {
-                let b_row = b.row_slice(r).unwrap();
-                let out_row = &mut out[(i * p + r) * out_cols..(i * p + r + 1) * out_cols];
-                for j in 0..n {
-                    let a_ij = a[(i, j)];
-                    let dst = &mut out_row[j * q..(j + 1) * q];
+    if rhs.col_stride() == 1 {
+        // Sequential write order in `out`: outer (i, r), inner j, contiguous rhs_cols-element SIMD scale
+        for i in 0..lhs_rows {
+            for r in 0..rhs_rows {
+                let Some(b_row) = rhs.row_slice(r) else {
+                    continue;
+                };
+                let out_row =
+                    &mut out[(i * rhs_rows + r) * out_cols..(i * rhs_rows + r + 1) * out_cols];
+                for j in 0..lhs_cols {
+                    let a_ij = lhs[(i, j)];
+                    let dst = &mut out_row[j * rhs_cols..(j + 1) * rhs_cols];
                     T::scale_contiguous(a_ij, b_row, dst);
                 }
             }
         }
     } else {
-        for i in 0..m {
-            for r in 0..p {
-                let out_row = &mut out[(i * p + r) * out_cols..(i * p + r + 1) * out_cols];
-                for j in 0..n {
-                    let a_ij = a[(i, j)];
-                    let dst = &mut out_row[j * q..(j + 1) * q];
-                    for s in 0..q {
-                        dst[s] = a_ij * b[(r, s)];
+        for i in 0..lhs_rows {
+            for r in 0..rhs_rows {
+                let out_row =
+                    &mut out[(i * rhs_rows + r) * out_cols..(i * rhs_rows + r + 1) * out_cols];
+                for j in 0..lhs_cols {
+                    let a_ij = lhs[(i, j)];
+                    let dst = &mut out_row[j * rhs_cols..(j + 1) * rhs_cols];
+                    for (s, cell) in dst.iter_mut().enumerate() {
+                        *cell = a_ij * rhs[(r, s)];
                     }
                 }
             }
@@ -84,7 +89,10 @@ pub fn kronecker_views<T: Ring>(a: MatrixView<'_, T>, b: MatrixView<'_, T>) -> M
     Matrix::from_vec_unchecked(out_rows, out_cols, out)
 }
 
-/// Computes the 2D broadcast output shape for two shapes, following NumPy broadcasting rules.
+/// Computes the 2D broadcast output shape for two shapes, following `NumPy` broadcasting rules.
+///
+/// # Errors
+/// Returns [`MatrixError::BroadcastIncompatible`] if the shapes cannot be broadcast together.
 pub fn broadcast_shape(lhs: (usize, usize), rhs: (usize, usize)) -> Result<(usize, usize)> {
     let rows = if lhs.0 == rhs.0 {
         lhs.0
@@ -109,6 +117,9 @@ pub fn broadcast_shape(lhs: (usize, usize), rhs: (usize, usize)) -> Result<(usiz
 
 impl<T: Scalar> Matrix<T> {
     /// Vertically concatenates matrices with identical column counts (`vstack`).
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if any matrix has a different column count.
     pub fn vstack(matrices: &[&Matrix<T>]) -> Result<Self> {
         if matrices.is_empty() {
             return Ok(Self::zeros_shape(0, 0));
@@ -132,6 +143,9 @@ impl<T: Scalar> Matrix<T> {
     }
 
     /// Horizontally concatenates matrices with identical row counts (`hstack`).
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if any matrix has a different row count.
     pub fn hstack(matrices: &[&Matrix<T>]) -> Result<Self> {
         if matrices.is_empty() {
             return Ok(Self::zeros_shape(0, 0));
@@ -156,7 +170,11 @@ impl<T: Scalar> Matrix<T> {
         Ok(Self::from_vec_unchecked(rows, total_cols, data))
     }
 
-    /// Generic NumPy-style 2D broadcast binary operation.
+    /// Generic `NumPy`-style 2D broadcast binary operation.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::BroadcastIncompatible`] if `self.shape()` and `rhs.shape()`
+    /// are not broadcast-compatible.
     pub fn broadcast_zip<U: Scalar, V: Scalar, F: FnMut(T, U) -> V>(
         &self,
         rhs: &Matrix<U>,
@@ -164,29 +182,29 @@ impl<T: Scalar> Matrix<T> {
     ) -> Result<Matrix<V>> {
         let (rows, cols) = broadcast_shape(self.shape(), rhs.shape())?;
         let mut data = Vec::with_capacity(rows * cols);
-        let lr_mask = if self.rows() == 1 { 0 } else { usize::MAX };
-        let lc_mask = if self.cols() == 1 { 0 } else { usize::MAX };
-        let rr_mask = if rhs.rows() == 1 { 0 } else { usize::MAX };
-        let rc_mask = if rhs.cols() == 1 { 0 } else { usize::MAX };
+        let lhs_row_mask = if self.rows() == 1 { 0 } else { usize::MAX };
+        let lhs_col_mask = if self.cols() == 1 { 0 } else { usize::MAX };
+        let rhs_row_mask = if rhs.rows() == 1 { 0 } else { usize::MAX };
+        let rhs_col_mask = if rhs.cols() == 1 { 0 } else { usize::MAX };
 
-        let lhs_s = self.as_slice();
-        let rhs_s = rhs.as_slice();
-        let lcols = self.cols();
-        let rcols = rhs.cols();
+        let lhs_slice = self.as_slice();
+        let rhs_slice = rhs.as_slice();
+        let lhs_width = self.cols();
+        let rhs_width = rhs.cols();
 
         for r in 0..rows {
-            let lr = (r & lr_mask) * lcols;
-            let rr = (r & rr_mask) * rcols;
-            if lc_mask != 0 && rc_mask != 0 {
-                let lrow = &lhs_s[lr..lr + cols];
-                let rrow = &rhs_s[rr..rr + cols];
+            let lhs_off = (r & lhs_row_mask) * lhs_width;
+            let rhs_off = (r & rhs_row_mask) * rhs_width;
+            if lhs_col_mask != 0 && rhs_col_mask != 0 {
+                let lhs_row = &lhs_slice[lhs_off..lhs_off + cols];
+                let rhs_row = &rhs_slice[rhs_off..rhs_off + cols];
                 for c in 0..cols {
-                    data.push(f(lrow[c], rrow[c]));
+                    data.push(f(lhs_row[c], rhs_row[c]));
                 }
             } else {
                 for c in 0..cols {
-                    let lv = lhs_s[lr + (c & lc_mask)];
-                    let rv = rhs_s[rr + (c & rc_mask)];
+                    let lv = lhs_slice[lhs_off + (c & lhs_col_mask)];
+                    let rv = rhs_slice[rhs_off + (c & rhs_col_mask)];
                     data.push(f(lv, rv));
                 }
             }
@@ -197,6 +215,9 @@ impl<T: Scalar> Matrix<T> {
 
 impl<T: Ring> Matrix<T> {
     /// Broadcast addition (`(m, n) + (1, n)`, `(m, n) + (m, 1)`, etc.).
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::BroadcastIncompatible`] if shapes are incompatible.
     pub fn broadcast_add(&self, rhs: &Self) -> Result<Self> {
         if self.shape() == rhs.shape() {
             return self.try_add(rhs);
@@ -205,6 +226,9 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// Broadcast subtraction.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::BroadcastIncompatible`] if shapes are incompatible.
     pub fn broadcast_sub(&self, rhs: &Self) -> Result<Self> {
         if self.shape() == rhs.shape() {
             return self.try_sub(rhs);
@@ -213,6 +237,9 @@ impl<T: Ring> Matrix<T> {
     }
 
     /// Broadcast elementwise multiplication.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::BroadcastIncompatible`] if shapes are incompatible.
     pub fn broadcast_mul(&self, rhs: &Self) -> Result<Self> {
         if self.shape() == rhs.shape() {
             return self.hadamard(rhs);
@@ -223,6 +250,7 @@ impl<T: Ring> Matrix<T> {
     /// Sum along `axis`:
     /// - `Axis::Rows` sums down each column -> `1 × cols`
     /// - `Axis::Cols` sums across each row -> `rows × 1`
+    #[must_use]
     pub fn sum_axis(&self, axis: Axis) -> Self {
         match axis {
             Axis::Rows => {
@@ -252,6 +280,9 @@ impl<T: Ring> Matrix<T> {
 
 impl<T: Field> Matrix<T> {
     /// Broadcast elementwise division.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::BroadcastIncompatible`] if shapes are incompatible.
     pub fn broadcast_div(&self, rhs: &Self) -> Result<Self> {
         if self.shape() == rhs.shape() {
             return self.elementwise_div(rhs);
@@ -262,19 +293,27 @@ impl<T: Field> Matrix<T> {
 
 impl<T: Float> Matrix<T> {
     /// Mean along `axis`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::InvalidArgument`] if the reduced axis has length 0.
     pub fn mean_axis(&self, axis: Axis) -> Result<Self> {
         let denom = match axis {
             Axis::Rows => self.rows(),
             Axis::Cols => self.cols(),
         };
         if denom == 0 {
-            return Err(MatrixError::InvalidArgument("mean_axis over zero-length axis"));
+            return Err(MatrixError::InvalidArgument(
+                "mean_axis over zero-length axis",
+            ));
         }
         let inv = T::one() / T::from_usize(denom);
         Ok(self.sum_axis(axis).scale(inv))
     }
 
     /// Minimum along `axis`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::InvalidArgument`] if the reduced axis has length 0.
     pub fn min_axis(&self, axis: Axis) -> Result<Self> {
         match axis {
             Axis::Rows => {
@@ -308,6 +347,9 @@ impl<T: Float> Matrix<T> {
     }
 
     /// Maximum along `axis`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::InvalidArgument`] if the reduced axis has length 0.
     pub fn max_axis(&self, axis: Axis) -> Result<Self> {
         match axis {
             Axis::Rows => {
@@ -341,6 +383,9 @@ impl<T: Float> Matrix<T> {
     }
 
     /// Index of the maximum element along `axis`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::InvalidArgument`] if the reduced axis has length 0.
     pub fn argmax_axis(&self, axis: Axis) -> Result<Vec<usize>> {
         match axis {
             Axis::Rows => {

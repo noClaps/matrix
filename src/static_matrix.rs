@@ -15,7 +15,7 @@ use crate::view::{MatrixView, MatrixViewMut};
 /// Compile-time fixed-size, stack-allocated row-major matrix `SMatrix<T, R, C>`.
 ///
 /// Backed by `[[T; C]; R]` with zero heap allocation and contiguous row-major layout.
-/// Interoperates with `MatrixView` / `MatrixViewMut` via `slice::as_flattened` in 100% safe Rust.
+/// Interoperates with [`MatrixView`] / [`MatrixViewMut`] via `slice::as_flattened` in 100% safe Rust.
 #[derive(Copy, Clone, PartialEq)]
 pub struct SMatrix<T, const R: usize, const C: usize> {
     data: [[T; C]; R],
@@ -23,49 +23,56 @@ pub struct SMatrix<T, const R: usize, const C: usize> {
 
 impl<T, const R: usize, const C: usize> SMatrix<T, R, C> {
     /// Constructs a fixed-size matrix from a 2D row-major array `[[T; C]; R]`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn from_array(data: [[T; C]; R]) -> Self {
         Self { data }
     }
 
     /// Consumes the matrix and returns the underlying 2D array `[[T; C]; R]`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn into_array(self) -> [[T; C]; R] {
         self.data
     }
 
     /// Returns the compile-time row count `R`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn rows(&self) -> usize {
         R
     }
 
     /// Returns the compile-time column count `C`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn cols(&self) -> usize {
         C
     }
 
     /// Returns the compile-time `(R, C)` shape.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn shape(&self) -> (usize, usize) {
         (R, C)
     }
 
     /// Returns a flat contiguous row-major slice of length `R * C`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn as_slice(&self) -> &[T] {
         self.data.as_flattened()
     }
 
     /// Returns a mutable flat contiguous row-major slice of length `R * C`.
-    #[inline(always)]
+    #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         self.data.as_flattened_mut()
     }
 
     /// Returns a zero-copy read-only [`MatrixView`] into this stack-allocated matrix.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn as_view(&self) -> MatrixView<'_, T> {
         MatrixView {
             data: self.data.as_flattened(),
@@ -78,7 +85,7 @@ impl<T, const R: usize, const C: usize> SMatrix<T, R, C> {
     }
 
     /// Returns a zero-copy mutable [`MatrixViewMut`] into this stack-allocated matrix.
-    #[inline(always)]
+    #[inline]
     pub fn as_view_mut(&mut self) -> MatrixViewMut<'_, T> {
         MatrixViewMut {
             data: self.data.as_flattened_mut(),
@@ -91,7 +98,8 @@ impl<T, const R: usize, const C: usize> SMatrix<T, R, C> {
     }
 
     /// Returns a zero-copy transposed [`MatrixView`].
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn t(&self) -> MatrixView<'_, T> {
         self.as_view().t()
     }
@@ -100,6 +108,7 @@ impl<T, const R: usize, const C: usize> SMatrix<T, R, C> {
 impl<T: Scalar, const R: usize, const C: usize> SMatrix<T, R, C> {
     /// Creates an `R × C` matrix with every entry set to `val`.
     #[inline]
+    #[must_use]
     pub fn full(val: T) -> Self {
         Self {
             data: [[val; C]; R],
@@ -108,11 +117,12 @@ impl<T: Scalar, const R: usize, const C: usize> SMatrix<T, R, C> {
 
     /// Creates an `R × C` matrix by invoking `f(row, col)` for each entry.
     #[inline]
+    #[must_use]
     pub fn from_fn<F: FnMut(usize, usize) -> T>(mut f: F) -> Self {
         let mut data = [[T::default(); C]; R];
-        for r in 0..R {
-            for c in 0..C {
-                data[r][c] = f(r, c);
+        for (r, row) in data.iter_mut().enumerate() {
+            for (c, cell) in row.iter_mut().enumerate() {
+                *cell = f(r, c);
             }
         }
         Self { data }
@@ -120,6 +130,7 @@ impl<T: Scalar, const R: usize, const C: usize> SMatrix<T, R, C> {
 
     /// Returns the transposed `C × R` stack-allocated matrix.
     #[inline]
+    #[must_use]
     pub fn transpose(&self) -> SMatrix<T, C, R> {
         let mut out = [[T::default(); R]; C];
         for r in 0..R {
@@ -131,11 +142,15 @@ impl<T: Scalar, const R: usize, const C: usize> SMatrix<T, R, C> {
     }
 
     /// Converts this stack-allocated matrix into a dynamic `Matrix<T>`.
+    #[must_use]
     pub fn to_matrix(&self) -> Matrix<T> {
         Matrix::from_vec_unchecked(R, C, self.as_slice().to_vec())
     }
 
     /// Attempts to convert a dynamic `Matrix<T>` into `SMatrix<T, R, C>`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `m.shape() != (R, C)`.
     pub fn try_from_matrix(m: &Matrix<T>) -> Result<Self> {
         if m.shape() != (R, C) {
             return Err(MatrixError::DimensionMismatch {
@@ -144,19 +159,20 @@ impl<T: Scalar, const R: usize, const C: usize> SMatrix<T, R, C> {
             });
         }
         let mut data = [[T::default(); C]; R];
-        for r in 0..R {
-            data[r].copy_from_slice(m.row(r));
+        for (r, row) in data.iter_mut().enumerate() {
+            row.copy_from_slice(m.row(r));
         }
         Ok(Self { data })
     }
 
     /// Applies `f` elementwise, returning a new `SMatrix<U, R, C>`.
     #[inline]
+    #[must_use]
     pub fn map<U: Scalar, F: FnMut(T) -> U>(&self, mut f: F) -> SMatrix<U, R, C> {
         let mut out = [[U::default(); C]; R];
-        for r in 0..R {
-            for c in 0..C {
-                out[r][c] = f(self.data[r][c]);
+        for (dst_row, src_row) in out.iter_mut().zip(&self.data) {
+            for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                *dst = f(src);
             }
         }
         SMatrix { data: out }
@@ -166,6 +182,7 @@ impl<T: Scalar, const R: usize, const C: usize> SMatrix<T, R, C> {
 impl<T: Ring, const R: usize, const C: usize> SMatrix<T, R, C> {
     /// Creates an `R × C` zero matrix.
     #[inline]
+    #[must_use]
     pub fn zeros() -> Self {
         Self {
             data: [[T::zero(); C]; R],
@@ -174,6 +191,7 @@ impl<T: Ring, const R: usize, const C: usize> SMatrix<T, R, C> {
 
     /// Creates an `R × C` matrix of ones.
     #[inline]
+    #[must_use]
     pub fn ones() -> Self {
         Self {
             data: [[T::one(); C]; R],
@@ -182,11 +200,12 @@ impl<T: Ring, const R: usize, const C: usize> SMatrix<T, R, C> {
 
     /// Returns `alpha * self`.
     #[inline]
+    #[must_use]
     pub fn scale(&self, alpha: T) -> Self {
         let mut out = *self;
-        for r in 0..R {
-            for c in 0..C {
-                out.data[r][c] *= alpha;
+        for row in &mut out.data {
+            for cell in row {
+                *cell *= alpha;
             }
         }
         out
@@ -194,6 +213,7 @@ impl<T: Ring, const R: usize, const C: usize> SMatrix<T, R, C> {
 
     /// Returns the Frobenius / Euclidean inner product `sum_{r,c} self[r,c] * rhs[r,c]`.
     #[inline]
+    #[must_use]
     pub fn dot(&self, rhs: &Self) -> T {
         T::dot_contiguous(self.as_slice(), rhs.as_slice())
     }
@@ -202,6 +222,7 @@ impl<T: Ring, const R: usize, const C: usize> SMatrix<T, R, C> {
     /// Uses IKJ loop ordering for optimal register & auto-vectorization behavior on small sizes,
     /// and delegates to cache-blocked GEMM for large fixed matrices.
     #[inline]
+    #[must_use]
     pub fn matmul<const P: usize>(&self, rhs: &SMatrix<T, C, P>) -> SMatrix<T, R, P> {
         let mut out = SMatrix::<T, R, P>::zeros();
         if R * C * P >= 32 * 32 * 32 {
@@ -229,6 +250,7 @@ impl<T: Ring, const R: usize, const C: usize> SMatrix<T, R, C> {
 
     /// Kronecker product returning a dynamic `Matrix<T>` of size `(R*P) × (C*Q)`.
     #[inline]
+    #[must_use]
     pub fn kron<const P: usize, const Q: usize>(&self, rhs: &SMatrix<T, P, Q>) -> Matrix<T> {
         crate::ops::kronecker_views(self.as_view(), rhs.as_view())
     }
@@ -237,20 +259,22 @@ impl<T: Ring, const R: usize, const C: usize> SMatrix<T, R, C> {
 impl<T: Ring, const N: usize> SMatrix<T, N, N> {
     /// Creates an `N × N` identity matrix.
     #[inline]
+    #[must_use]
     pub fn eye() -> Self {
         let mut out = Self::zeros();
-        for i in 0..N {
-            out.data[i][i] = T::one();
+        for (i, row) in out.data.iter_mut().enumerate() {
+            row[i] = T::one();
         }
         out
     }
 
     /// Returns the trace (sum of main diagonal entries).
     #[inline]
+    #[must_use]
     pub fn trace(&self) -> T {
         let mut sum = T::zero();
-        for i in 0..N {
-            sum += self.data[i][i];
+        for (i, row) in self.data.iter().enumerate() {
+            sum += row[i];
         }
         sum
     }
@@ -259,7 +283,8 @@ impl<T: Ring, const N: usize> SMatrix<T, N, N> {
 // Fast closed-form specialized determinants & inverses for 2×2 and 3×3
 impl<T: Ring> SMatrix<T, 2, 2> {
     /// Closed-form determinant `a00 * a11 - a01 * a10` for 2×2 matrices over any [`Ring`].
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn det2(&self) -> T {
         self.data[0][0] * self.data[1][1] - self.data[0][1] * self.data[1][0]
     }
@@ -267,6 +292,9 @@ impl<T: Ring> SMatrix<T, 2, 2> {
 
 impl<T: Field> SMatrix<T, 2, 2> {
     /// Closed-form inverse for 2×2 matrices over any [`Field`].
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::SingularMatrix`] if the determinant is zero.
     #[inline]
     pub fn try_inverse2(&self) -> Result<Self> {
         let d = self.det2();
@@ -283,7 +311,8 @@ impl<T: Field> SMatrix<T, 2, 2> {
 
 impl<T: Ring> SMatrix<T, 3, 3> {
     /// Closed-form determinant for 3×3 matrices over any [`Ring`].
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn det3(&self) -> T {
         let a = &self.data;
         a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
@@ -294,6 +323,9 @@ impl<T: Ring> SMatrix<T, 3, 3> {
 
 impl<T: Field> SMatrix<T, 3, 3> {
     /// Closed-form cofactor inverse for 3×3 matrices over any [`Field`].
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::SingularMatrix`] if the determinant is zero.
     #[inline]
     pub fn try_inverse3(&self) -> Result<Self> {
         let a = &self.data;
@@ -321,7 +353,8 @@ impl<T: Field> SMatrix<T, 3, 3> {
 
 impl<T: Ring> SMatrix<T, 3, 1> {
     /// 3D cross product for 3×1 column vectors.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn cross(&self, rhs: &Self) -> Self {
         let a = [self.data[0][0], self.data[1][0], self.data[2][0]];
         let b = [rhs.data[0][0], rhs.data[1][0], rhs.data[2][0]];
@@ -335,6 +368,7 @@ impl<T: Ring> SMatrix<T, 3, 1> {
 
 impl<T: PivotNorm, const N: usize> SMatrix<T, N, N> {
     /// Determinant for arbitrary `N × N` fixed-size matrices (fast path for N <= 3, LU otherwise).
+    #[must_use]
     pub fn det(&self) -> T {
         if N == 0 {
             return T::one();
@@ -358,6 +392,9 @@ impl<T: PivotNorm, const N: usize> SMatrix<T, N, N> {
     }
 
     /// Matrix inverse for arbitrary `N × N` fixed-size matrices.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::SingularMatrix`] if the matrix is singular.
     pub fn try_inverse(&self) -> Result<Self> {
         if N == 0 {
             return Ok(Self::zeros());
@@ -380,6 +417,7 @@ impl<T: PivotNorm, const N: usize> SMatrix<T, N, N> {
 impl<T: Float, const R: usize, const C: usize> SMatrix<T, R, C> {
     /// Returns the Frobenius (Euclidean L2) norm `sqrt(sum_{r,c} self[r,c]^2)`.
     #[inline]
+    #[must_use]
     pub fn norm_fro(&self) -> T {
         self.dot(self).sqrt()
     }
@@ -387,14 +425,14 @@ impl<T: Float, const R: usize, const C: usize> SMatrix<T, R, C> {
 
 impl<T, const R: usize, const C: usize> Index<(usize, usize)> for SMatrix<T, R, C> {
     type Output = T;
-    #[inline(always)]
+    #[inline]
     fn index(&self, (r, c): (usize, usize)) -> &Self::Output {
         &self.data[r][c]
     }
 }
 
 impl<T, const R: usize, const C: usize> IndexMut<(usize, usize)> for SMatrix<T, R, C> {
-    #[inline(always)]
+    #[inline]
     fn index_mut(&mut self, (r, c): (usize, usize)) -> &mut Self::Output {
         &mut self.data[r][c]
     }
@@ -412,9 +450,9 @@ impl<T: Ring, const R: usize, const C: usize> Add for SMatrix<T, R, C> {
 impl<T: Ring, const R: usize, const C: usize> AddAssign for SMatrix<T, R, C> {
     #[inline]
     fn add_assign(&mut self, rhs: Self) {
-        for r in 0..R {
-            for c in 0..C {
-                self.data[r][c] += rhs.data[r][c];
+        for (dst_row, src_row) in self.data.iter_mut().zip(&rhs.data) {
+            for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                *dst += src;
             }
         }
     }
@@ -432,9 +470,9 @@ impl<T: Ring, const R: usize, const C: usize> Sub for SMatrix<T, R, C> {
 impl<T: Ring, const R: usize, const C: usize> SubAssign for SMatrix<T, R, C> {
     #[inline]
     fn sub_assign(&mut self, rhs: Self) {
-        for r in 0..R {
-            for c in 0..C {
-                self.data[r][c] -= rhs.data[r][c];
+        for (dst_row, src_row) in self.data.iter_mut().zip(&rhs.data) {
+            for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                *dst -= src;
             }
         }
     }
@@ -454,9 +492,9 @@ impl<T: SignedRing, const R: usize, const C: usize> Neg for SMatrix<T, R, C> {
     type Output = Self;
     #[inline]
     fn neg(mut self) -> Self {
-        for r in 0..R {
-            for c in 0..C {
-                self.data[r][c] = -self.data[r][c];
+        for row in &mut self.data {
+            for cell in row {
+                *cell = -*cell;
             }
         }
         self
@@ -465,9 +503,9 @@ impl<T: SignedRing, const R: usize, const C: usize> Neg for SMatrix<T, R, C> {
 
 impl<T: fmt::Debug, const R: usize, const C: usize> fmt::Debug for SMatrix<T, R, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "SMatrix({}x{}) [", R, C)?;
-        for r in 0..R {
-            writeln!(f, "  {:?}", self.data[r])?;
+        writeln!(f, "SMatrix({R}x{C}) [")?;
+        for row in &self.data {
+            writeln!(f, "  {row:?}")?;
         }
         write!(f, "]")
     }

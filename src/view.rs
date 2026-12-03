@@ -56,6 +56,10 @@ pub struct MatrixViewMut<'a, T> {
 
 impl<'a, T> MatrixView<'a, T> {
     /// Creates a strided view after validating that all addressable elements lie within `data`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::InvalidArgument`] on stride overflow or
+    /// [`MatrixError::InvalidLength`] if `data` is too short for the requested shape and strides.
     pub fn from_raw_parts(
         data: &'a [T],
         offset: usize,
@@ -66,7 +70,11 @@ impl<'a, T> MatrixView<'a, T> {
     ) -> Result<Self> {
         if rows > 0 && cols > 0 {
             let max_idx = offset
-                .checked_add((rows - 1).checked_mul(row_stride).ok_or(MatrixError::InvalidArgument("stride overflow"))?)
+                .checked_add(
+                    (rows - 1)
+                        .checked_mul(row_stride)
+                        .ok_or(MatrixError::InvalidArgument("stride overflow"))?,
+                )
                 .and_then(|v| v.checked_add((cols - 1).checked_mul(col_stride)?))
                 .ok_or(MatrixError::InvalidArgument("stride overflow"))?;
             if max_idx >= data.len() {
@@ -87,62 +95,71 @@ impl<'a, T> MatrixView<'a, T> {
     }
 
     /// Returns the number of rows in this view.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn rows(&self) -> usize {
         self.rows
     }
 
     /// Returns the number of columns in this view.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn cols(&self) -> usize {
         self.cols
     }
 
     /// Returns the `(rows, cols)` shape of this view.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn shape(&self) -> (usize, usize) {
         (self.rows, self.cols)
     }
 
     /// Returns the total number of addressable elements (`rows * cols`).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn len(&self) -> usize {
         self.rows * self.cols
     }
 
     /// Returns `true` if `rows == 0 || cols == 0`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.rows == 0 || self.cols == 0
     }
 
     /// Returns `true` if `rows == cols`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_square(&self) -> bool {
         self.rows == self.cols
     }
 
     /// Returns the stride (in elements) between consecutive rows.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn row_stride(&self) -> usize {
         self.row_stride
     }
 
     /// Returns the stride (in elements) between consecutive columns.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn col_stride(&self) -> usize {
         self.col_stride
     }
 
     /// Returns true if the view is contiguous row-major (`col_stride == 1 && row_stride == cols`).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_contiguous_row_major(&self) -> bool {
-        self.rows <= 1 && self.col_stride == 1
-            || (self.col_stride == 1 && self.row_stride == self.cols)
+        self.col_stride == 1 && (self.rows <= 1 || self.row_stride == self.cols)
     }
 
     /// Returns the underlying contiguous slice if the view is contiguous row-major.
     #[inline]
+    #[must_use]
     pub fn as_contiguous_slice(&self) -> Option<&'a [T]> {
         if self.is_empty() {
             Some(&[])
@@ -154,13 +171,14 @@ impl<'a, T> MatrixView<'a, T> {
     }
 
     /// Returns the raw backing slice starting at `self.offset`.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn data_from_offset(&self) -> &'a [T] {
         &self.data[self.offset..]
     }
 
-    /// Zero-copy transpose view: swaps rows/cols and row_stride/col_stride in O(1).
-    #[inline(always)]
+    /// Zero-copy transpose view: swaps `rows`/`cols` and `row_stride`/`col_stride` in `O(1)`.
+    #[inline]
+    #[must_use]
     pub fn t(&self) -> Self {
         Self {
             data: self.data,
@@ -173,8 +191,15 @@ impl<'a, T> MatrixView<'a, T> {
     }
 
     /// Zero-copy submatrix slice view.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::OutOfBounds`] if `rows` or `cols` exceeds the view bounds.
     pub fn slice(&self, rows: Range<usize>, cols: Range<usize>) -> Result<Self> {
-        if rows.start > rows.end || rows.end > self.rows || cols.start > cols.end || cols.end > self.cols {
+        if rows.start > rows.end
+            || rows.end > self.rows
+            || cols.start > cols.end
+            || cols.end > self.cols
+        {
             return Err(MatrixError::OutOfBounds {
                 index: (rows.end, cols.end),
                 shape: (self.rows, self.cols),
@@ -197,13 +222,19 @@ impl<'a, T> MatrixView<'a, T> {
         })
     }
 
-    /// Zero-copy 1×cols view of row `r`.
+    /// Zero-copy `1 × cols` view of row `r`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::OutOfBounds`] if `r >= self.rows()`.
     #[inline]
     pub fn row_view(&self, r: usize) -> Result<Self> {
         self.slice(r..r + 1, 0..self.cols)
     }
 
-    /// Zero-copy rows×1 view of column `c`.
+    /// Zero-copy `rows × 1` view of column `c`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::OutOfBounds`] if `c >= self.cols()`.
     #[inline]
     pub fn col_view(&self, c: usize) -> Result<Self> {
         self.slice(0..self.rows, c..c + 1)
@@ -211,6 +242,7 @@ impl<'a, T> MatrixView<'a, T> {
 
     /// Returns a contiguous slice of row `r` if `col_stride == 1`.
     #[inline]
+    #[must_use]
     pub fn row_slice(&self, r: usize) -> Option<&'a [T]> {
         if r >= self.rows || self.col_stride != 1 {
             return None;
@@ -220,7 +252,8 @@ impl<'a, T> MatrixView<'a, T> {
     }
 
     /// Returns a reference to element `(r, c)`, or `None` if out of bounds.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn get(&self, r: usize, c: usize) -> Option<&'a T> {
         if r < self.rows && c < self.cols {
             Some(&self.data[self.offset + r * self.row_stride + c * self.col_stride])
@@ -230,10 +263,12 @@ impl<'a, T> MatrixView<'a, T> {
     }
 }
 
-impl<'a, T: Scalar> MatrixView<'a, T> {
+impl<T: Scalar> MatrixView<'_, T> {
     /// Materializes this view into an owned contiguous row-major `Matrix<T>`.
-    /// Uses a cache-blocked transpose path when `row_stride == 1 && col_stride == rows`.
+    /// Uses a cache-blocked transpose path when `row_stride == 1 && col_stride >= rows`.
+    #[must_use]
     pub fn to_owned_matrix(&self) -> Matrix<T> {
+        const BLOCK: usize = 32;
         if self.is_empty() {
             return Matrix::zeros_shape(self.rows, self.cols);
         }
@@ -243,24 +278,23 @@ impl<'a, T: Scalar> MatrixView<'a, T> {
         // Fast cache-blocked path for transposed contiguous matrices
         if self.row_stride == 1 && self.col_stride >= self.rows {
             let mut out = vec![T::default(); self.rows * self.cols];
-            const B: usize = 32;
             let src = self.data_from_offset();
             let src_cols = self.col_stride;
             let mut j0 = 0;
             while j0 < self.cols {
-                let j_end = (j0 + B).min(self.cols);
+                let j_end = (j0 + BLOCK).min(self.cols);
                 let mut i0 = 0;
                 while i0 < self.rows {
-                    let i_end = (i0 + B).min(self.rows);
+                    let i_end = (i0 + BLOCK).min(self.rows);
                     for j in j0..j_end {
                         let srow = &src[j * src_cols..j * src_cols + self.rows];
                         for i in i0..i_end {
                             out[i * self.cols + j] = srow[i];
                         }
                     }
-                    i0 += B;
+                    i0 += BLOCK;
                 }
-                j0 += B;
+                j0 += BLOCK;
             }
             return Matrix::from_vec_unchecked(self.rows, self.cols, out);
         }
@@ -275,8 +309,8 @@ impl<'a, T: Scalar> MatrixView<'a, T> {
             for r in 0..self.rows {
                 let row_base = self.offset + r * self.row_stride;
                 let dst_row = &mut out[r * self.cols..(r + 1) * self.cols];
-                for c in 0..self.cols {
-                    dst_row[c] = self.data[row_base + c * self.col_stride];
+                for (c, cell) in dst_row.iter_mut().enumerate() {
+                    *cell = self.data[row_base + c * self.col_stride];
                 }
             }
         }
@@ -284,8 +318,11 @@ impl<'a, T: Scalar> MatrixView<'a, T> {
     }
 }
 
-impl<'a, T: Ring> MatrixView<'a, T> {
+impl<T: Ring> MatrixView<'_, T> {
     /// Matrix multiplication `self * rhs` returning a newly allocated `Matrix<T>`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `self.cols() != rhs.rows()`.
     #[inline]
     pub fn matmul(&self, rhs: MatrixView<'_, T>) -> Result<Matrix<T>> {
         crate::gemm::matmul_views(*self, rhs)
@@ -293,11 +330,15 @@ impl<'a, T: Ring> MatrixView<'a, T> {
 
     /// Kronecker product `self ⊗ rhs`.
     #[inline]
+    #[must_use]
     pub fn kron(&self, rhs: MatrixView<'_, T>) -> Matrix<T> {
         crate::ops::kronecker_views(*self, rhs)
     }
 
     /// Trace (sum of diagonal elements) for square views.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::NotSquare`] if `self.rows() != self.cols()`.
     pub fn trace(&self) -> Result<T> {
         if !self.is_square() {
             return Err(MatrixError::NotSquare {
@@ -313,16 +354,21 @@ impl<'a, T: Ring> MatrixView<'a, T> {
     }
 }
 
-impl<'a, T> Index<(usize, usize)> for MatrixView<'a, T> {
+impl<T> Index<(usize, usize)> for MatrixView<'_, T> {
     type Output = T;
-    #[inline(always)]
+    #[inline]
     fn index(&self, (r, c): (usize, usize)) -> &Self::Output {
-        assert!(r < self.rows && c < self.cols, "index ({}, {}) out of bounds for {}x{}", r, c, self.rows, self.cols);
+        assert!(
+            r < self.rows && c < self.cols,
+            "index ({r}, {c}) out of bounds for {}x{}",
+            self.rows,
+            self.cols
+        );
         &self.data[self.offset + r * self.row_stride + c * self.col_stride]
     }
 }
 
-impl<'a, T: PartialEq> PartialEq for MatrixView<'a, T> {
+impl<T: PartialEq> PartialEq for MatrixView<'_, T> {
     fn eq(&self, other: &Self) -> bool {
         if self.shape() != other.shape() {
             return false;
@@ -338,7 +384,7 @@ impl<'a, T: PartialEq> PartialEq for MatrixView<'a, T> {
     }
 }
 
-impl<'a, T: fmt::Debug> fmt::Debug for MatrixView<'a, T> {
+impl<T: fmt::Debug> fmt::Debug for MatrixView<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "MatrixView({}x{}) [", self.rows, self.cols)?;
         for r in 0..self.rows {
@@ -361,6 +407,10 @@ impl<'a, T: fmt::Debug> fmt::Debug for MatrixView<'a, T> {
 
 impl<'a, T> MatrixViewMut<'a, T> {
     /// Creates a mutable strided view after validating that all addressable elements lie within `data`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::InvalidArgument`] on stride overflow or
+    /// [`MatrixError::InvalidLength`] if `data` is too short for the requested shape and strides.
     pub fn from_raw_parts_mut(
         data: &'a mut [T],
         offset: usize,
@@ -371,7 +421,11 @@ impl<'a, T> MatrixViewMut<'a, T> {
     ) -> Result<Self> {
         if rows > 0 && cols > 0 {
             let max_idx = offset
-                .checked_add((rows - 1).checked_mul(row_stride).ok_or(MatrixError::InvalidArgument("stride overflow"))?)
+                .checked_add(
+                    (rows - 1)
+                        .checked_mul(row_stride)
+                        .ok_or(MatrixError::InvalidArgument("stride overflow"))?,
+                )
                 .and_then(|v| v.checked_add((cols - 1).checked_mul(col_stride)?))
                 .ok_or(MatrixError::InvalidArgument("stride overflow"))?;
             if max_idx >= data.len() {
@@ -392,56 +446,64 @@ impl<'a, T> MatrixViewMut<'a, T> {
     }
 
     /// Returns the number of rows in this view.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn rows(&self) -> usize {
         self.rows
     }
 
     /// Returns the number of columns in this view.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn cols(&self) -> usize {
         self.cols
     }
 
     /// Returns the `(rows, cols)` shape of this view.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn shape(&self) -> (usize, usize) {
         (self.rows, self.cols)
     }
 
     /// Returns the total number of addressable elements (`rows * cols`).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn len(&self) -> usize {
         self.rows * self.cols
     }
 
     /// Returns `true` if `rows == 0 || cols == 0`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.rows == 0 || self.cols == 0
     }
 
     /// Returns the stride (in elements) between consecutive rows.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn row_stride(&self) -> usize {
         self.row_stride
     }
 
     /// Returns the stride (in elements) between consecutive columns.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn col_stride(&self) -> usize {
         self.col_stride
     }
 
     /// Returns `true` if this view is contiguous row-major (`col_stride == 1 && row_stride == cols`).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_contiguous_row_major(&self) -> bool {
-        self.rows <= 1 && self.col_stride == 1
-            || (self.col_stride == 1 && self.row_stride == self.cols)
+        self.col_stride == 1 && (self.rows <= 1 || self.row_stride == self.cols)
     }
 
     /// Reborrows this mutable view as a read-only [`MatrixView`].
     #[inline]
+    #[must_use]
     pub fn as_view(&self) -> MatrixView<'_, T> {
         MatrixView {
             data: self.data,
@@ -465,13 +527,14 @@ impl<'a, T> MatrixViewMut<'a, T> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn data_from_offset_mut(&mut self) -> &mut [T] {
         &mut self.data[self.offset..]
     }
 
     /// Zero-copy mutable transpose view.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn t_mut(self) -> Self {
         Self {
             data: self.data,
@@ -484,8 +547,15 @@ impl<'a, T> MatrixViewMut<'a, T> {
     }
 
     /// Zero-copy mutable submatrix slice.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::OutOfBounds`] if `rows` or `cols` exceeds the view bounds.
     pub fn slice_mut(self, rows: Range<usize>, cols: Range<usize>) -> Result<Self> {
-        if rows.start > rows.end || rows.end > self.rows || cols.start > cols.end || cols.end > self.cols {
+        if rows.start > rows.end
+            || rows.end > self.rows
+            || cols.start > cols.end
+            || cols.end > self.cols
+        {
             return Err(MatrixError::OutOfBounds {
                 index: (rows.end, cols.end),
                 shape: (self.rows, self.cols),
@@ -509,7 +579,8 @@ impl<'a, T> MatrixViewMut<'a, T> {
     }
 
     /// Returns a reference to element `(r, c)`, or `None` if out of bounds.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn get(&self, r: usize, c: usize) -> Option<&T> {
         if r < self.rows && c < self.cols {
             Some(&self.data[self.offset + r * self.row_stride + c * self.col_stride])
@@ -519,7 +590,7 @@ impl<'a, T> MatrixViewMut<'a, T> {
     }
 
     /// Returns a mutable reference to element `(r, c)`, or `None` if out of bounds.
-    #[inline(always)]
+    #[inline]
     pub fn get_mut(&mut self, r: usize, c: usize) -> Option<&mut T> {
         if r < self.rows && c < self.cols {
             let idx = self.offset + r * self.row_stride + c * self.col_stride;
@@ -554,19 +625,29 @@ impl<'a, T> MatrixViewMut<'a, T> {
     }
 }
 
-impl<'a, T> Index<(usize, usize)> for MatrixViewMut<'a, T> {
+impl<T> Index<(usize, usize)> for MatrixViewMut<'_, T> {
     type Output = T;
-    #[inline(always)]
+    #[inline]
     fn index(&self, (r, c): (usize, usize)) -> &Self::Output {
-        assert!(r < self.rows && c < self.cols, "index ({}, {}) out of bounds for {}x{}", r, c, self.rows, self.cols);
+        assert!(
+            r < self.rows && c < self.cols,
+            "index ({r}, {c}) out of bounds for {}x{}",
+            self.rows,
+            self.cols
+        );
         &self.data[self.offset + r * self.row_stride + c * self.col_stride]
     }
 }
 
-impl<'a, T> IndexMut<(usize, usize)> for MatrixViewMut<'a, T> {
-    #[inline(always)]
+impl<T> IndexMut<(usize, usize)> for MatrixViewMut<'_, T> {
+    #[inline]
     fn index_mut(&mut self, (r, c): (usize, usize)) -> &mut Self::Output {
-        assert!(r < self.rows && c < self.cols, "index ({}, {}) out of bounds for {}x{}", r, c, self.rows, self.cols);
+        assert!(
+            r < self.rows && c < self.cols,
+            "index ({r}, {c}) out of bounds for {}x{}",
+            self.rows,
+            self.cols
+        );
         let idx = self.offset + r * self.row_stride + c * self.col_stride;
         &mut self.data[idx]
     }

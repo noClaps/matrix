@@ -33,7 +33,7 @@ pub enum MatrixError {
         /// Matrix `(rows, cols)` shape.
         shape: (usize, usize),
     },
-    /// Two shapes cannot be broadcast together under 2D NumPy broadcasting rules.
+    /// Two shapes cannot be broadcast together under 2D `NumPy` broadcasting rules.
     BroadcastIncompatible {
         /// Left-hand side `(rows, cols)` shape.
         lhs: (usize, usize),
@@ -67,11 +67,10 @@ impl fmt::Display for MatrixError {
             ),
             MatrixError::InvalidLength { expected, actual } => write!(
                 f,
-                "invalid buffer length: expected {}, got {}",
-                expected, actual
+                "invalid buffer length: expected {expected}, got {actual}"
             ),
             MatrixError::NotSquare { rows, cols } => {
-                write!(f, "expected square matrix, got {}x{}", rows, cols)
+                write!(f, "expected square matrix, got {rows}x{cols}")
             }
             MatrixError::OutOfBounds { index, shape } => write!(
                 f,
@@ -90,12 +89,10 @@ impl fmt::Display for MatrixError {
             MatrixError::ConvergenceFailure => {
                 write!(f, "iterative algorithm failed to converge")
             }
-            MatrixError::Underdetermined { rows, cols } => write!(
-                f,
-                "expected rows >= cols, got {}x{}",
-                rows, cols
-            ),
-            MatrixError::InvalidArgument(msg) => write!(f, "invalid argument: {}", msg),
+            MatrixError::Underdetermined { rows, cols } => {
+                write!(f, "expected rows >= cols, got {rows}x{cols}")
+            }
+            MatrixError::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
         }
     }
 }

@@ -37,7 +37,7 @@ pub struct Complex<T> {
 
 impl<T> Complex<T> {
     /// Creates a new complex number `re + im * i`.
-    #[inline(always)]
+    #[inline]
     pub const fn new(re: T, im: T) -> Self {
         Self { re, im }
     }
@@ -45,7 +45,8 @@ impl<T> Complex<T> {
 
 impl<T: SignedRing> Complex<T> {
     /// Returns the complex conjugate `re - im * i`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn conj(self) -> Self {
         Self {
             re: self.re,
@@ -54,7 +55,7 @@ impl<T: SignedRing> Complex<T> {
     }
 
     /// Returns the squared modulus `re^2 + im^2`.
-    #[inline(always)]
+    #[inline]
     pub fn norm_sq(self) -> T {
         self.re * self.re + self.im * self.im
     }
@@ -62,7 +63,7 @@ impl<T: SignedRing> Complex<T> {
 
 impl<T: Float> Complex<T> {
     /// Returns the Euclidean magnitude `sqrt(re^2 + im^2)` computed via `hypot`.
-    #[inline(always)]
+    #[inline]
     pub fn abs(self) -> T {
         self.re.hypot(self.im)
     }
@@ -76,7 +77,7 @@ impl<T: fmt::Display> fmt::Display for Complex<T> {
 
 impl<T: Add<Output = T>> Add for Complex<T> {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn add(self, rhs: Self) -> Self::Output {
         Self {
             re: self.re + rhs.re,
@@ -86,7 +87,7 @@ impl<T: Add<Output = T>> Add for Complex<T> {
 }
 
 impl<T: AddAssign> AddAssign for Complex<T> {
-    #[inline(always)]
+    #[inline]
     fn add_assign(&mut self, rhs: Self) {
         self.re += rhs.re;
         self.im += rhs.im;
@@ -95,7 +96,7 @@ impl<T: AddAssign> AddAssign for Complex<T> {
 
 impl<T: Sub<Output = T>> Sub for Complex<T> {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn sub(self, rhs: Self) -> Self::Output {
         Self {
             re: self.re - rhs.re,
@@ -105,7 +106,7 @@ impl<T: Sub<Output = T>> Sub for Complex<T> {
 }
 
 impl<T: SubAssign> SubAssign for Complex<T> {
-    #[inline(always)]
+    #[inline]
     fn sub_assign(&mut self, rhs: Self) {
         self.re -= rhs.re;
         self.im -= rhs.im;
@@ -114,7 +115,7 @@ impl<T: SubAssign> SubAssign for Complex<T> {
 
 impl<T: Ring> Mul for Complex<T> {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn mul(self, rhs: Self) -> Self::Output {
         Self {
             re: self.re * rhs.re - self.im * rhs.im,
@@ -124,7 +125,7 @@ impl<T: Ring> Mul for Complex<T> {
 }
 
 impl<T: Ring> MulAssign for Complex<T> {
-    #[inline(always)]
+    #[inline]
     fn mul_assign(&mut self, rhs: Self) {
         *self = *self * rhs;
     }
@@ -132,7 +133,7 @@ impl<T: Ring> MulAssign for Complex<T> {
 
 impl<T: Neg<Output = T>> Neg for Complex<T> {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn neg(self) -> Self::Output {
         Self {
             re: -self.re,
@@ -143,7 +144,7 @@ impl<T: Neg<Output = T>> Neg for Complex<T> {
 
 impl<T: Field> Div for Complex<T> {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn div(self, rhs: Self) -> Self::Output {
         let denom = rhs.re * rhs.re + rhs.im * rhs.im;
         Self {
@@ -154,7 +155,7 @@ impl<T: Field> Div for Complex<T> {
 }
 
 impl<T: Field> DivAssign for Complex<T> {
-    #[inline(always)]
+    #[inline]
     fn div_assign(&mut self, rhs: Self) {
         *self = *self / rhs;
     }
@@ -163,7 +164,7 @@ impl<T: Field> DivAssign for Complex<T> {
 impl<T: Scalar> Scalar for Complex<T> {}
 
 impl<T: Ring> Ring for Complex<T> {
-    #[inline(always)]
+    #[inline]
     fn zero() -> Self {
         Self {
             re: T::zero(),
@@ -171,7 +172,7 @@ impl<T: Ring> Ring for Complex<T> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn one() -> Self {
         Self {
             re: T::one(),
@@ -179,7 +180,7 @@ impl<T: Ring> Ring for Complex<T> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn is_zero(&self) -> bool {
         self.re.is_zero() && self.im.is_zero()
     }
@@ -190,12 +191,12 @@ impl<T: SignedRing> SignedRing for Complex<T> {}
 impl<T: Field> Field for Complex<T> {}
 
 impl<T: Float> PivotNorm for Complex<T> {
-    #[inline(always)]
+    #[inline]
     fn pivot_norm(self) -> f64 {
         self.abs().to_f64()
     }
 
-    #[inline(always)]
+    #[inline]
     fn pivot_tol() -> f64 {
         T::eps().to_f64() * 64.0
     }

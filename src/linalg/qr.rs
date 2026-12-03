@@ -33,6 +33,9 @@ pub struct Qr<T> {
 
 impl<T: Float> Qr<T> {
     /// Computes the Householder QR factorization of `a` (`m × n`, `m >= n`).
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::Underdetermined`] if `a.rows() < a.cols()`.
     pub fn decompose(a: &Matrix<T>) -> Result<Self> {
         let (m, n) = a.shape();
         if m < n {
@@ -95,6 +98,7 @@ impl<T: Float> Qr<T> {
     }
 
     /// Returns the thin upper-triangular factor `R` (`n × n`).
+    #[must_use]
     pub fn r(&self) -> Matrix<T> {
         let n = self.qr.cols();
         let mut r = Matrix::zeros(n, n);
@@ -107,6 +111,7 @@ impl<T: Float> Qr<T> {
     }
 
     /// Returns the full `m × n` upper-trapezoidal factor `R`.
+    #[must_use]
     pub fn r_full(&self) -> Matrix<T> {
         let (m, n) = self.qr.shape();
         let mut r = Matrix::zeros(m, n);
@@ -119,6 +124,7 @@ impl<T: Float> Qr<T> {
     }
 
     /// Forms the thin orthogonal matrix `Q` (`m × n`) with orthonormal columns (`Q^T Q = I_n`).
+    #[must_use]
     pub fn q(&self) -> Matrix<T> {
         let (m, n) = self.qr.shape();
         let mut q = Matrix::zeros(m, n);
@@ -130,6 +136,7 @@ impl<T: Float> Qr<T> {
     }
 
     /// Forms the full orthogonal matrix `Q` (`m × m`) with `Q^T Q = Q Q^T = I_m`.
+    #[must_use]
     pub fn q_full(&self) -> Matrix<T> {
         let m = self.qr.rows();
         let mut q = Matrix::eye(m);
@@ -167,6 +174,9 @@ impl<T: Float> Qr<T> {
     }
 
     /// Applies `Q^T` to `b` (`m × nrhs`) without forming `Q` explicitly.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `b.rows() != m`.
     pub fn apply_qt(&self, b: &Matrix<T>) -> Result<Matrix<T>> {
         let (m, n) = self.qr.shape();
         if b.rows() != m {
@@ -205,6 +215,10 @@ impl<T: Float> Qr<T> {
 
     /// Solves the linear least-squares problem `min_X ||A * X - B||_F` (or exact `A * X = B`
     /// when `m == n`) via `R * X = (Q^T * B)[0..n, :]`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `b.rows() != m`, or
+    /// [`MatrixError::SingularMatrix`] if `R` is numerically rank-deficient.
     pub fn solve_least_squares(&self, b: &Matrix<T>) -> Result<Matrix<T>> {
         let n = self.qr.cols();
         let nrhs = b.cols();
@@ -233,11 +247,7 @@ impl<T: Float> Qr<T> {
                     let neg_rik = -rik;
                     let data = x.as_mut_slice();
                     let (top, bot) = data.split_at_mut(k * nrhs);
-                    T::axpy_contiguous(
-                        neg_rik,
-                        &bot[..nrhs],
-                        &mut top[i * nrhs..(i + 1) * nrhs],
-                    );
+                    T::axpy_contiguous(neg_rik, &bot[..nrhs], &mut top[i * nrhs..(i + 1) * nrhs]);
                 }
             }
             let inv_d = diag.inv();
@@ -251,12 +261,19 @@ impl<T: Float> Qr<T> {
 
 impl<T: Float> Matrix<T> {
     /// Computes the Householder QR decomposition `A = Q * R` (`m >= n`).
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::Underdetermined`] if `self.rows() < self.cols()`.
     #[inline]
     pub fn qr(&self) -> Result<Qr<T>> {
         Qr::decompose(self)
     }
 
     /// Solves the linear least-squares problem `min_X ||self * X - b||_F`.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::Underdetermined`], [`MatrixError::DimensionMismatch`], or
+    /// [`MatrixError::SingularMatrix`].
     #[inline]
     pub fn solve_least_squares(&self, b: &Matrix<T>) -> Result<Matrix<T>> {
         Qr::decompose(self)?.solve_least_squares(b)

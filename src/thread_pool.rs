@@ -51,7 +51,11 @@ struct WorkerDoneGuard<'a> {
 impl Drop for WorkerDoneGuard<'_> {
     fn drop(&mut self) {
         if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _lock = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _lock = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.shared.done_cv.notify_one();
         }
     }
@@ -70,6 +74,10 @@ impl Drop for CallerBusyGuard<'_> {
 impl ThreadPool {
     /// Creates a new reusable pool with `num_threads` total participating threads
     /// (1 caller thread + `num_threads - 1` background worker threads).
+    ///
+    /// # Panics
+    /// Panics if the OS fails to spawn background worker threads.
+    #[must_use]
     pub fn new(num_threads: usize) -> Self {
         let num_threads = num_threads.max(1);
         let shared = Arc::new(Shared {
@@ -101,16 +109,22 @@ impl ThreadPool {
                     }
 
                     let (func_ptr, num_tasks, job_ptr) = {
-                        let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = sh
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         while !st.shutdown && st.generation == seen_gen {
-                            st = sh.worker_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            st = sh
+                                .worker_cv
+                                .wait(st)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
                         if st.shutdown {
                             return;
                         }
                         seen_gen = st.generation;
                         let job = st.job.as_ref().unwrap();
-                        (job.func, job.num_tasks, job as *const Job)
+                        (job.func, job.num_tasks, std::ptr::from_ref(job))
                     };
 
                     // SAFETY: `job_ptr` and `func_ptr` stay valid until `WorkerDoneGuard`
@@ -143,13 +157,18 @@ impl ThreadPool {
 
     /// Returns the total number of threads participating in [`Self::parallel_for`]
     /// (including the calling thread).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn num_threads(&self) -> usize {
         self.num_threads
     }
 
     /// Executes `f(task_id)` for `task_id in 0..num_tasks` across the pool,
     /// blocking until every task has finished. Re-entrant calls run serially.
+    ///
+    /// # Panics
+    /// Propagates panics thrown by `f` on the calling thread after all worker
+    /// threads have finished their in-flight tasks.
     pub fn parallel_for<F: Fn(usize) + Sync>(&self, num_tasks: usize, f: F) {
         if num_tasks <= 1 || self.num_threads <= 1 {
             for t in 0..num_tasks {
@@ -171,13 +190,15 @@ impl ThreadPool {
         // SAFETY: Lifetime erasure to `'static` raw pointer is sound because we wait
         // unconditionally for `remaining_workers == 0` before returning and dropping `f`.
         let func_ptr: *const (dyn Fn(usize) + Sync) = unsafe {
-            std::mem::transmute::<&(dyn Fn(usize) + Sync), *const (dyn Fn(usize) + Sync)>(
-                trait_obj,
-            )
+            std::mem::transmute::<&(dyn Fn(usize) + Sync), *const (dyn Fn(usize) + Sync)>(trait_obj)
         };
 
         let job_ptr = {
-            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.generation += 1;
             let gen_now = st.generation;
             st.job = Some(Job {
@@ -186,24 +207,30 @@ impl ThreadPool {
                 next_task: AtomicUsize::new(0),
                 remaining_workers: AtomicUsize::new(workers),
             });
-            let ptr = st.job.as_ref().unwrap() as *const Job;
+            let ptr = std::ptr::from_ref(st.job.as_ref().unwrap());
             self.shared.gen_atomic.store(gen_now, Ordering::Release);
             self.shared.worker_cv.notify_all();
             ptr
         };
 
         // Caller thread steals tasks concurrently with workers
-        let caller_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
-            let task_id = unsafe { (*job_ptr).next_task.fetch_add(1, Ordering::Relaxed) };
-            if task_id >= num_tasks {
-                break;
+        let caller_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loop {
+                let task_id = unsafe { (*job_ptr).next_task.fetch_add(1, Ordering::Relaxed) };
+                if task_id >= num_tasks {
+                    break;
+                }
+                f(task_id);
             }
-            f(task_id);
         }));
 
         // Always wait for all workers to finish before dropping `f`
         {
-            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             while st
                 .job
                 .as_ref()
@@ -216,7 +243,7 @@ impl ThreadPool {
                     .shared
                     .done_cv
                     .wait(st)
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             st.job = None;
         }
@@ -231,7 +258,11 @@ impl Drop for ThreadPool {
     fn drop(&mut self) {
         self.shared.shutdown_atomic.store(true, Ordering::Release);
         {
-            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.shutdown = true;
             self.shared.worker_cv.notify_all();
         }
@@ -247,9 +278,7 @@ static GLOBAL_POOL: OnceLock<ThreadPool> = OnceLock::new();
 #[inline]
 pub fn global_pool() -> &'static ThreadPool {
     GLOBAL_POOL.get_or_init(|| {
-        let n = std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(1);
+        let n = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         ThreadPool::new(n)
     })
 }

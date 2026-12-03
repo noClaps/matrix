@@ -17,31 +17,36 @@ use crate::traits::Ring;
 fn micro_f32_scalar_8x12(
     kc: usize,
     alpha: f32,
-    a: &[f32],
-    b: &[f32],
+    a_packed: &[f32],
+    b_packed: &[f32],
     beta: f32,
-    c: &mut [f32],
-    c_rs: usize,
-    c_cs: usize,
+    out: &mut [f32],
+    c_row_stride: usize,
+    c_col_stride: usize,
     mr_eff: usize,
     nr_eff: usize,
 ) {
     let mut acc = [[0.0f32; 12]; 8];
-    for (ap, bp) in a[..kc * 8].chunks_exact(8).zip(b[..kc * 12].chunks_exact(12)) {
-        for r in 0..8 {
-            let ar = ap[r];
-            for col in 0..12 {
-                acc[r][col] = ar.mul_add(bp[col], acc[r][col]);
+    let (a_chunks, _) = a_packed[..kc * 8].as_chunks::<8>();
+    let (b_chunks, _) = b_packed[..kc * 12].as_chunks::<12>();
+    for (ap, bp) in a_chunks.iter().zip(b_chunks.iter()) {
+        for (acc_row, &ar) in acc.iter_mut().zip(ap) {
+            for (acc_cell, &bv) in acc_row.iter_mut().zip(bp) {
+                *acc_cell = ar.mul_add(bv, *acc_cell);
             }
         }
     }
-    let beta_zero = beta == 0.0;
-    for r in 0..mr_eff {
-        let row_off = r * c_rs;
-        for col in 0..nr_eff {
-            let idx = row_off + col * c_cs;
-            let prod = alpha * acc[r][col];
-            c[idx] = if beta_zero { prod } else { beta.mul_add(c[idx], prod) };
+    let beta_zero = beta.is_zero();
+    for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
+        let row_off = r * c_row_stride;
+        for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
+            let idx = row_off + col * c_col_stride;
+            let prod = alpha * acc_cell;
+            out[idx] = if beta_zero {
+                prod
+            } else {
+                beta.mul_add(out[idx], prod)
+            };
         }
     }
 }
@@ -52,31 +57,36 @@ fn micro_f32_scalar_8x12(
 fn micro_f64_scalar_8x6(
     kc: usize,
     alpha: f64,
-    a: &[f64],
-    b: &[f64],
+    a_packed: &[f64],
+    b_packed: &[f64],
     beta: f64,
-    c: &mut [f64],
-    c_rs: usize,
-    c_cs: usize,
+    out: &mut [f64],
+    c_row_stride: usize,
+    c_col_stride: usize,
     mr_eff: usize,
     nr_eff: usize,
 ) {
     let mut acc = [[0.0f64; 6]; 8];
-    for (ap, bp) in a[..kc * 8].chunks_exact(8).zip(b[..kc * 6].chunks_exact(6)) {
-        for r in 0..8 {
-            let ar = ap[r];
-            for col in 0..6 {
-                acc[r][col] = ar.mul_add(bp[col], acc[r][col]);
+    let (a_chunks, _) = a_packed[..kc * 8].as_chunks::<8>();
+    let (b_chunks, _) = b_packed[..kc * 6].as_chunks::<6>();
+    for (ap, bp) in a_chunks.iter().zip(b_chunks.iter()) {
+        for (acc_row, &ar) in acc.iter_mut().zip(ap) {
+            for (acc_cell, &bv) in acc_row.iter_mut().zip(bp) {
+                *acc_cell = ar.mul_add(bv, *acc_cell);
             }
         }
     }
-    let beta_zero = beta == 0.0;
-    for r in 0..mr_eff {
-        let row_off = r * c_rs;
-        for col in 0..nr_eff {
-            let idx = row_off + col * c_cs;
-            let prod = alpha * acc[r][col];
-            c[idx] = if beta_zero { prod } else { beta.mul_add(c[idx], prod) };
+    let beta_zero = beta.is_zero();
+    for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
+        let row_off = r * c_row_stride;
+        for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
+            let idx = row_off + col * c_col_stride;
+            let prod = alpha * acc_cell;
+            out[idx] = if beta_zero {
+                prod
+            } else {
+                beta.mul_add(out[idx], prod)
+            };
         }
     }
 }
@@ -87,33 +97,34 @@ fn micro_f64_scalar_8x6(
 fn micro_i32_scalar_8x8(
     kc: usize,
     alpha: i32,
-    a: &[i32],
-    b: &[i32],
+    a_packed: &[i32],
+    b_packed: &[i32],
     beta: i32,
-    c: &mut [i32],
-    c_rs: usize,
-    c_cs: usize,
+    out: &mut [i32],
+    c_row_stride: usize,
+    c_col_stride: usize,
     mr_eff: usize,
     nr_eff: usize,
 ) {
     let mut acc = [[0i32; 8]; 8];
-    for (ap, bp) in a[..kc * 8].chunks_exact(8).zip(b[..kc * 8].chunks_exact(8)) {
-        for r in 0..8 {
-            let ar = ap[r];
-            for col in 0..8 {
-                acc[r][col] = acc[r][col].wrapping_add(ar.wrapping_mul(bp[col]));
+    let (a_chunks, _) = a_packed[..kc * 8].as_chunks::<8>();
+    let (b_chunks, _) = b_packed[..kc * 8].as_chunks::<8>();
+    for (ap, bp) in a_chunks.iter().zip(b_chunks.iter()) {
+        for (acc_row, &ar) in acc.iter_mut().zip(ap) {
+            for (acc_cell, &bv) in acc_row.iter_mut().zip(bp) {
+                *acc_cell = acc_cell.wrapping_add(ar.wrapping_mul(bv));
             }
         }
     }
-    for r in 0..mr_eff {
-        let row_off = r * c_rs;
-        for col in 0..nr_eff {
-            let idx = row_off + col * c_cs;
-            let prod = alpha.wrapping_mul(acc[r][col]);
-            c[idx] = if beta == 0 {
+    for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
+        let row_off = r * c_row_stride;
+        for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
+            let idx = row_off + col * c_col_stride;
+            let prod = alpha.wrapping_mul(acc_cell);
+            out[idx] = if beta == 0 {
                 prod
             } else {
-                beta.wrapping_mul(c[idx]).wrapping_add(prod)
+                beta.wrapping_mul(out[idx]).wrapping_add(prod)
             };
         }
     }
@@ -125,41 +136,46 @@ fn micro_i32_scalar_8x8(
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use std::arch::aarch64::*;
+    use std::arch::aarch64::{
+        vaddq_f32, vaddq_f64, vaddq_s32, vaddvq_f32, vaddvq_f64, vdupq_n_f32, vdupq_n_f64,
+        vdupq_n_s32, vfmaq_f32, vfmaq_f64, vfmaq_laneq_f32, vfmaq_laneq_f64, vld1q_f32, vld1q_f64,
+        vld1q_s32, vmlaq_laneq_s32, vmlaq_s32, vmulq_f32, vmulq_f64, vmulq_s32, vst1q_f32,
+        vst1q_f64, vst1q_s32,
+    };
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
     pub fn micro_f32_8x12(
         kc: usize,
         alpha: f32,
-        a: &[f32],
-        b: &[f32],
+        a_packed: &[f32],
+        b_packed: &[f32],
         beta: f32,
-        c: &mut [f32],
-        c_rs: usize,
-        c_cs: usize,
+        out: &mut [f32],
+        c_row_stride: usize,
+        c_col_stride: usize,
         mr_eff: usize,
         nr_eff: usize,
     ) {
         assert!(mr_eff <= 8 && nr_eff <= 12);
-        assert!(a.len() >= kc * 8 && b.len() >= kc * 12);
+        assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 12);
         if mr_eff > 0 && nr_eff > 0 {
-            assert!((mr_eff - 1) * c_rs + (nr_eff - 1) * c_cs < c.len());
+            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < out.len());
         }
 
         unsafe {
-            let z = vdupq_n_f32(0.0);
-            let (mut c00, mut c01, mut c02) = (z, z, z);
-            let (mut c10, mut c11, mut c12) = (z, z, z);
-            let (mut c20, mut c21, mut c22) = (z, z, z);
-            let (mut c30, mut c31, mut c32) = (z, z, z);
-            let (mut c40, mut c41, mut c42) = (z, z, z);
-            let (mut c50, mut c51, mut c52) = (z, z, z);
-            let (mut c60, mut c61, mut c62) = (z, z, z);
-            let (mut c70, mut c71, mut c72) = (z, z, z);
+            let zero = vdupq_n_f32(0.0);
+            let (mut c00, mut c01, mut c02) = (zero, zero, zero);
+            let (mut c10, mut c11, mut c12) = (zero, zero, zero);
+            let (mut c20, mut c21, mut c22) = (zero, zero, zero);
+            let (mut c30, mut c31, mut c32) = (zero, zero, zero);
+            let (mut c40, mut c41, mut c42) = (zero, zero, zero);
+            let (mut c50, mut c51, mut c52) = (zero, zero, zero);
+            let (mut c60, mut c61, mut c62) = (zero, zero, zero);
+            let (mut c70, mut c71, mut c72) = (zero, zero, zero);
 
-            let mut ap = a.as_ptr();
-            let mut bp = b.as_ptr();
+            let mut ap = a_packed.as_ptr();
+            let mut bp = b_packed.as_ptr();
 
             for _ in 0..kc {
                 let a0 = vld1q_f32(ap);
@@ -224,51 +240,51 @@ mod neon {
                 }
             }
 
-            let cp = c.as_mut_ptr();
-            if c_cs == 1 && mr_eff == 8 && nr_eff == 12 {
+            let cp = out.as_mut_ptr();
+            if c_col_stride == 1 && mr_eff == 8 && nr_eff == 12 {
                 if beta == 0.0 {
-                    for r in 0..8 {
-                        let dst = cp.add(r * c_rs);
-                        vst1q_f32(dst, rows[r].0);
-                        vst1q_f32(dst.add(4), rows[r].1);
-                        vst1q_f32(dst.add(8), rows[r].2);
+                    for (r, row) in rows.iter().enumerate() {
+                        let dst = cp.add(r * c_row_stride);
+                        vst1q_f32(dst, row.0);
+                        vst1q_f32(dst.add(4), row.1);
+                        vst1q_f32(dst.add(8), row.2);
                     }
                 } else if beta == 1.0 {
-                    for r in 0..8 {
-                        let dst = cp.add(r * c_rs);
-                        vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), rows[r].0));
-                        vst1q_f32(dst.add(4), vaddq_f32(vld1q_f32(dst.add(4)), rows[r].1));
-                        vst1q_f32(dst.add(8), vaddq_f32(vld1q_f32(dst.add(8)), rows[r].2));
+                    for (r, row) in rows.iter().enumerate() {
+                        let dst = cp.add(r * c_row_stride);
+                        vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), row.0));
+                        vst1q_f32(dst.add(4), vaddq_f32(vld1q_f32(dst.add(4)), row.1));
+                        vst1q_f32(dst.add(8), vaddq_f32(vld1q_f32(dst.add(8)), row.2));
                     }
                 } else {
                     let vb = vdupq_n_f32(beta);
-                    for r in 0..8 {
-                        let dst = cp.add(r * c_rs);
-                        vst1q_f32(dst, vfmaq_f32(rows[r].0, vld1q_f32(dst), vb));
-                        vst1q_f32(dst.add(4), vfmaq_f32(rows[r].1, vld1q_f32(dst.add(4)), vb));
-                        vst1q_f32(dst.add(8), vfmaq_f32(rows[r].2, vld1q_f32(dst.add(8)), vb));
+                    for (r, row) in rows.iter().enumerate() {
+                        let dst = cp.add(r * c_row_stride);
+                        vst1q_f32(dst, vfmaq_f32(row.0, vld1q_f32(dst), vb));
+                        vst1q_f32(dst.add(4), vfmaq_f32(row.1, vld1q_f32(dst.add(4)), vb));
+                        vst1q_f32(dst.add(8), vfmaq_f32(row.2, vld1q_f32(dst.add(8)), vb));
                     }
                 }
             } else {
                 let mut tmp = [0.0f32; 12];
-                for r in 0..mr_eff {
-                    vst1q_f32(tmp.as_mut_ptr(), rows[r].0);
-                    vst1q_f32(tmp.as_mut_ptr().add(4), rows[r].1);
-                    vst1q_f32(tmp.as_mut_ptr().add(8), rows[r].2);
-                    let row_ptr = cp.add(r * c_rs);
+                for (r, row) in rows.iter().take(mr_eff).enumerate() {
+                    vst1q_f32(tmp.as_mut_ptr(), row.0);
+                    vst1q_f32(tmp.as_mut_ptr().add(4), row.1);
+                    vst1q_f32(tmp.as_mut_ptr().add(8), row.2);
+                    let row_ptr = cp.add(r * c_row_stride);
                     if beta == 0.0 {
-                        for col in 0..nr_eff {
-                            *row_ptr.add(col * c_cs) = tmp[col];
+                        for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                            *row_ptr.add(col * c_col_stride) = val;
                         }
                     } else if beta == 1.0 {
-                        for col in 0..nr_eff {
-                            let p = row_ptr.add(col * c_cs);
-                            *p += tmp[col];
+                        for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                            let ptr = row_ptr.add(col * c_col_stride);
+                            *ptr += val;
                         }
                     } else {
-                        for col in 0..nr_eff {
-                            let p = row_ptr.add(col * c_cs);
-                            *p = beta.mul_add(*p, tmp[col]);
+                        for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                            let ptr = row_ptr.add(col * c_col_stride);
+                            *ptr = beta.mul_add(*ptr, val);
                         }
                     }
                 }
@@ -277,38 +293,38 @@ mod neon {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
     pub fn micro_f64_8x6(
         kc: usize,
         alpha: f64,
-        a: &[f64],
-        b: &[f64],
+        a_packed: &[f64],
+        b_packed: &[f64],
         beta: f64,
-        c: &mut [f64],
-        c_rs: usize,
-        c_cs: usize,
+        out: &mut [f64],
+        c_row_stride: usize,
+        c_col_stride: usize,
         mr_eff: usize,
         nr_eff: usize,
     ) {
         assert!(mr_eff <= 8 && nr_eff <= 6);
-        assert!(a.len() >= kc * 8 && b.len() >= kc * 6);
+        assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 6);
         if mr_eff > 0 && nr_eff > 0 {
-            assert!((mr_eff - 1) * c_rs + (nr_eff - 1) * c_cs < c.len());
+            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < out.len());
         }
 
         unsafe {
-            let z = vdupq_n_f64(0.0);
-            let (mut c00, mut c01, mut c02) = (z, z, z);
-            let (mut c10, mut c11, mut c12) = (z, z, z);
-            let (mut c20, mut c21, mut c22) = (z, z, z);
-            let (mut c30, mut c31, mut c32) = (z, z, z);
-            let (mut c40, mut c41, mut c42) = (z, z, z);
-            let (mut c50, mut c51, mut c52) = (z, z, z);
-            let (mut c60, mut c61, mut c62) = (z, z, z);
-            let (mut c70, mut c71, mut c72) = (z, z, z);
+            let zero = vdupq_n_f64(0.0);
+            let (mut c00, mut c01, mut c02) = (zero, zero, zero);
+            let (mut c10, mut c11, mut c12) = (zero, zero, zero);
+            let (mut c20, mut c21, mut c22) = (zero, zero, zero);
+            let (mut c30, mut c31, mut c32) = (zero, zero, zero);
+            let (mut c40, mut c41, mut c42) = (zero, zero, zero);
+            let (mut c50, mut c51, mut c52) = (zero, zero, zero);
+            let (mut c60, mut c61, mut c62) = (zero, zero, zero);
+            let (mut c70, mut c71, mut c72) = (zero, zero, zero);
 
-            let mut ap = a.as_ptr();
-            let mut bp = b.as_ptr();
+            let mut ap = a_packed.as_ptr();
+            let mut bp = b_packed.as_ptr();
 
             for _ in 0..kc {
                 let a0 = vld1q_f64(ap);
@@ -375,51 +391,51 @@ mod neon {
                 }
             }
 
-            let cp = c.as_mut_ptr();
-            if c_cs == 1 && mr_eff == 8 && nr_eff == 6 {
+            let cp = out.as_mut_ptr();
+            if c_col_stride == 1 && mr_eff == 8 && nr_eff == 6 {
                 if beta == 0.0 {
-                    for r in 0..8 {
-                        let dst = cp.add(r * c_rs);
-                        vst1q_f64(dst, rows[r].0);
-                        vst1q_f64(dst.add(2), rows[r].1);
-                        vst1q_f64(dst.add(4), rows[r].2);
+                    for (r, row) in rows.iter().enumerate() {
+                        let dst = cp.add(r * c_row_stride);
+                        vst1q_f64(dst, row.0);
+                        vst1q_f64(dst.add(2), row.1);
+                        vst1q_f64(dst.add(4), row.2);
                     }
                 } else if beta == 1.0 {
-                    for r in 0..8 {
-                        let dst = cp.add(r * c_rs);
-                        vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), rows[r].0));
-                        vst1q_f64(dst.add(2), vaddq_f64(vld1q_f64(dst.add(2)), rows[r].1));
-                        vst1q_f64(dst.add(4), vaddq_f64(vld1q_f64(dst.add(4)), rows[r].2));
+                    for (r, row) in rows.iter().enumerate() {
+                        let dst = cp.add(r * c_row_stride);
+                        vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), row.0));
+                        vst1q_f64(dst.add(2), vaddq_f64(vld1q_f64(dst.add(2)), row.1));
+                        vst1q_f64(dst.add(4), vaddq_f64(vld1q_f64(dst.add(4)), row.2));
                     }
                 } else {
                     let vb = vdupq_n_f64(beta);
-                    for r in 0..8 {
-                        let dst = cp.add(r * c_rs);
-                        vst1q_f64(dst, vfmaq_f64(rows[r].0, vld1q_f64(dst), vb));
-                        vst1q_f64(dst.add(2), vfmaq_f64(rows[r].1, vld1q_f64(dst.add(2)), vb));
-                        vst1q_f64(dst.add(4), vfmaq_f64(rows[r].2, vld1q_f64(dst.add(4)), vb));
+                    for (r, row) in rows.iter().enumerate() {
+                        let dst = cp.add(r * c_row_stride);
+                        vst1q_f64(dst, vfmaq_f64(row.0, vld1q_f64(dst), vb));
+                        vst1q_f64(dst.add(2), vfmaq_f64(row.1, vld1q_f64(dst.add(2)), vb));
+                        vst1q_f64(dst.add(4), vfmaq_f64(row.2, vld1q_f64(dst.add(4)), vb));
                     }
                 }
             } else {
                 let mut tmp = [0.0f64; 6];
-                for r in 0..mr_eff {
-                    vst1q_f64(tmp.as_mut_ptr(), rows[r].0);
-                    vst1q_f64(tmp.as_mut_ptr().add(2), rows[r].1);
-                    vst1q_f64(tmp.as_mut_ptr().add(4), rows[r].2);
-                    let row_ptr = cp.add(r * c_rs);
+                for (r, row) in rows.iter().take(mr_eff).enumerate() {
+                    vst1q_f64(tmp.as_mut_ptr(), row.0);
+                    vst1q_f64(tmp.as_mut_ptr().add(2), row.1);
+                    vst1q_f64(tmp.as_mut_ptr().add(4), row.2);
+                    let row_ptr = cp.add(r * c_row_stride);
                     if beta == 0.0 {
-                        for col in 0..nr_eff {
-                            *row_ptr.add(col * c_cs) = tmp[col];
+                        for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                            *row_ptr.add(col * c_col_stride) = val;
                         }
                     } else if beta == 1.0 {
-                        for col in 0..nr_eff {
-                            let p = row_ptr.add(col * c_cs);
-                            *p += tmp[col];
+                        for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                            let ptr = row_ptr.add(col * c_col_stride);
+                            *ptr += val;
                         }
                     } else {
-                        for col in 0..nr_eff {
-                            let p = row_ptr.add(col * c_cs);
-                            *p = beta.mul_add(*p, tmp[col]);
+                        for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                            let ptr = row_ptr.add(col * c_col_stride);
+                            *ptr = beta.mul_add(*ptr, val);
                         }
                     }
                 }
@@ -428,38 +444,38 @@ mod neon {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn micro_i32_8x8(
         kc: usize,
         alpha: i32,
-        a: &[i32],
-        b: &[i32],
+        a_packed: &[i32],
+        b_packed: &[i32],
         beta: i32,
-        c: &mut [i32],
-        c_rs: usize,
-        c_cs: usize,
+        out: &mut [i32],
+        c_row_stride: usize,
+        c_col_stride: usize,
         mr_eff: usize,
         nr_eff: usize,
     ) {
         assert!(mr_eff <= 8 && nr_eff <= 8);
-        assert!(a.len() >= kc * 8 && b.len() >= kc * 8);
+        assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 8);
         if mr_eff > 0 && nr_eff > 0 {
-            assert!((mr_eff - 1) * c_rs + (nr_eff - 1) * c_cs < c.len());
+            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < out.len());
         }
 
         unsafe {
-            let z = vdupq_n_s32(0);
-            let (mut c00, mut c01) = (z, z);
-            let (mut c10, mut c11) = (z, z);
-            let (mut c20, mut c21) = (z, z);
-            let (mut c30, mut c31) = (z, z);
-            let (mut c40, mut c41) = (z, z);
-            let (mut c50, mut c51) = (z, z);
-            let (mut c60, mut c61) = (z, z);
-            let (mut c70, mut c71) = (z, z);
+            let zero = vdupq_n_s32(0);
+            let (mut c00, mut c01) = (zero, zero);
+            let (mut c10, mut c11) = (zero, zero);
+            let (mut c20, mut c21) = (zero, zero);
+            let (mut c30, mut c31) = (zero, zero);
+            let (mut c40, mut c41) = (zero, zero);
+            let (mut c50, mut c51) = (zero, zero);
+            let (mut c60, mut c61) = (zero, zero);
+            let (mut c70, mut c71) = (zero, zero);
 
-            let mut ap = a.as_ptr();
-            let mut bp = b.as_ptr();
+            let mut ap = a_packed.as_ptr();
+            let mut bp = b_packed.as_ptr();
             for _ in 0..kc {
                 let a0 = vld1q_s32(ap);
                 let a1 = vld1q_s32(ap.add(4));
@@ -489,8 +505,14 @@ mod neon {
             }
 
             let mut rows = [
-                (c00, c01), (c10, c11), (c20, c21), (c30, c31),
-                (c40, c41), (c50, c51), (c60, c61), (c70, c71),
+                (c00, c01),
+                (c10, c11),
+                (c20, c21),
+                (c30, c31),
+                (c40, c41),
+                (c50, c51),
+                (c60, c61),
+                (c70, c71),
             ];
             if alpha != 1 {
                 let va = vdupq_n_s32(alpha);
@@ -500,40 +522,40 @@ mod neon {
                 }
             }
 
-            let cp = c.as_mut_ptr();
-            if c_cs == 1 && mr_eff == 8 && nr_eff == 8 {
+            let cp = out.as_mut_ptr();
+            if c_col_stride == 1 && mr_eff == 8 && nr_eff == 8 {
                 if beta == 0 {
-                    for r in 0..8 {
-                        let dst = cp.add(r * c_rs);
-                        vst1q_s32(dst, rows[r].0);
-                        vst1q_s32(dst.add(4), rows[r].1);
+                    for (r, row) in rows.iter().enumerate() {
+                        let dst = cp.add(r * c_row_stride);
+                        vst1q_s32(dst, row.0);
+                        vst1q_s32(dst.add(4), row.1);
                     }
                 } else if beta == 1 {
-                    for r in 0..8 {
-                        let dst = cp.add(r * c_rs);
-                        vst1q_s32(dst, vaddq_s32(vld1q_s32(dst), rows[r].0));
-                        vst1q_s32(dst.add(4), vaddq_s32(vld1q_s32(dst.add(4)), rows[r].1));
+                    for (r, row) in rows.iter().enumerate() {
+                        let dst = cp.add(r * c_row_stride);
+                        vst1q_s32(dst, vaddq_s32(vld1q_s32(dst), row.0));
+                        vst1q_s32(dst.add(4), vaddq_s32(vld1q_s32(dst.add(4)), row.1));
                     }
                 } else {
                     let vb = vdupq_n_s32(beta);
-                    for r in 0..8 {
-                        let dst = cp.add(r * c_rs);
-                        vst1q_s32(dst, vmlaq_s32(rows[r].0, vld1q_s32(dst), vb));
-                        vst1q_s32(dst.add(4), vmlaq_s32(rows[r].1, vld1q_s32(dst.add(4)), vb));
+                    for (r, row) in rows.iter().enumerate() {
+                        let dst = cp.add(r * c_row_stride);
+                        vst1q_s32(dst, vmlaq_s32(row.0, vld1q_s32(dst), vb));
+                        vst1q_s32(dst.add(4), vmlaq_s32(row.1, vld1q_s32(dst.add(4)), vb));
                     }
                 }
             } else {
                 let mut tmp = [0i32; 8];
-                for r in 0..mr_eff {
-                    vst1q_s32(tmp.as_mut_ptr(), rows[r].0);
-                    vst1q_s32(tmp.as_mut_ptr().add(4), rows[r].1);
-                    let row_ptr = cp.add(r * c_rs);
-                    for col in 0..nr_eff {
-                        let p = row_ptr.add(col * c_cs);
-                        *p = if beta == 0 {
-                            tmp[col]
+                for (r, row) in rows.iter().take(mr_eff).enumerate() {
+                    vst1q_s32(tmp.as_mut_ptr(), row.0);
+                    vst1q_s32(tmp.as_mut_ptr().add(4), row.1);
+                    let row_ptr = cp.add(r * c_row_stride);
+                    for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                        let ptr = row_ptr.add(col * c_col_stride);
+                        *ptr = if beta == 0 {
+                            val
                         } else {
-                            beta.wrapping_mul(*p).wrapping_add(tmp[col])
+                            beta.wrapping_mul(*ptr).wrapping_add(val)
                         };
                     }
                 }
@@ -542,58 +564,58 @@ mod neon {
     }
 
     #[inline]
-    pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-        assert_eq!(a.len(), b.len());
-        let n = a.len();
+    pub fn dot_f32(lhs: &[f32], rhs: &[f32]) -> f32 {
+        assert_eq!(lhs.len(), rhs.len());
+        let len = lhs.len();
         unsafe {
             let mut s0 = vdupq_n_f32(0.0);
             let mut s1 = vdupq_n_f32(0.0);
             let mut s2 = vdupq_n_f32(0.0);
             let mut s3 = vdupq_n_f32(0.0);
-            let mut i = 0;
-            let ap = a.as_ptr();
-            let bp = b.as_ptr();
-            while i + 16 <= n {
-                s0 = vfmaq_f32(s0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
-                s1 = vfmaq_f32(s1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
-                s2 = vfmaq_f32(s2, vld1q_f32(ap.add(i + 8)), vld1q_f32(bp.add(i + 8)));
-                s3 = vfmaq_f32(s3, vld1q_f32(ap.add(i + 12)), vld1q_f32(bp.add(i + 12)));
-                i += 16;
+            let mut idx = 0;
+            let ap = lhs.as_ptr();
+            let bp = rhs.as_ptr();
+            while idx + 16 <= len {
+                s0 = vfmaq_f32(s0, vld1q_f32(ap.add(idx)), vld1q_f32(bp.add(idx)));
+                s1 = vfmaq_f32(s1, vld1q_f32(ap.add(idx + 4)), vld1q_f32(bp.add(idx + 4)));
+                s2 = vfmaq_f32(s2, vld1q_f32(ap.add(idx + 8)), vld1q_f32(bp.add(idx + 8)));
+                s3 = vfmaq_f32(s3, vld1q_f32(ap.add(idx + 12)), vld1q_f32(bp.add(idx + 12)));
+                idx += 16;
             }
-            let s = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
-            let mut sum = vaddvq_f32(s);
-            while i < n {
-                sum = (*ap.add(i)).mul_add(*bp.add(i), sum);
-                i += 1;
+            let total_vec = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+            let mut sum = vaddvq_f32(total_vec);
+            while idx < len {
+                sum = (*ap.add(idx)).mul_add(*bp.add(idx), sum);
+                idx += 1;
             }
             sum
         }
     }
 
     #[inline]
-    pub fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
-        assert_eq!(a.len(), b.len());
-        let n = a.len();
+    pub fn dot_f64(lhs: &[f64], rhs: &[f64]) -> f64 {
+        assert_eq!(lhs.len(), rhs.len());
+        let len = lhs.len();
         unsafe {
             let mut s0 = vdupq_n_f64(0.0);
             let mut s1 = vdupq_n_f64(0.0);
             let mut s2 = vdupq_n_f64(0.0);
             let mut s3 = vdupq_n_f64(0.0);
-            let mut i = 0;
-            let ap = a.as_ptr();
-            let bp = b.as_ptr();
-            while i + 8 <= n {
-                s0 = vfmaq_f64(s0, vld1q_f64(ap.add(i)), vld1q_f64(bp.add(i)));
-                s1 = vfmaq_f64(s1, vld1q_f64(ap.add(i + 2)), vld1q_f64(bp.add(i + 2)));
-                s2 = vfmaq_f64(s2, vld1q_f64(ap.add(i + 4)), vld1q_f64(bp.add(i + 4)));
-                s3 = vfmaq_f64(s3, vld1q_f64(ap.add(i + 6)), vld1q_f64(bp.add(i + 6)));
-                i += 8;
+            let mut idx = 0;
+            let ap = lhs.as_ptr();
+            let bp = rhs.as_ptr();
+            while idx + 8 <= len {
+                s0 = vfmaq_f64(s0, vld1q_f64(ap.add(idx)), vld1q_f64(bp.add(idx)));
+                s1 = vfmaq_f64(s1, vld1q_f64(ap.add(idx + 2)), vld1q_f64(bp.add(idx + 2)));
+                s2 = vfmaq_f64(s2, vld1q_f64(ap.add(idx + 4)), vld1q_f64(bp.add(idx + 4)));
+                s3 = vfmaq_f64(s3, vld1q_f64(ap.add(idx + 6)), vld1q_f64(bp.add(idx + 6)));
+                idx += 8;
             }
-            let s = vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3));
-            let mut sum = vaddvq_f64(s);
-            while i < n {
-                sum = (*ap.add(i)).mul_add(*bp.add(i), sum);
-                i += 1;
+            let total_vec = vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3));
+            let mut sum = vaddvq_f64(total_vec);
+            while idx < len {
+                sum = (*ap.add(idx)).mul_add(*bp.add(idx), sum);
+                idx += 1;
             }
             sum
         }
@@ -606,260 +628,301 @@ mod neon {
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use std::arch::x86_64::*;
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_add_ps, _mm256_broadcast_sd, _mm256_broadcast_ss, _mm256_fmadd_pd,
+        _mm256_fmadd_ps, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_mul_pd, _mm256_mul_ps,
+        _mm256_set1_pd, _mm256_set1_ps, _mm256_setzero_pd, _mm256_setzero_ps, _mm256_storeu_pd,
+        _mm256_storeu_ps,
+    };
 
     #[target_feature(enable = "avx2,fma")]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
     pub unsafe fn micro_f32_6x16(
         kc: usize,
         alpha: f32,
-        a: &[f32],
-        b: &[f32],
+        a_packed: &[f32],
+        b_packed: &[f32],
         beta: f32,
-        c: &mut [f32],
-        c_rs: usize,
-        c_cs: usize,
+        out: &mut [f32],
+        c_row_stride: usize,
+        c_col_stride: usize,
         mr_eff: usize,
         nr_eff: usize,
     ) {
         assert!(mr_eff <= 6 && nr_eff <= 16);
-        assert!(a.len() >= kc * 6 && b.len() >= kc * 16);
+        assert!(a_packed.len() >= kc * 6 && b_packed.len() >= kc * 16);
         if mr_eff > 0 && nr_eff > 0 {
-            assert!((mr_eff - 1) * c_rs + (nr_eff - 1) * c_cs < c.len());
+            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < out.len());
         }
-        let z = _mm256_setzero_ps();
-        let (mut c00, mut c01) = (z, z);
-        let (mut c10, mut c11) = (z, z);
-        let (mut c20, mut c21) = (z, z);
-        let (mut c30, mut c31) = (z, z);
-        let (mut c40, mut c41) = (z, z);
-        let (mut c50, mut c51) = (z, z);
+        unsafe {
+            let zero = _mm256_setzero_ps();
+            let (mut c00, mut c01) = (zero, zero);
+            let (mut c10, mut c11) = (zero, zero);
+            let (mut c20, mut c21) = (zero, zero);
+            let (mut c30, mut c31) = (zero, zero);
+            let (mut c40, mut c41) = (zero, zero);
+            let (mut c50, mut c51) = (zero, zero);
 
-        let mut ap = a.as_ptr();
-        let mut bp = b.as_ptr();
-        for _ in 0..kc {
-            let b0 = _mm256_loadu_ps(bp);
-            let b1 = _mm256_loadu_ps(bp.add(8));
-            let a0 = _mm256_broadcast_ss(&*ap);
-            let a1 = _mm256_broadcast_ss(&*ap.add(1));
-            let a2 = _mm256_broadcast_ss(&*ap.add(2));
-            let a3 = _mm256_broadcast_ss(&*ap.add(3));
-            let a4 = _mm256_broadcast_ss(&*ap.add(4));
-            let a5 = _mm256_broadcast_ss(&*ap.add(5));
+            let mut ap = a_packed.as_ptr();
+            let mut bp = b_packed.as_ptr();
+            for _ in 0..kc {
+                let b0 = _mm256_loadu_ps(bp);
+                let b1 = _mm256_loadu_ps(bp.add(8));
+                let a0 = _mm256_broadcast_ss(&*ap);
+                let a1 = _mm256_broadcast_ss(&*ap.add(1));
+                let a2 = _mm256_broadcast_ss(&*ap.add(2));
+                let a3 = _mm256_broadcast_ss(&*ap.add(3));
+                let a4 = _mm256_broadcast_ss(&*ap.add(4));
+                let a5 = _mm256_broadcast_ss(&*ap.add(5));
 
-            c00 = _mm256_fmadd_ps(a0, b0, c00);
-            c01 = _mm256_fmadd_ps(a0, b1, c01);
-            c10 = _mm256_fmadd_ps(a1, b0, c10);
-            c11 = _mm256_fmadd_ps(a1, b1, c11);
-            c20 = _mm256_fmadd_ps(a2, b0, c20);
-            c21 = _mm256_fmadd_ps(a2, b1, c21);
-            c30 = _mm256_fmadd_ps(a3, b0, c30);
-            c31 = _mm256_fmadd_ps(a3, b1, c31);
-            c40 = _mm256_fmadd_ps(a4, b0, c40);
-            c41 = _mm256_fmadd_ps(a4, b1, c41);
-            c50 = _mm256_fmadd_ps(a5, b0, c50);
-            c51 = _mm256_fmadd_ps(a5, b1, c51);
+                c00 = _mm256_fmadd_ps(a0, b0, c00);
+                c01 = _mm256_fmadd_ps(a0, b1, c01);
+                c10 = _mm256_fmadd_ps(a1, b0, c10);
+                c11 = _mm256_fmadd_ps(a1, b1, c11);
+                c20 = _mm256_fmadd_ps(a2, b0, c20);
+                c21 = _mm256_fmadd_ps(a2, b1, c21);
+                c30 = _mm256_fmadd_ps(a3, b0, c30);
+                c31 = _mm256_fmadd_ps(a3, b1, c31);
+                c40 = _mm256_fmadd_ps(a4, b0, c40);
+                c41 = _mm256_fmadd_ps(a4, b1, c41);
+                c50 = _mm256_fmadd_ps(a5, b0, c50);
+                c51 = _mm256_fmadd_ps(a5, b1, c51);
 
-            ap = ap.add(6);
-            bp = bp.add(16);
-        }
-
-        let mut rows = [
-            (c00, c01), (c10, c11), (c20, c21), (c30, c31), (c40, c41), (c50, c51),
-        ];
-        if alpha != 1.0 {
-            let va = _mm256_set1_ps(alpha);
-            for row in &mut rows {
-                row.0 = _mm256_mul_ps(row.0, va);
-                row.1 = _mm256_mul_ps(row.1, va);
+                ap = ap.add(6);
+                bp = bp.add(16);
             }
-        }
-        let cp = c.as_mut_ptr();
-        if c_cs == 1 && mr_eff == 6 && nr_eff == 16 {
-            if beta == 0.0 {
-                for r in 0..6 {
-                    let dst = cp.add(r * c_rs);
-                    _mm256_storeu_ps(dst, rows[r].0);
-                    _mm256_storeu_ps(dst.add(8), rows[r].1);
+
+            let mut rows = [
+                (c00, c01),
+                (c10, c11),
+                (c20, c21),
+                (c30, c31),
+                (c40, c41),
+                (c50, c51),
+            ];
+            if alpha != 1.0 {
+                let va = _mm256_set1_ps(alpha);
+                for row in &mut rows {
+                    row.0 = _mm256_mul_ps(row.0, va);
+                    row.1 = _mm256_mul_ps(row.1, va);
+                }
+            }
+            let cp = out.as_mut_ptr();
+            if c_col_stride == 1 && mr_eff == 6 && nr_eff == 16 {
+                if beta == 0.0 {
+                    for (r, row) in rows.iter().enumerate() {
+                        let dst = cp.add(r * c_row_stride);
+                        _mm256_storeu_ps(dst, row.0);
+                        _mm256_storeu_ps(dst.add(8), row.1);
+                    }
+                } else {
+                    let vb = _mm256_set1_ps(beta);
+                    for (r, row) in rows.iter().enumerate() {
+                        let dst = cp.add(r * c_row_stride);
+                        _mm256_storeu_ps(dst, _mm256_fmadd_ps(_mm256_loadu_ps(dst), vb, row.0));
+                        _mm256_storeu_ps(
+                            dst.add(8),
+                            _mm256_fmadd_ps(_mm256_loadu_ps(dst.add(8)), vb, row.1),
+                        );
+                    }
                 }
             } else {
-                let vb = _mm256_set1_ps(beta);
-                for r in 0..6 {
-                    let dst = cp.add(r * c_rs);
-                    _mm256_storeu_ps(dst, _mm256_fmadd_ps(_mm256_loadu_ps(dst), vb, rows[r].0));
-                    _mm256_storeu_ps(
-                        dst.add(8),
-                        _mm256_fmadd_ps(_mm256_loadu_ps(dst.add(8)), vb, rows[r].1),
-                    );
-                }
-            }
-        } else {
-            let mut tmp = [0.0f32; 16];
-            for r in 0..mr_eff {
-                _mm256_storeu_ps(tmp.as_mut_ptr(), rows[r].0);
-                _mm256_storeu_ps(tmp.as_mut_ptr().add(8), rows[r].1);
-                let row_ptr = cp.add(r * c_rs);
-                for col in 0..nr_eff {
-                    let p = row_ptr.add(col * c_cs);
-                    *p = if beta == 0.0 { tmp[col] } else { beta.mul_add(*p, tmp[col]) };
+                let mut tmp = [0.0f32; 16];
+                for (r, row) in rows.iter().take(mr_eff).enumerate() {
+                    _mm256_storeu_ps(tmp.as_mut_ptr(), row.0);
+                    _mm256_storeu_ps(tmp.as_mut_ptr().add(8), row.1);
+                    let row_ptr = cp.add(r * c_row_stride);
+                    for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                        let ptr = row_ptr.add(col * c_col_stride);
+                        *ptr = if beta == 0.0 {
+                            val
+                        } else {
+                            beta.mul_add(*ptr, val)
+                        };
+                    }
                 }
             }
         }
     }
 
     #[target_feature(enable = "avx2,fma")]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
     pub unsafe fn micro_f64_6x8(
         kc: usize,
         alpha: f64,
-        a: &[f64],
-        b: &[f64],
+        a_packed: &[f64],
+        b_packed: &[f64],
         beta: f64,
-        c: &mut [f64],
-        c_rs: usize,
-        c_cs: usize,
+        out: &mut [f64],
+        c_row_stride: usize,
+        c_col_stride: usize,
         mr_eff: usize,
         nr_eff: usize,
     ) {
         assert!(mr_eff <= 6 && nr_eff <= 8);
-        assert!(a.len() >= kc * 6 && b.len() >= kc * 8);
+        assert!(a_packed.len() >= kc * 6 && b_packed.len() >= kc * 8);
         if mr_eff > 0 && nr_eff > 0 {
-            assert!((mr_eff - 1) * c_rs + (nr_eff - 1) * c_cs < c.len());
+            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < out.len());
         }
-        let z = _mm256_setzero_pd();
-        let (mut c00, mut c01) = (z, z);
-        let (mut c10, mut c11) = (z, z);
-        let (mut c20, mut c21) = (z, z);
-        let (mut c30, mut c31) = (z, z);
-        let (mut c40, mut c41) = (z, z);
-        let (mut c50, mut c51) = (z, z);
+        unsafe {
+            let zero = _mm256_setzero_pd();
+            let (mut c00, mut c01) = (zero, zero);
+            let (mut c10, mut c11) = (zero, zero);
+            let (mut c20, mut c21) = (zero, zero);
+            let (mut c30, mut c31) = (zero, zero);
+            let (mut c40, mut c41) = (zero, zero);
+            let (mut c50, mut c51) = (zero, zero);
 
-        let mut ap = a.as_ptr();
-        let mut bp = b.as_ptr();
-        for _ in 0..kc {
-            let b0 = _mm256_loadu_pd(bp);
-            let b1 = _mm256_loadu_pd(bp.add(4));
-            let a0 = _mm256_broadcast_sd(&*ap);
-            let a1 = _mm256_broadcast_sd(&*ap.add(1));
-            let a2 = _mm256_broadcast_sd(&*ap.add(2));
-            let a3 = _mm256_broadcast_sd(&*ap.add(3));
-            let a4 = _mm256_broadcast_sd(&*ap.add(4));
-            let a5 = _mm256_broadcast_sd(&*ap.add(5));
+            let mut ap = a_packed.as_ptr();
+            let mut bp = b_packed.as_ptr();
+            for _ in 0..kc {
+                let b0 = _mm256_loadu_pd(bp);
+                let b1 = _mm256_loadu_pd(bp.add(4));
+                let a0 = _mm256_broadcast_sd(&*ap);
+                let a1 = _mm256_broadcast_sd(&*ap.add(1));
+                let a2 = _mm256_broadcast_sd(&*ap.add(2));
+                let a3 = _mm256_broadcast_sd(&*ap.add(3));
+                let a4 = _mm256_broadcast_sd(&*ap.add(4));
+                let a5 = _mm256_broadcast_sd(&*ap.add(5));
 
-            c00 = _mm256_fmadd_pd(a0, b0, c00);
-            c01 = _mm256_fmadd_pd(a0, b1, c01);
-            c10 = _mm256_fmadd_pd(a1, b0, c10);
-            c11 = _mm256_fmadd_pd(a1, b1, c11);
-            c20 = _mm256_fmadd_pd(a2, b0, c20);
-            c21 = _mm256_fmadd_pd(a2, b1, c21);
-            c30 = _mm256_fmadd_pd(a3, b0, c30);
-            c31 = _mm256_fmadd_pd(a3, b1, c31);
-            c40 = _mm256_fmadd_pd(a4, b0, c40);
-            c41 = _mm256_fmadd_pd(a4, b1, c41);
-            c50 = _mm256_fmadd_pd(a5, b0, c50);
-            c51 = _mm256_fmadd_pd(a5, b1, c51);
+                c00 = _mm256_fmadd_pd(a0, b0, c00);
+                c01 = _mm256_fmadd_pd(a0, b1, c01);
+                c10 = _mm256_fmadd_pd(a1, b0, c10);
+                c11 = _mm256_fmadd_pd(a1, b1, c11);
+                c20 = _mm256_fmadd_pd(a2, b0, c20);
+                c21 = _mm256_fmadd_pd(a2, b1, c21);
+                c30 = _mm256_fmadd_pd(a3, b0, c30);
+                c31 = _mm256_fmadd_pd(a3, b1, c31);
+                c40 = _mm256_fmadd_pd(a4, b0, c40);
+                c41 = _mm256_fmadd_pd(a4, b1, c41);
+                c50 = _mm256_fmadd_pd(a5, b0, c50);
+                c51 = _mm256_fmadd_pd(a5, b1, c51);
 
-            ap = ap.add(6);
-            bp = bp.add(8);
-        }
-
-        let mut rows = [
-            (c00, c01), (c10, c11), (c20, c21), (c30, c31), (c40, c41), (c50, c51),
-        ];
-        if alpha != 1.0 {
-            let va = _mm256_set1_pd(alpha);
-            for row in &mut rows {
-                row.0 = _mm256_mul_pd(row.0, va);
-                row.1 = _mm256_mul_pd(row.1, va);
+                ap = ap.add(6);
+                bp = bp.add(8);
             }
-        }
-        let cp = c.as_mut_ptr();
-        if c_cs == 1 && mr_eff == 6 && nr_eff == 8 {
-            if beta == 0.0 {
-                for r in 0..6 {
-                    let dst = cp.add(r * c_rs);
-                    _mm256_storeu_pd(dst, rows[r].0);
-                    _mm256_storeu_pd(dst.add(4), rows[r].1);
+
+            let mut rows = [
+                (c00, c01),
+                (c10, c11),
+                (c20, c21),
+                (c30, c31),
+                (c40, c41),
+                (c50, c51),
+            ];
+            if alpha != 1.0 {
+                let va = _mm256_set1_pd(alpha);
+                for row in &mut rows {
+                    row.0 = _mm256_mul_pd(row.0, va);
+                    row.1 = _mm256_mul_pd(row.1, va);
+                }
+            }
+            let cp = out.as_mut_ptr();
+            if c_col_stride == 1 && mr_eff == 6 && nr_eff == 8 {
+                if beta == 0.0 {
+                    for (r, row) in rows.iter().enumerate() {
+                        let dst = cp.add(r * c_row_stride);
+                        _mm256_storeu_pd(dst, row.0);
+                        _mm256_storeu_pd(dst.add(4), row.1);
+                    }
+                } else {
+                    let vb = _mm256_set1_pd(beta);
+                    for (r, row) in rows.iter().enumerate() {
+                        let dst = cp.add(r * c_row_stride);
+                        _mm256_storeu_pd(dst, _mm256_fmadd_pd(_mm256_loadu_pd(dst), vb, row.0));
+                        _mm256_storeu_pd(
+                            dst.add(4),
+                            _mm256_fmadd_pd(_mm256_loadu_pd(dst.add(4)), vb, row.1),
+                        );
+                    }
                 }
             } else {
-                let vb = _mm256_set1_pd(beta);
-                for r in 0..6 {
-                    let dst = cp.add(r * c_rs);
-                    _mm256_storeu_pd(dst, _mm256_fmadd_pd(_mm256_loadu_pd(dst), vb, rows[r].0));
-                    _mm256_storeu_pd(
-                        dst.add(4),
-                        _mm256_fmadd_pd(_mm256_loadu_pd(dst.add(4)), vb, rows[r].1),
-                    );
-                }
-            }
-        } else {
-            let mut tmp = [0.0f64; 8];
-            for r in 0..mr_eff {
-                _mm256_storeu_pd(tmp.as_mut_ptr(), rows[r].0);
-                _mm256_storeu_pd(tmp.as_mut_ptr().add(4), rows[r].1);
-                let row_ptr = cp.add(r * c_rs);
-                for col in 0..nr_eff {
-                    let p = row_ptr.add(col * c_cs);
-                    *p = if beta == 0.0 { tmp[col] } else { beta.mul_add(*p, tmp[col]) };
+                let mut tmp = [0.0f64; 8];
+                for (r, row) in rows.iter().take(mr_eff).enumerate() {
+                    _mm256_storeu_pd(tmp.as_mut_ptr(), row.0);
+                    _mm256_storeu_pd(tmp.as_mut_ptr().add(4), row.1);
+                    let row_ptr = cp.add(r * c_row_stride);
+                    for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                        let ptr = row_ptr.add(col * c_col_stride);
+                        *ptr = if beta == 0.0 {
+                            val
+                        } else {
+                            beta.mul_add(*ptr, val)
+                        };
+                    }
                 }
             }
         }
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-        let n = a.len();
-        let mut s0 = _mm256_setzero_ps();
-        let mut s1 = _mm256_setzero_ps();
-        let mut i = 0;
-        let ap = a.as_ptr();
-        let bp = b.as_ptr();
-        while i + 16 <= n {
-            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), s0);
-            s1 = _mm256_fmadd_ps(
-                _mm256_loadu_ps(ap.add(i + 8)),
-                _mm256_loadu_ps(bp.add(i + 8)),
-                s1,
-            );
-            i += 16;
+    pub unsafe fn dot_f32(lhs: &[f32], rhs: &[f32]) -> f32 {
+        assert_eq!(lhs.len(), rhs.len());
+        let len = lhs.len();
+        unsafe {
+            let mut s0 = _mm256_setzero_ps();
+            let mut s1 = _mm256_setzero_ps();
+            let mut idx = 0;
+            let ap = lhs.as_ptr();
+            let bp = rhs.as_ptr();
+            while idx + 16 <= len {
+                s0 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(ap.add(idx)),
+                    _mm256_loadu_ps(bp.add(idx)),
+                    s0,
+                );
+                s1 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(ap.add(idx + 8)),
+                    _mm256_loadu_ps(bp.add(idx + 8)),
+                    s1,
+                );
+                idx += 16;
+            }
+            let total = _mm256_add_ps(s0, s1);
+            let mut buf = [0.0f32; 8];
+            _mm256_storeu_ps(buf.as_mut_ptr(), total);
+            let mut sum: f32 = buf.iter().sum();
+            while idx < len {
+                sum = (*ap.add(idx)).mul_add(*bp.add(idx), sum);
+                idx += 1;
+            }
+            sum
         }
-        let s = _mm256_add_ps(s0, s1);
-        let mut buf = [0.0f32; 8];
-        _mm256_storeu_ps(buf.as_mut_ptr(), s);
-        let mut sum: f32 = buf.iter().sum();
-        while i < n {
-            sum = (*ap.add(i)).mul_add(*bp.add(i), sum);
-            i += 1;
-        }
-        sum
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
-        let n = a.len();
-        let mut s0 = _mm256_setzero_pd();
-        let mut s1 = _mm256_setzero_pd();
-        let mut i = 0;
-        let ap = a.as_ptr();
-        let bp = b.as_ptr();
-        while i + 8 <= n {
-            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(ap.add(i)), _mm256_loadu_pd(bp.add(i)), s0);
-            s1 = _mm256_fmadd_pd(
-                _mm256_loadu_pd(ap.add(i + 4)),
-                _mm256_loadu_pd(bp.add(i + 4)),
-                s1,
-            );
-            i += 8;
+    pub unsafe fn dot_f64(lhs: &[f64], rhs: &[f64]) -> f64 {
+        assert_eq!(lhs.len(), rhs.len());
+        let len = lhs.len();
+        unsafe {
+            let mut s0 = _mm256_setzero_pd();
+            let mut s1 = _mm256_setzero_pd();
+            let mut idx = 0;
+            let ap = lhs.as_ptr();
+            let bp = rhs.as_ptr();
+            while idx + 8 <= len {
+                s0 = _mm256_fmadd_pd(
+                    _mm256_loadu_pd(ap.add(idx)),
+                    _mm256_loadu_pd(bp.add(idx)),
+                    s0,
+                );
+                s1 = _mm256_fmadd_pd(
+                    _mm256_loadu_pd(ap.add(idx + 4)),
+                    _mm256_loadu_pd(bp.add(idx + 4)),
+                    s1,
+                );
+                idx += 8;
+            }
+            let total = _mm256_add_pd(s0, s1);
+            let mut buf = [0.0f64; 4];
+            _mm256_storeu_pd(buf.as_mut_ptr(), total);
+            let mut sum: f64 = buf.iter().sum();
+            while idx < len {
+                sum = (*ap.add(idx)).mul_add(*bp.add(idx), sum);
+                idx += 1;
+            }
+            sum
         }
-        let s = _mm256_add_pd(s0, s1);
-        let mut buf = [0.0f64; 4];
-        _mm256_storeu_pd(buf.as_mut_ptr(), s);
-        let mut sum: f64 = buf.iter().sum();
-        while i < n {
-            sum = (*ap.add(i)).mul_add(*bp.add(i), sum);
-            i += 1;
-        }
-        sum
     }
 }
 
@@ -868,10 +931,22 @@ mod avx2 {
 // ============================================================================
 
 impl Ring for f32 {
-    #[inline(always)] fn zero() -> Self { 0.0 }
-    #[inline(always)] fn one() -> Self { 1.0 }
-    #[inline(always)] fn is_zero(&self) -> bool { *self == 0.0 }
-    #[inline(always)] fn mul_add(self, a: Self, b: Self) -> Self { f32::mul_add(self, a, b) }
+    #[inline]
+    fn zero() -> Self {
+        0.0
+    }
+    #[inline]
+    fn one() -> Self {
+        1.0
+    }
+    #[inline]
+    fn is_zero(&self) -> bool {
+        *self == 0.0
+    }
+    #[inline]
+    fn mul_add(self, a: Self, b: Self) -> Self {
+        f32::mul_add(self, a, b)
+    }
 
     #[cfg(target_arch = "x86_64")]
     const GEMM_MR: usize = 6;
@@ -934,7 +1009,16 @@ impl Ring for f32 {
         #[cfg(target_arch = "aarch64")]
         {
             neon::micro_f32_8x12(
-                kc, alpha, a_packed, b_packed, beta, c, c_row_stride, c_col_stride, mr_eff, nr_eff,
+                kc,
+                alpha,
+                a_packed,
+                b_packed,
+                beta,
+                c,
+                c_row_stride,
+                c_col_stride,
+                mr_eff,
+                nr_eff,
             );
         }
         #[cfg(target_arch = "x86_64")]
@@ -942,29 +1026,38 @@ impl Ring for f32 {
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
                 unsafe {
                     avx2::micro_f32_6x16(
-                        kc, alpha, a_packed, b_packed, beta, c, c_row_stride, c_col_stride, mr_eff,
+                        kc,
+                        alpha,
+                        a_packed,
+                        b_packed,
+                        beta,
+                        c,
+                        c_row_stride,
+                        c_col_stride,
+                        mr_eff,
                         nr_eff,
                     );
                 }
             } else {
-                // Scalar 6×16 fallback
                 let mut acc = [[0.0f32; 16]; 6];
-                for (ap, bp) in a_packed[..kc * 6]
-                    .chunks_exact(6)
-                    .zip(b_packed[..kc * 16].chunks_exact(16))
-                {
-                    for r in 0..6 {
-                        let ar = ap[r];
-                        for col in 0..16 {
-                            acc[r][col] = ar.mul_add(bp[col], acc[r][col]);
+                let (a_chunks, _) = a_packed[..kc * 6].as_chunks::<6>();
+                let (b_chunks, _) = b_packed[..kc * 16].as_chunks::<16>();
+                for (ap, bp) in a_chunks.iter().zip(b_chunks.iter()) {
+                    for (acc_row, &ar) in acc.iter_mut().zip(ap) {
+                        for (acc_cell, &bv) in acc_row.iter_mut().zip(bp) {
+                            *acc_cell = ar.mul_add(bv, *acc_cell);
                         }
                     }
                 }
-                for r in 0..mr_eff {
-                    for col in 0..nr_eff {
+                for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
+                    for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
                         let idx = r * c_row_stride + col * c_col_stride;
-                        let prod = alpha * acc[r][col];
-                        c[idx] = if beta == 0.0 { prod } else { beta.mul_add(c[idx], prod) };
+                        let prod = alpha * acc_cell;
+                        c[idx] = if beta.is_zero() {
+                            prod
+                        } else {
+                            beta.mul_add(c[idx], prod)
+                        };
                     }
                 }
             }
@@ -972,7 +1065,16 @@ impl Ring for f32 {
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             micro_f32_scalar_8x12(
-                kc, alpha, a_packed, b_packed, beta, c, c_row_stride, c_col_stride, mr_eff, nr_eff,
+                kc,
+                alpha,
+                a_packed,
+                b_packed,
+                beta,
+                c,
+                c_row_stride,
+                c_col_stride,
+                mr_eff,
+                nr_eff,
             );
         }
     }
@@ -988,20 +1090,36 @@ impl Ring for f32 {
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
                 return unsafe { avx2::dot_f32(a, b) };
             }
-            a.iter().zip(b.iter()).fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
+            a.iter()
+                .zip(b.iter())
+                .fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
-            a.iter().zip(b.iter()).fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
+            a.iter()
+                .zip(b.iter())
+                .fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
         }
     }
 }
 
 impl Ring for f64 {
-    #[inline(always)] fn zero() -> Self { 0.0 }
-    #[inline(always)] fn one() -> Self { 1.0 }
-    #[inline(always)] fn is_zero(&self) -> bool { *self == 0.0 }
-    #[inline(always)] fn mul_add(self, a: Self, b: Self) -> Self { f64::mul_add(self, a, b) }
+    #[inline]
+    fn zero() -> Self {
+        0.0
+    }
+    #[inline]
+    fn one() -> Self {
+        1.0
+    }
+    #[inline]
+    fn is_zero(&self) -> bool {
+        *self == 0.0
+    }
+    #[inline]
+    fn mul_add(self, a: Self, b: Self) -> Self {
+        f64::mul_add(self, a, b)
+    }
 
     #[cfg(target_arch = "x86_64")]
     const GEMM_MR: usize = 6;
@@ -1019,10 +1137,6 @@ impl Ring for f64 {
     const GEMM_MC: usize = 128;
 
     const GEMM_KC: usize = 256;
-
-    #[cfg(target_arch = "x86_64")]
-    const GEMM_NC: usize = 192;
-    #[cfg(not(target_arch = "x86_64"))]
     const GEMM_NC: usize = 192;
 
     #[inline]
@@ -1064,7 +1178,16 @@ impl Ring for f64 {
         #[cfg(target_arch = "aarch64")]
         {
             neon::micro_f64_8x6(
-                kc, alpha, a_packed, b_packed, beta, c, c_row_stride, c_col_stride, mr_eff, nr_eff,
+                kc,
+                alpha,
+                a_packed,
+                b_packed,
+                beta,
+                c,
+                c_row_stride,
+                c_col_stride,
+                mr_eff,
+                nr_eff,
             );
         }
         #[cfg(target_arch = "x86_64")]
@@ -1072,28 +1195,38 @@ impl Ring for f64 {
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
                 unsafe {
                     avx2::micro_f64_6x8(
-                        kc, alpha, a_packed, b_packed, beta, c, c_row_stride, c_col_stride, mr_eff,
+                        kc,
+                        alpha,
+                        a_packed,
+                        b_packed,
+                        beta,
+                        c,
+                        c_row_stride,
+                        c_col_stride,
+                        mr_eff,
                         nr_eff,
                     );
                 }
             } else {
                 let mut acc = [[0.0f64; 8]; 6];
-                for (ap, bp) in a_packed[..kc * 6]
-                    .chunks_exact(6)
-                    .zip(b_packed[..kc * 8].chunks_exact(8))
-                {
-                    for r in 0..6 {
-                        let ar = ap[r];
-                        for col in 0..8 {
-                            acc[r][col] = ar.mul_add(bp[col], acc[r][col]);
+                let (a_chunks, _) = a_packed[..kc * 6].as_chunks::<6>();
+                let (b_chunks, _) = b_packed[..kc * 8].as_chunks::<8>();
+                for (ap, bp) in a_chunks.iter().zip(b_chunks.iter()) {
+                    for (acc_row, &ar) in acc.iter_mut().zip(ap) {
+                        for (acc_cell, &bv) in acc_row.iter_mut().zip(bp) {
+                            *acc_cell = ar.mul_add(bv, *acc_cell);
                         }
                     }
                 }
-                for r in 0..mr_eff {
-                    for col in 0..nr_eff {
+                for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
+                    for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
                         let idx = r * c_row_stride + col * c_col_stride;
-                        let prod = alpha * acc[r][col];
-                        c[idx] = if beta == 0.0 { prod } else { beta.mul_add(c[idx], prod) };
+                        let prod = alpha * acc_cell;
+                        c[idx] = if beta.is_zero() {
+                            prod
+                        } else {
+                            beta.mul_add(c[idx], prod)
+                        };
                     }
                 }
             }
@@ -1101,7 +1234,16 @@ impl Ring for f64 {
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             micro_f64_scalar_8x6(
-                kc, alpha, a_packed, b_packed, beta, c, c_row_stride, c_col_stride, mr_eff, nr_eff,
+                kc,
+                alpha,
+                a_packed,
+                b_packed,
+                beta,
+                c,
+                c_row_stride,
+                c_col_stride,
+                mr_eff,
+                nr_eff,
             );
         }
     }
@@ -1117,19 +1259,32 @@ impl Ring for f64 {
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
                 return unsafe { avx2::dot_f64(a, b) };
             }
-            a.iter().zip(b.iter()).fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
+            a.iter()
+                .zip(b.iter())
+                .fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
-            a.iter().zip(b.iter()).fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
+            a.iter()
+                .zip(b.iter())
+                .fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
         }
     }
 }
 
 impl Ring for i32 {
-    #[inline(always)] fn zero() -> Self { 0 }
-    #[inline(always)] fn one() -> Self { 1 }
-    #[inline(always)] fn is_zero(&self) -> bool { *self == 0 }
+    #[inline]
+    fn zero() -> Self {
+        0
+    }
+    #[inline]
+    fn one() -> Self {
+        1
+    }
+    #[inline]
+    fn is_zero(&self) -> bool {
+        *self == 0
+    }
 
     const GEMM_MR: usize = 8;
     const GEMM_NR: usize = 8;
@@ -1176,20 +1331,47 @@ impl Ring for i32 {
         #[cfg(target_arch = "aarch64")]
         {
             neon::micro_i32_8x8(
-                kc, alpha, a_packed, b_packed, beta, c, c_row_stride, c_col_stride, mr_eff, nr_eff,
+                kc,
+                alpha,
+                a_packed,
+                b_packed,
+                beta,
+                c,
+                c_row_stride,
+                c_col_stride,
+                mr_eff,
+                nr_eff,
             );
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
             micro_i32_scalar_8x8(
-                kc, alpha, a_packed, b_packed, beta, c, c_row_stride, c_col_stride, mr_eff, nr_eff,
+                kc,
+                alpha,
+                a_packed,
+                b_packed,
+                beta,
+                c,
+                c_row_stride,
+                c_col_stride,
+                mr_eff,
+                nr_eff,
             );
         }
     }
 }
 
 impl Ring for i64 {
-    #[inline(always)] fn zero() -> Self { 0 }
-    #[inline(always)] fn one() -> Self { 1 }
-    #[inline(always)] fn is_zero(&self) -> bool { *self == 0 }
+    #[inline]
+    fn zero() -> Self {
+        0
+    }
+    #[inline]
+    fn one() -> Self {
+        1
+    }
+    #[inline]
+    fn is_zero(&self) -> bool {
+        *self == 0
+    }
 }

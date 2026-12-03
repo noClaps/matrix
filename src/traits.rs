@@ -67,7 +67,8 @@ pub trait Ring:
     fn is_zero(&self) -> bool;
 
     /// Fused multiply-add (`self * a + b`) when hardware supports it.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     fn mul_add(self, a: Self, b: Self) -> Self {
         self * a + b
     }
@@ -127,20 +128,19 @@ pub trait Ring:
         for p in 0..kc {
             let a_row = &a_packed[p * mr..p * mr + mr_eff];
             let b_row = &b_packed[p * nr..p * nr + nr_eff];
-            for i in 0..mr_eff {
-                let ai = a_row[i];
-                for j in 0..nr_eff {
-                    acc[i][j] = ai.mul_add(b_row[j], acc[i][j]);
+            for (acc_row, &ai) in acc.iter_mut().take(mr_eff).zip(a_row) {
+                for (acc_cell, &bj) in acc_row.iter_mut().take(nr_eff).zip(b_row) {
+                    *acc_cell = ai.mul_add(bj, *acc_cell);
                 }
             }
         }
 
         let beta_zero = beta.is_zero();
-        for i in 0..mr_eff {
+        for (i, acc_row) in acc.iter().take(mr_eff).enumerate() {
             let row_off = i * c_row_stride;
-            for j in 0..nr_eff {
+            for (j, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
                 let idx = row_off + j * c_col_stride;
-                let prod = alpha * acc[i][j];
+                let prod = alpha * acc_cell;
                 if beta_zero {
                     c[idx] = prod;
                 } else {
@@ -158,11 +158,9 @@ pub trait Ring:
         let mut s1 = Self::zero();
         let mut s2 = Self::zero();
         let mut s3 = Self::zero();
-        let chunks_a = a.chunks_exact(4);
-        let chunks_b = b.chunks_exact(4);
-        let rem_a = chunks_a.remainder();
-        let rem_b = chunks_b.remainder();
-        for (ca, cb) in chunks_a.zip(chunks_b) {
+        let (chunks_a, rem_a) = a.as_chunks::<4>();
+        let (chunks_b, rem_b) = b.as_chunks::<4>();
+        for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
             s0 = ca[0].mul_add(cb[0], s0);
             s1 = ca[1].mul_add(cb[1], s1);
             s2 = ca[2].mul_add(cb[2], s2);
@@ -230,7 +228,8 @@ pub trait SignedRing: Ring + Neg<Output = Self> {}
 /// Algebraic field supporting multiplicative inversion and division.
 pub trait Field: SignedRing + Div<Output = Self> + DivAssign {
     /// Returns the multiplicative inverse `1 / self`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     fn inv(self) -> Self {
         Self::one() / self
     }
@@ -249,18 +248,25 @@ pub trait PivotNorm: Field {
 /// decompositions ([`crate::Cholesky`], [`crate::Qr`], [`crate::SymmetricEigen`], [`crate::Svd`]).
 pub trait Float: PivotNorm + PartialOrd {
     /// Square root `sqrt(self)`.
+    #[must_use]
     fn sqrt(self) -> Self;
     /// Absolute value `|self|`.
+    #[must_use]
     fn abs(self) -> Self;
     /// Overflow-safe Euclidean hypotenuse `sqrt(self^2 + other^2)`.
+    #[must_use]
     fn hypot(self, other: Self) -> Self;
     /// Returns a value with the magnitude of `self` and the sign of `sign`.
+    #[must_use]
     fn copysign(self, sign: Self) -> Self;
     /// Sine in radians.
+    #[must_use]
     fn sin(self) -> Self;
     /// Cosine in radians.
+    #[must_use]
     fn cos(self) -> Self;
     /// Four-quadrant arctangent `atan2(self, other)`.
+    #[must_use]
     fn atan2(self, other: Self) -> Self;
     /// Machine epsilon (`f32::EPSILON` or `f64::EPSILON`).
     fn eps() -> Self;
@@ -277,8 +283,10 @@ pub trait Float: PivotNorm + PartialOrd {
     /// Returns `true` if `self` is `NaN`.
     fn is_nan(self) -> bool;
     /// Returns the maximum of `self` and `other`.
+    #[must_use]
     fn max_val(self, other: Self) -> Self;
     /// Returns the minimum of `self` and `other`.
+    #[must_use]
     fn min_val(self, other: Self) -> Self;
 }
 
@@ -287,11 +295,11 @@ macro_rules! impl_scalar_ring_int {
         $(
             impl Scalar for $t {}
             impl Ring for $t {
-                #[inline(always)]
+                #[inline]
                 fn zero() -> Self { 0 }
-                #[inline(always)]
+                #[inline]
                 fn one() -> Self { 1 }
-                #[inline(always)]
+                #[inline]
                 fn is_zero(&self) -> bool { *self == 0 }
             }
         )*
@@ -320,61 +328,160 @@ impl Field for f32 {}
 impl Field for f64 {}
 
 impl PivotNorm for f32 {
-    #[inline(always)]
+    #[inline]
     fn pivot_norm(self) -> f64 {
-        (self as f64).abs()
+        f64::from(self).abs()
     }
-    #[inline(always)]
+    #[inline]
     fn pivot_tol() -> f64 {
-        (f32::EPSILON as f64) * 64.0
+        f64::from(f32::EPSILON) * 64.0
     }
 }
 
 impl PivotNorm for f64 {
-    #[inline(always)]
+    #[inline]
     fn pivot_norm(self) -> f64 {
         self.abs()
     }
-    #[inline(always)]
+    #[inline]
     fn pivot_tol() -> f64 {
         f64::EPSILON * 64.0
     }
 }
 
 impl Float for f32 {
-    #[inline(always)] fn sqrt(self) -> Self { f32::sqrt(self) }
-    #[inline(always)] fn abs(self) -> Self { f32::abs(self) }
-    #[inline(always)] fn hypot(self, other: Self) -> Self { f32::hypot(self, other) }
-    #[inline(always)] fn copysign(self, sign: Self) -> Self { f32::copysign(self, sign) }
-    #[inline(always)] fn sin(self) -> Self { f32::sin(self) }
-    #[inline(always)] fn cos(self) -> Self { f32::cos(self) }
-    #[inline(always)] fn atan2(self, other: Self) -> Self { f32::atan2(self, other) }
-    #[inline(always)] fn eps() -> Self { f32::EPSILON }
-    #[inline(always)] fn min_positive() -> Self { f32::MIN_POSITIVE }
-    #[inline(always)] fn from_f64(v: f64) -> Self { v as f32 }
-    #[inline(always)] fn to_f64(self) -> f64 { self as f64 }
-    #[inline(always)] fn from_usize(v: usize) -> Self { v as f32 }
-    #[inline(always)] fn is_finite(self) -> bool { f32::is_finite(self) }
-    #[inline(always)] fn is_nan(self) -> bool { f32::is_nan(self) }
-    #[inline(always)] fn max_val(self, other: Self) -> Self { f32::max(self, other) }
-    #[inline(always)] fn min_val(self, other: Self) -> Self { f32::min(self, other) }
+    #[inline]
+    fn sqrt(self) -> Self {
+        f32::sqrt(self)
+    }
+    #[inline]
+    fn abs(self) -> Self {
+        f32::abs(self)
+    }
+    #[inline]
+    fn hypot(self, other: Self) -> Self {
+        f32::hypot(self, other)
+    }
+    #[inline]
+    fn copysign(self, sign: Self) -> Self {
+        f32::copysign(self, sign)
+    }
+    #[inline]
+    fn sin(self) -> Self {
+        f32::sin(self)
+    }
+    #[inline]
+    fn cos(self) -> Self {
+        f32::cos(self)
+    }
+    #[inline]
+    fn atan2(self, other: Self) -> Self {
+        f32::atan2(self, other)
+    }
+    #[inline]
+    fn eps() -> Self {
+        f32::EPSILON
+    }
+    #[inline]
+    fn min_positive() -> Self {
+        f32::MIN_POSITIVE
+    }
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn from_f64(v: f64) -> Self {
+        v as f32
+    }
+    #[inline]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    fn from_usize(v: usize) -> Self {
+        v as f32
+    }
+    #[inline]
+    fn is_finite(self) -> bool {
+        f32::is_finite(self)
+    }
+    #[inline]
+    fn is_nan(self) -> bool {
+        f32::is_nan(self)
+    }
+    #[inline]
+    fn max_val(self, other: Self) -> Self {
+        f32::max(self, other)
+    }
+    #[inline]
+    fn min_val(self, other: Self) -> Self {
+        f32::min(self, other)
+    }
 }
 
 impl Float for f64 {
-    #[inline(always)] fn sqrt(self) -> Self { f64::sqrt(self) }
-    #[inline(always)] fn abs(self) -> Self { f64::abs(self) }
-    #[inline(always)] fn hypot(self, other: Self) -> Self { f64::hypot(self, other) }
-    #[inline(always)] fn copysign(self, sign: Self) -> Self { f64::copysign(self, sign) }
-    #[inline(always)] fn sin(self) -> Self { f64::sin(self) }
-    #[inline(always)] fn cos(self) -> Self { f64::cos(self) }
-    #[inline(always)] fn atan2(self, other: Self) -> Self { f64::atan2(self, other) }
-    #[inline(always)] fn eps() -> Self { f64::EPSILON }
-    #[inline(always)] fn min_positive() -> Self { f64::MIN_POSITIVE }
-    #[inline(always)] fn from_f64(v: f64) -> Self { v }
-    #[inline(always)] fn to_f64(self) -> f64 { self }
-    #[inline(always)] fn from_usize(v: usize) -> Self { v as f64 }
-    #[inline(always)] fn is_finite(self) -> bool { f64::is_finite(self) }
-    #[inline(always)] fn is_nan(self) -> bool { f64::is_nan(self) }
-    #[inline(always)] fn max_val(self, other: Self) -> Self { f64::max(self, other) }
-    #[inline(always)] fn min_val(self, other: Self) -> Self { f64::min(self, other) }
+    #[inline]
+    fn sqrt(self) -> Self {
+        f64::sqrt(self)
+    }
+    #[inline]
+    fn abs(self) -> Self {
+        f64::abs(self)
+    }
+    #[inline]
+    fn hypot(self, other: Self) -> Self {
+        f64::hypot(self, other)
+    }
+    #[inline]
+    fn copysign(self, sign: Self) -> Self {
+        f64::copysign(self, sign)
+    }
+    #[inline]
+    fn sin(self) -> Self {
+        f64::sin(self)
+    }
+    #[inline]
+    fn cos(self) -> Self {
+        f64::cos(self)
+    }
+    #[inline]
+    fn atan2(self, other: Self) -> Self {
+        f64::atan2(self, other)
+    }
+    #[inline]
+    fn eps() -> Self {
+        f64::EPSILON
+    }
+    #[inline]
+    fn min_positive() -> Self {
+        f64::MIN_POSITIVE
+    }
+    #[inline]
+    fn from_f64(v: f64) -> Self {
+        v
+    }
+    #[inline]
+    fn to_f64(self) -> f64 {
+        self
+    }
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    fn from_usize(v: usize) -> Self {
+        v as f64
+    }
+    #[inline]
+    fn is_finite(self) -> bool {
+        f64::is_finite(self)
+    }
+    #[inline]
+    fn is_nan(self) -> bool {
+        f64::is_nan(self)
+    }
+    #[inline]
+    fn max_val(self, other: Self) -> Self {
+        f64::max(self, other)
+    }
+    #[inline]
+    fn min_val(self, other: Self) -> Self {
+        f64::min(self, other)
+    }
 }
