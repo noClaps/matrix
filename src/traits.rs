@@ -98,6 +98,74 @@ pub trait Ring:
         f(&mut a_buf, &mut b_buf)
     }
 
+    /// Provides a reusable per-thread scratch buffer for `A` packing (`a_pack`).
+    /// Kept separate from [`Self::with_gemm_b_scratch`] so a caller thread can hold
+    /// a shared `b_pack` slice while also executing worker tasks that borrow `a_pack`.
+    #[inline]
+    fn with_gemm_a_scratch<R, F: FnOnce(&mut [Self]) -> R>(a_len: usize, f: F) -> R {
+        let mut a_buf = vec![Self::zero(); a_len];
+        f(&mut a_buf)
+    }
+
+    /// Provides a reusable per-thread scratch buffer for `B` packing (`b_pack`).
+    #[inline]
+    fn with_gemm_b_scratch<R, F: FnOnce(&mut [Self]) -> R>(b_len: usize, f: F) -> R {
+        let mut b_buf = vec![Self::zero(); b_len];
+        f(&mut b_buf)
+    }
+
+    /// Packs a full `GEMM_MR × kc` row-major (`col_stride == 1`) panel of `A` into
+    /// contiguous `kc` columns of height `GEMM_MR`.
+    ///
+    /// # Safety
+    /// Caller must ensure `src` is valid for reads up to `(GEMM_MR - 1) * row_stride + kc`
+    /// elements and `dst` is valid for writes of `kc * GEMM_MR` elements.
+    #[inline]
+    unsafe fn pack_a_panel_row_major(
+        kc: usize,
+        src: *const Self,
+        row_stride: usize,
+        dst: *mut Self,
+    ) {
+        let mr = Self::GEMM_MR;
+        let mut d = dst;
+        for p in 0..kc {
+            let col_ptr = unsafe { src.add(p) };
+            for r in 0..mr {
+                unsafe {
+                    *d.add(r) = *col_ptr.add(r * row_stride);
+                }
+            }
+            d = unsafe { d.add(mr) };
+        }
+    }
+
+    /// Packs a full `kc × GEMM_NR` column-major (`row_stride == 1`) panel of `B` into
+    /// contiguous `kc` rows of width `GEMM_NR`.
+    ///
+    /// # Safety
+    /// Caller must ensure `src` is valid for reads up to `(GEMM_NR - 1) * col_stride + kc`
+    /// elements and `dst` is valid for writes of `kc * GEMM_NR` elements.
+    #[inline]
+    unsafe fn pack_b_panel_col_major(
+        kc: usize,
+        src: *const Self,
+        col_stride: usize,
+        dst: *mut Self,
+    ) {
+        let nr = Self::GEMM_NR;
+        let mut d = dst;
+        for p in 0..kc {
+            let row_ptr = unsafe { src.add(p) };
+            for c in 0..nr {
+                unsafe {
+                    *d.add(c) = *row_ptr.add(c * col_stride);
+                }
+            }
+            d = unsafe { d.add(nr) };
+        }
+    }
+
     /// Micro-kernel computing `C[0..mr_eff, 0..nr_eff] = beta * C + alpha * A_pack * B_pack`.
     ///
     /// Layout of packed panels:
@@ -219,6 +287,82 @@ pub trait Ring:
         for (o, &x) in out.iter_mut().zip(a.iter()) {
             *o = alpha * x;
         }
+    }
+
+    /// Writes `dst[i] = alpha * src[i]` into uninitialized memory.
+    ///
+    /// # Safety
+    /// `dst` must be valid for writes of `src.len()` elements.
+    #[inline]
+    unsafe fn scale_to_uninit(alpha: Self, src: &[Self], dst: *mut Self) {
+        let len = src.len();
+        let sp = src.as_ptr();
+        let mut i = 0;
+        while i + 4 <= len {
+            unsafe {
+                dst.add(i).write(alpha * *sp.add(i));
+                dst.add(i + 1).write(alpha * *sp.add(i + 1));
+                dst.add(i + 2).write(alpha * *sp.add(i + 2));
+                dst.add(i + 3).write(alpha * *sp.add(i + 3));
+            }
+            i += 4;
+        }
+        while i < len {
+            unsafe {
+                dst.add(i).write(alpha * *sp.add(i));
+            }
+            i += 1;
+        }
+    }
+
+    /// Single-pass fused symmetric lower-row matvec step:
+    /// computes `dot(row, v)` while updating `y[j] += vr * row[j]` in one read of `row`.
+    #[inline]
+    fn symv_lower_row(row: &[Self], v: &[Self], y: &mut [Self], vr: Self) -> Self {
+        debug_assert_eq!(row.len(), v.len());
+        debug_assert_eq!(row.len(), y.len());
+        let mut dot = Self::zero();
+        for ((&a, &vj), yj) in row.iter().zip(v.iter()).zip(y.iter_mut()) {
+            dot = a.mul_add(vj, dot);
+            *yj = vr.mul_add(a, *yj);
+        }
+        dot
+    }
+
+    /// Applies a plane Givens rotation `(c, s)` to two 8-element contiguous strips:
+    /// `a_new = c * a + s * b`, `b_new = c * b - s * a`.
+    ///
+    /// # Safety
+    /// `a` and `b` must be non-overlapping and each valid for reads/writes of 8 elements.
+    #[inline]
+    #[allow(clippy::inline_always)]
+    unsafe fn apply_givens_8(a: *mut Self, b: *mut Self, c: Self, s: Self) {
+        for k in 0..8 {
+            unsafe {
+                let ak = *a.add(k);
+                let bk = *b.add(k);
+                *a.add(k) = c * ak + s * bk;
+                *b.add(k) = c * bk - s * ak;
+            }
+        }
+    }
+
+    /// Specialized 4×4 row-major matrix multiplication `lhs * rhs` (length-16 arrays).
+    /// Primitive floating-point types override this with pairwise-tree SIMD kernels.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    #[must_use]
+    fn matmul_4x4_flat(lhs: &[Self; 16], rhs: &[Self; 16]) -> [Self; 16] {
+        let mut out = [Self::zero(); 16];
+        for i in 0..4 {
+            for k in 0..4 {
+                let aik = lhs[i * 4 + k];
+                for j in 0..4 {
+                    out[i * 4 + j] = aik.mul_add(rhs[k * 4 + j], out[i * 4 + j]);
+                }
+            }
+        }
+        out
     }
 }
 

@@ -22,7 +22,9 @@
 //! ```
 
 use crate::error::{MatrixError, Result};
+use crate::gemm::SyncMutPtr;
 use crate::matrix::Matrix;
+use crate::thread_pool::global_pool;
 use crate::traits::{Field, Float, Ring, Scalar};
 use crate::view::MatrixView;
 
@@ -40,52 +42,117 @@ pub enum Axis {
 /// If `A` is `m × n` and `B` is `p × q`, the result is `(m * p) × (n * q)` with
 /// `out[i * p + r, j * q + s] = A[i, j] * B[r, s]`.
 ///
-/// Optimized for sequential contiguous row writes using `T::scale_contiguous` when
-/// `B` is row-contiguous (`col_stride == 1`).
+/// Uses uninitialized output allocation (every entry written exactly once) and
+/// parallel row-chunk dispatch across [`crate::ThreadPool`] for large products.
 #[must_use]
 pub fn kronecker_views<T: Ring>(lhs: MatrixView<'_, T>, rhs: MatrixView<'_, T>) -> Matrix<T> {
     let (lhs_rows, lhs_cols) = lhs.shape();
     let (rhs_rows, rhs_cols) = rhs.shape();
     let out_rows = lhs_rows * rhs_rows;
     let out_cols = lhs_cols * rhs_cols;
-    if out_rows == 0 || out_cols == 0 {
+    let total = out_rows * out_cols;
+    if total == 0 {
         return Matrix::zeros(out_rows, out_cols);
     }
 
-    let mut out = vec![T::zero(); out_rows * out_cols];
+    let mut out: Vec<T> = Vec::with_capacity(total);
+    let out_ptr = SyncMutPtr(out.as_mut_ptr());
+    let rhs_contig = rhs.col_stride() == 1;
+    let lhs_contig = lhs.col_stride() == 1;
 
-    if rhs.col_stride() == 1 {
-        // Sequential write order in `out`: outer (i, r), inner j, contiguous rhs_cols-element SIMD scale
-        for i in 0..lhs_rows {
-            for r in 0..rhs_rows {
-                let Some(b_row) = rhs.row_slice(r) else {
-                    continue;
-                };
-                let out_row =
-                    &mut out[(i * rhs_rows + r) * out_cols..(i * rhs_rows + r + 1) * out_cols];
-                for j in 0..lhs_cols {
-                    let a_ij = lhs[(i, j)];
-                    let dst = &mut out_row[j * rhs_cols..(j + 1) * rhs_cols];
-                    T::scale_contiguous(a_ij, b_row, dst);
+    let fill_lhs_rows = |i_start: usize, i_end: usize| {
+        if rhs_contig && lhs_contig {
+            let rhs_data = rhs.data_from_offset();
+            let rhs_rs = rhs.row_stride();
+            let lhs_data = lhs.data_from_offset();
+            let lhs_rs = lhs.row_stride();
+
+            for i in i_start..i_end {
+                let a_row = &lhs_data[i * lhs_rs..i * lhs_rs + lhs_cols];
+                let out_block_row = i * rhs_rows;
+                for r in 0..rhs_rows {
+                    let b_row = &rhs_data[r * rhs_rs..r * rhs_rs + rhs_cols];
+                    let dst_row = unsafe {
+                        let p = out_ptr;
+                        p.0.add((out_block_row + r) * out_cols)
+                    };
+                    for (j, &a_ij) in a_row.iter().enumerate() {
+                        unsafe {
+                            T::scale_to_uninit(a_ij, b_row, dst_row.add(j * rhs_cols));
+                        }
+                    }
                 }
             }
-        }
-    } else {
-        for i in 0..lhs_rows {
-            for r in 0..rhs_rows {
-                let out_row =
-                    &mut out[(i * rhs_rows + r) * out_cols..(i * rhs_rows + r + 1) * out_cols];
-                for j in 0..lhs_cols {
-                    let a_ij = lhs[(i, j)];
-                    let dst = &mut out_row[j * rhs_cols..(j + 1) * rhs_cols];
-                    for (s, cell) in dst.iter_mut().enumerate() {
-                        *cell = a_ij * rhs[(r, s)];
+        } else if rhs_contig {
+            let rhs_data = rhs.data_from_offset();
+            let rhs_rs = rhs.row_stride();
+            let lhs_data = lhs.data_from_offset();
+            let lhs_rs = lhs.row_stride();
+            let lhs_cs = lhs.col_stride();
+
+            for i in i_start..i_end {
+                let out_block_row = i * rhs_rows;
+                for r in 0..rhs_rows {
+                    let b_row = &rhs_data[r * rhs_rs..r * rhs_rs + rhs_cols];
+                    let dst_row = unsafe {
+                        let p = out_ptr;
+                        p.0.add((out_block_row + r) * out_cols)
+                    };
+                    for j in 0..lhs_cols {
+                        let a_ij = lhs_data[i * lhs_rs + j * lhs_cs];
+                        let dst = unsafe { dst_row.add(j * rhs_cols) };
+                        for (s, &bv) in b_row.iter().enumerate() {
+                            unsafe {
+                                dst.add(s).write(a_ij * bv);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in i_start..i_end {
+                let out_block_row = i * rhs_rows;
+                for r in 0..rhs_rows {
+                    let dst_row = unsafe {
+                        let p = out_ptr;
+                        p.0.add((out_block_row + r) * out_cols)
+                    };
+                    for j in 0..lhs_cols {
+                        let a_ij = lhs[(i, j)];
+                        let dst = unsafe { dst_row.add(j * rhs_cols) };
+                        for s in 0..rhs_cols {
+                            unsafe {
+                                dst.add(s).write(a_ij * rhs[(r, s)]);
+                            }
+                        }
                     }
                 }
             }
         }
+    };
+
+    // Cap participating threads to 4 for memory-write-bound Kronecker products so P-cores
+    // saturate multi-channel DRAM write bandwidth without E-core fabric contention, using
+    // fine-grained tasks (up to 64) to eliminate tail stalls.
+    let pool = global_pool();
+    if total >= 65_536 && lhs_rows >= 4 && pool.num_threads() > 1 {
+        let max_t = pool.num_threads().min(4);
+        let num_tasks = lhs_rows.min(64);
+        let rows_per_task = lhs_rows.div_ceil(num_tasks);
+        let actual_tasks = lhs_rows.div_ceil(rows_per_task);
+        pool.parallel_for_capped(max_t, actual_tasks, |tid| {
+            let i_start = tid * rows_per_task;
+            let i_end = (i_start + rows_per_task).min(lhs_rows);
+            fill_lhs_rows(i_start, i_end);
+        });
+    } else {
+        fill_lhs_rows(0, lhs_rows);
     }
 
+    // SAFETY: Every element in `0..total` has been initialized exactly once above.
+    unsafe {
+        out.set_len(total);
+    }
     Matrix::from_vec_unchecked(out_rows, out_cols, out)
 }
 

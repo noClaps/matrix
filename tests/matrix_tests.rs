@@ -658,3 +658,122 @@ fn test_edge_cases_and_f32_decompositions() {
         }
     });
 }
+
+#[test]
+fn test_large_blocked_decompositions_and_smatrix_4x4() {
+    // SMatrix 4×4 f32 & f64 exact comparison against naive_gemm
+    let a32 = SMatrix::from_array([
+        [1.5f32, -2.25, 0.75, 3.0],
+        [-0.5, 4.0, -1.25, 2.5],
+        [2.0, 0.25, -3.5, 1.0],
+        [-1.0, 3.25, 0.5, -2.0],
+    ]);
+    let b32 = SMatrix::from_array([
+        [0.5f32, 1.0, -2.0, 0.25],
+        [3.0, -0.75, 1.5, -1.0],
+        [-2.5, 2.0, 0.5, 4.0],
+        [1.25, -1.5, 3.0, 0.75],
+    ]);
+    let c32_fast = (a32 * b32).to_matrix();
+    let c32_ref = naive_gemm(&a32.to_matrix(), &b32.to_matrix());
+    assert_close_f32(&c32_fast, &c32_ref, 1e-5);
+
+    let a64 = a32.map(f64::from);
+    let b64 = b32.map(f64::from);
+    let c64_fast = (a64 * b64).to_matrix();
+    let c64_ref = naive_gemm(&a64.to_matrix(), &b64.to_matrix());
+    assert_close_f64(&c64_fast, &c64_ref, 1e-13);
+
+    // 160×160 blocked LU, Cholesky, QR, SymmetricEigen, SVD
+    let n = 160usize;
+    let g = rand_f64(n, n, 9001);
+    let mut spd = matmul_views(g.t(), g.as_view()).unwrap();
+    for i in 0..n {
+        spd[(i, i)] += n as f64;
+    }
+
+    let chol = spd.cholesky().unwrap();
+    let llt = matmul_views(chol.l().as_view(), chol.l().t()).unwrap();
+    assert_close_f64(&llt, &spd, 1e-10);
+
+    let mut dd = g.clone();
+    for i in 0..n {
+        dd[(i, i)] += n as f64;
+    }
+    let lu = dd.lu().unwrap();
+    let rhs = rand_f64(n, 4, 9002);
+    let x = lu.solve(&rhs).unwrap();
+    assert_close_f64(&dd.matmul(&x).unwrap(), &rhs, 1e-10);
+
+    let qr = dd.qr().unwrap();
+    let q = qr.q();
+    let r = qr.r();
+    assert_close_f64(
+        &matmul_views(q.t(), q.as_view()).unwrap(),
+        &Matrix::eye(n),
+        1e-11,
+    );
+    assert_close_f64(&q.matmul(&r).unwrap(), &dd, 1e-10);
+
+    let sym = g.try_add(&g.transpose()).unwrap().scale(0.5);
+    let eig = sym.symmetric_eigen().unwrap();
+    let v = &eig.eigenvectors;
+    let recon_e = matmul_views(
+        v.matmul(&Matrix::from_diag(&eig.eigenvalues))
+            .unwrap()
+            .as_view(),
+        v.t(),
+    )
+    .unwrap();
+    assert_close_f64(
+        &matmul_views(v.t(), v.as_view()).unwrap(),
+        &Matrix::eye(n),
+        1e-10,
+    );
+    assert_close_f64(&recon_e, &sym, 1e-10);
+
+    let svd = g.svd().unwrap();
+    let recon_s = matmul_views(
+        svd.u.matmul(&Matrix::from_diag(&svd.s)).unwrap().as_view(),
+        svd.v.t(),
+    )
+    .unwrap();
+    assert_close_f64(
+        &matmul_views(svd.u.t(), svd.u.as_view()).unwrap(),
+        &Matrix::eye(n),
+        1e-10,
+    );
+    assert_close_f64(
+        &matmul_views(svd.v.t(), svd.v.as_view()).unwrap(),
+        &Matrix::eye(n),
+        1e-10,
+    );
+    assert_close_f64(&recon_s, &g, 1e-10);
+
+    // Rectangular blocked SVD (180×110 and 110×180)
+    let tall = rand_f64(180, 110, 9003);
+    let svd_t = tall.svd().unwrap();
+    let recon_t = matmul_views(
+        svd_t
+            .u
+            .matmul(&Matrix::from_diag(&svd_t.s))
+            .unwrap()
+            .as_view(),
+        svd_t.v.t(),
+    )
+    .unwrap();
+    assert_close_f64(&recon_t, &tall, 1e-10);
+
+    let wide = rand_f64(110, 180, 9004);
+    let svd_w = wide.svd().unwrap();
+    let recon_w = matmul_views(
+        svd_w
+            .u
+            .matmul(&Matrix::from_diag(&svd_w.s))
+            .unwrap()
+            .as_view(),
+        svd_w.v.t(),
+    )
+    .unwrap();
+    assert_close_f64(&recon_w, &wide, 1e-10);
+}

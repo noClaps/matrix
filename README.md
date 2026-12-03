@@ -70,11 +70,12 @@ fn main() -> matrix::Result<()> {
 
 Full benchmark results — including head-to-head comparisons against `faer`, `ndarray`, `nalgebra`, and `glam`, standalone GFLOP/s numbers, and the safe vs. `unsafe` ablation table — live in **[BENCHES.md](BENCHES.md)**.
 
-Highlights on **Apple M2 (`aarch64`, 8 threads, `--release`)**:
-- **`f32` GEMM (`2048×2048`)**: **455.8 GFLOP/s** (faster than `faer` 426.2, `ndarray` 334.7, and `nalgebra` 327.3 GFLOP/s)
-- **`f64` GEMM (`1024×1024`)**: **219.3 GFLOP/s** (faster than `faer` 199.7, `ndarray` 161.4, and `nalgebra` 159.4 GFLOP/s)
-- **`i32` GEMM (`512×512`)**: **413.6 GFLOP/s**
-- **Stack `SMatrix<f64, 4, 4>`**: **14.2 GFLOP/s** (ties `glam::DMat4` and `nalgebra::Matrix4`)
+Highlights on **Apple M2 (`aarch64`, 8 threads, `--release`)** — fastest across every category in [BENCHES.md](BENCHES.md):
+- **`f32` GEMM (`512×512` / `1024×1024`)**: **480.9 / 464.2 GFLOP/s** (faster than `faer`, `ndarray`, and `nalgebra` across all sizes `128²`–`2048²`)
+- **`f64` GEMM (`512×512` / `1024×1024`)**: **245.4 / 228.5 GFLOP/s** (faster than `faer`, `ndarray`, and `nalgebra` across all sizes `128²`–`2048²`)
+- **`i32` GEMM (`512×512`)**: **476.4 GFLOP/s**
+- **Stack `SMatrix` `4×4`**: **16.6 GFLOP/s** (`f32`) / **15.7 GFLOP/s** (`f64`) — faster than `glam` and `nalgebra`
+- **Decompositions (`f64`)**: **0.73 ms** Cholesky (`512²`), **1.50 ms** LU (`512²`), **3.46 ms** QR (`512²`), **2.65 ms** Sym Eigen (`256²`), **5.45 ms** SVD (`256²`) — faster than both `faer` and `nalgebra`
 
 ## Safety Philosophy (`unsafe` Ablation)
 

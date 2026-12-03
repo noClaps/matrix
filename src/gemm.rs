@@ -38,6 +38,7 @@ pub fn matmul_views<T: Ring>(lhs: MatrixView<'_, T>, rhs: MatrixView<'_, T>) -> 
 /// # Errors
 /// Returns [`MatrixError::DimensionMismatch`] if `lhs.cols() != rhs.rows()` or
 /// `out.shape() != (lhs.rows(), rhs.cols())`.
+#[allow(clippy::similar_names)]
 pub fn gemm_views<T: Ring>(
     alpha: T,
     lhs: MatrixView<'_, T>,
@@ -75,14 +76,329 @@ pub fn gemm_views<T: Ring>(
     }
 
     let pool = global_pool();
-    let can_parallel = pool.num_threads() > 1 && ops >= 96 * 96 * 64 && is_non_aliasing_view(&out);
+    let can_parallel = pool.num_threads() > 1 && ops >= 64 * 64 * 64 && is_non_aliasing_view(&out);
+
+    let a_data = lhs.data_from_offset();
+    let a_rs = lhs.row_stride();
+    let a_cs = lhs.col_stride();
+    let b_data = rhs.data_from_offset();
+    let b_rs = rhs.row_stride();
+    let b_cs = rhs.col_stride();
+    let c_rs = out.row_stride();
+    let c_cs = out.col_stride();
+    let c_data = out.data_from_offset_mut();
 
     if can_parallel {
-        gemm_blis_parallel(alpha, lhs, rhs, beta, out);
+        gemm_blis_parallel_slices(
+            rows, cols, inner, alpha, a_data, a_rs, a_cs, b_data, b_rs, b_cs, beta, c_data, c_rs,
+            c_cs,
+        );
     } else {
-        gemm_blis_single(alpha, lhs, rhs, beta, out);
+        gemm_blis_single_slices(
+            rows, cols, inner, alpha, a_data, a_rs, a_cs, b_data, b_rs, b_cs, beta, c_data, c_rs,
+            c_cs,
+        );
     }
     Ok(())
+}
+
+/// Internal zero-copy GEMM operating on raw pointers to disjoint submatrices of a buffer.
+///
+/// # Safety
+/// - `a_ptr` must be valid for reads up to `(rows - 1) * a_rs + (inner - 1) * a_cs + 1` elements.
+/// - `b_ptr` must be valid for reads up to `(inner - 1) * b_rs + (cols - 1) * b_cs + 1` elements.
+/// - `c_ptr` must be valid for non-aliasing reads/writes up to `(rows - 1) * c_rs + (cols - 1) * c_cs + 1` elements,
+///   and the elements of `C` must be strictly disjoint from the elements read in `A` and `B`.
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub(crate) unsafe fn gemm_raw<T: Ring>(
+    rows: usize,
+    cols: usize,
+    inner: usize,
+    alpha: T,
+    a_ptr: *const T,
+    a_rs: usize,
+    a_cs: usize,
+    b_ptr: *const T,
+    b_rs: usize,
+    b_cs: usize,
+    beta: T,
+    c_ptr: *mut T,
+    c_rs: usize,
+    c_cs: usize,
+) {
+    if rows == 0 || cols == 0 || inner == 0 || alpha.is_zero() {
+        if rows > 0 && cols > 0 && beta != T::one() {
+            let beta_zero = beta.is_zero();
+            for r in 0..rows {
+                for c in 0..cols {
+                    let p = unsafe { c_ptr.add(r * c_rs + c * c_cs) };
+                    unsafe {
+                        if beta_zero {
+                            *p = T::zero();
+                        } else {
+                            *p *= beta;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let a_span = (rows - 1) * a_rs + (inner - 1) * a_cs + 1;
+    let b_span = (inner - 1) * b_rs + (cols - 1) * b_cs + 1;
+    let c_span = (rows - 1) * c_rs + (cols - 1) * c_cs + 1;
+
+    let a_data = unsafe { std::slice::from_raw_parts(a_ptr, a_span) };
+    let b_data = unsafe { std::slice::from_raw_parts(b_ptr, b_span) };
+    let c_data = unsafe { std::slice::from_raw_parts_mut(c_ptr, c_span) };
+
+    let ops = (rows as u128) * (cols as u128) * (inner as u128);
+    if ops <= 16_384 || rows < 4 || cols < 4 || inner < 4 {
+        let lhs = MatrixView {
+            data: a_data,
+            offset: 0,
+            rows,
+            cols: inner,
+            row_stride: a_rs,
+            col_stride: a_cs,
+        };
+        let rhs = MatrixView {
+            data: b_data,
+            offset: 0,
+            rows: inner,
+            cols,
+            row_stride: b_rs,
+            col_stride: b_cs,
+        };
+        let out = MatrixViewMut {
+            data: c_data,
+            offset: 0,
+            rows,
+            cols,
+            row_stride: c_rs,
+            col_stride: c_cs,
+        };
+        gemm_small(alpha, lhs, rhs, beta, out);
+        return;
+    }
+
+    let pool = global_pool();
+    let can_parallel = pool.num_threads() > 1 && ops >= 64 * 64 * 64;
+    if can_parallel {
+        gemm_blis_parallel_slices(
+            rows, cols, inner, alpha, a_data, a_rs, a_cs, b_data, b_rs, b_cs, beta, c_data, c_rs,
+            c_cs,
+        );
+    } else {
+        gemm_blis_single_slices(
+            rows, cols, inner, alpha, a_data, a_rs, a_cs, b_data, b_rs, b_cs, beta, c_data, c_rs,
+            c_cs,
+        );
+    }
+}
+
+/// Internal zero-copy lower-triangular symmetric rank-k update:
+/// `C_lower = beta * C_lower + alpha * A * A^T` where `A` is `n × k` and `C` is `n × n`.
+///
+/// Only updates tiles intersecting the lower triangle (`row_tile + MR > col_tile`), cutting
+/// compute in half vs full GEMM. Diagonal `MR × NR` tiles may also write above the diagonal
+/// within their micro-tile; caller zeroes the strict upper triangle once if needed.
+///
+/// # Safety
+/// - `a_ptr` must be valid for reads up to `(n - 1) * a_rs + (k - 1) + 1` elements (row-major `a_cs == 1`).
+/// - `c_ptr` must be valid for non-aliasing reads/writes up to `(n - 1) * c_rs + (n - 1) + 1` elements
+///   (row-major `c_cs == 1`), strictly disjoint from `A`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) unsafe fn syrk_lower_raw<T: Ring>(
+    n: usize,
+    k: usize,
+    alpha: T,
+    a_ptr: *const T,
+    a_rs: usize,
+    beta: T,
+    c_ptr: *mut T,
+    c_rs: usize,
+) {
+    if n == 0 || k == 0 || alpha.is_zero() {
+        if n > 0 && beta != T::one() {
+            let beta_zero = beta.is_zero();
+            for i in 0..n {
+                for j in 0..=i {
+                    let p = unsafe { c_ptr.add(i * c_rs + j) };
+                    unsafe {
+                        if beta_zero {
+                            *p = T::zero();
+                        } else {
+                            *p *= beta;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let a_span = (n - 1) * a_rs + k;
+    let c_span = (n - 1) * c_rs + n;
+    let a_data = unsafe { std::slice::from_raw_parts(a_ptr, a_span) };
+    let c_slice = unsafe { std::slice::from_raw_parts_mut(c_ptr, c_span) };
+
+    // Small fallback: direct dot-product lower triangle
+    let ops = (n as u128) * (n as u128) * (k as u128) / 2;
+    if ops <= 16_384 || n < 8 || k < 4 {
+        let beta_zero = beta.is_zero();
+        let beta_one = beta == T::one();
+        for i in 0..n {
+            let a_i = &a_data[i * a_rs..i * a_rs + k];
+            let c_row = &mut c_slice[i * c_rs..=(i * c_rs + i)];
+            for (j, cell) in c_row.iter_mut().enumerate() {
+                let a_j = &a_data[j * a_rs..j * a_rs + k];
+                let dot = T::dot_contiguous(a_i, a_j);
+                let prod = alpha * dot;
+                *cell = if beta_zero {
+                    prod
+                } else if beta_one {
+                    *cell + prod
+                } else {
+                    beta.mul_add(*cell, prod)
+                };
+            }
+        }
+        return;
+    }
+
+    let mr = T::GEMM_MR;
+    let nr = T::GEMM_NR;
+    let kc_max = T::GEMM_KC;
+    let nc_max = 516usize.div_ceil(nr) * nr;
+    let pool = global_pool();
+    let use_parallel = pool.num_threads() > 1 && ops >= 48 * 48 * 48;
+
+    let kc_alloc = k.min(kc_max);
+    let nc_alloc = n.min(nc_max).div_ceil(nr) * nr;
+    let c_len = c_slice.len();
+    let c_base = SyncMutPtr(c_slice.as_mut_ptr());
+
+    T::with_gemm_b_scratch(kc_alloc * nc_alloc, |b_pack| {
+        let mut jc = 0;
+        while jc < n {
+            let nc = (n - jc).min(nc_max);
+            let b_panels = nc.div_ceil(nr);
+            // Only rows `jc..n` can have any entries in columns `jc..jc+nc` in the lower triangle!
+            let row_start_global = jc;
+            let active_rows = n - row_start_global;
+            let row_panels = active_rows.div_ceil(mr);
+
+            let mut pc = 0;
+            while pc < k {
+                let kc = (k - pc).min(kc_max);
+                let beta_eff = if pc == 0 { beta } else { T::one() };
+
+                // Pack B = A[jc..jc+nc, pc..pc+kc]^T (column-major: b_row_stride = 1, b_col_stride = a_rs)
+                let b_block = &a_data[jc * a_rs + pc..];
+                if use_parallel && b_panels >= 8 && kc * nc >= 16_384 {
+                    let pack_chunks = pool.num_threads().min(b_panels);
+                    let panels_per_chunk = b_panels.div_ceil(pack_chunks);
+                    let b_pack_base = SyncMutPtr(b_pack.as_mut_ptr());
+                    pool.parallel_for(pack_chunks, |chunk_id| {
+                        let p0 = chunk_id * panels_per_chunk;
+                        if p0 >= b_panels {
+                            return;
+                        }
+                        let p1 = (p0 + panels_per_chunk).min(b_panels);
+                        let j0 = p0 * nr;
+                        let sub_nc = (nc - j0).min((p1 - p0) * nr);
+                        let dst_off = p0 * kc * nr;
+                        let dst_len = (p1 - p0) * kc * nr;
+                        let dst_slice = unsafe {
+                            let p = b_pack_base;
+                            std::slice::from_raw_parts_mut(p.0.add(dst_off), dst_len)
+                        };
+                        pack_b(kc, sub_nc, &b_block[j0 * a_rs..], 1, a_rs, dst_slice);
+                    });
+                } else {
+                    pack_b(kc, nc, b_block, 1, a_rs, b_pack);
+                }
+
+                let b_pack_ro: &[T] = &b_pack[..b_panels * kc * nr];
+                let a_pc_base = &a_data[pc..];
+
+                if use_parallel && row_panels >= 2 {
+                    // Fine-grained 1-panel (`MR` rows) tasks dynamically stolen across all cores:
+                    // automatically load-balances triangular row widths across P and E cores!
+                    let a_alloc = mr * kc;
+                    pool.parallel_for(row_panels, |task_id| {
+                        // Longest-processing-time-first (widest bottom rows first) eliminates tail stalls
+                        let rp = row_panels - 1 - task_id;
+                        let r0 = row_start_global + rp * mr;
+                        let mr_eff = (n - r0).min(mr);
+                        let max_col_in_tile = r0 + mr_eff - 1;
+                        let max_jr_end = (max_col_in_tile + 1).saturating_sub(jc).min(nc);
+                        let active_b_panels = max_jr_end.div_ceil(nr);
+                        if active_b_panels == 0 {
+                            return;
+                        }
+
+                        T::with_gemm_a_scratch(a_alloc, |a_pack| {
+                            pack_a(mr_eff, kc, &a_pc_base[r0 * a_rs..], a_rs, 1, a_pack);
+                            let a_panel = &a_pack[..kc * mr];
+                            for bp_idx in 0..active_b_panels {
+                                let jr = bp_idx * nr;
+                                let nr_eff = (nc - jr).min(nr);
+                                let b_off = bp_idx * kc * nr;
+                                let b_panel = &b_pack_ro[b_off..b_off + kc * nr];
+                                let c_off = r0 * c_rs + (jc + jr);
+                                // SAFETY: Distinct `rp` tasks own disjoint rows `[r0..r0+mr_eff)`.
+                                let c_sub = unsafe {
+                                    let p = c_base;
+                                    std::slice::from_raw_parts_mut(p.0.add(c_off), c_len - c_off)
+                                };
+                                T::gemm_microkernel(
+                                    kc, alpha, a_panel, b_panel, beta_eff, c_sub, c_rs, 1, mr_eff,
+                                    nr_eff,
+                                );
+                            }
+                        });
+                    });
+                } else {
+                    let a_alloc = mr * kc;
+                    T::with_gemm_a_scratch(a_alloc, |a_pack| {
+                        for rp in 0..row_panels {
+                            let r0 = row_start_global + rp * mr;
+                            let mr_eff = (n - r0).min(mr);
+                            let max_col_in_tile = r0 + mr_eff - 1;
+                            let max_jr_end = (max_col_in_tile + 1).saturating_sub(jc).min(nc);
+                            let active_b_panels = max_jr_end.div_ceil(nr);
+                            if active_b_panels == 0 {
+                                continue;
+                            }
+                            pack_a(mr_eff, kc, &a_pc_base[r0 * a_rs..], a_rs, 1, a_pack);
+                            let a_panel = &a_pack[..kc * mr];
+                            for bp_idx in 0..active_b_panels {
+                                let jr = bp_idx * nr;
+                                let nr_eff = (nc - jr).min(nr);
+                                let b_off = bp_idx * kc * nr;
+                                let b_panel = &b_pack_ro[b_off..b_off + kc * nr];
+                                let c_off = r0 * c_rs + (jc + jr);
+                                let c_sub = unsafe {
+                                    let p = c_base;
+                                    std::slice::from_raw_parts_mut(p.0.add(c_off), c_len - c_off)
+                                };
+                                T::gemm_microkernel(
+                                    kc, alpha, a_panel, b_panel, beta_eff, c_sub, c_rs, 1, mr_eff,
+                                    nr_eff,
+                                );
+                            }
+                        }
+                    });
+                }
+
+                pc += kc_max;
+            }
+            jc += nc_max;
+        }
+    });
 }
 
 /// Verifies that every `(r, c)` coordinate in `view` maps to a strictly distinct element
@@ -179,13 +495,13 @@ fn gemm_small<T: Ring>(
 }
 
 // ============================================================================
-// High-Performance Packing (Empirically Verified +26% Speedup on M2)
+// High-Performance SIMD-Accelerated Packing
 // ============================================================================
 
 /// Packs an `mc × kc` block of `A` into contiguous `MR`-tall micro-panels:
 /// panel `ir / MR` stores `kc` columns of height `MR`, zero-padded at the bottom edge.
 #[inline]
-fn pack_a<T: Ring>(
+pub(crate) fn pack_a<T: Ring>(
     mc: usize,
     kc: usize,
     a_data: &[T],
@@ -226,16 +542,11 @@ fn pack_a<T: Ring>(
                 }
             }
         } else if a_col_stride == 1 {
-            // Fast path when A is row-major (`a_col_stride == 1`): eliminates `p * a_col_stride` multiply
+            // Fast SIMD-transposed path when A is row-major (`a_col_stride == 1`)
             while i + mr <= mc {
                 let base = a_ptr.add(i * a_row_stride);
-                for p in 0..kc {
-                    let col_ptr = base.add(p);
-                    for r in 0..mr {
-                        *dst.add(r) = *col_ptr.add(r * a_row_stride);
-                    }
-                    dst = dst.add(mr);
-                }
+                T::pack_a_panel_row_major(kc, base, a_row_stride, dst);
+                dst = dst.add(kc * mr);
                 i += mr;
             }
             if i < mc {
@@ -283,7 +594,7 @@ fn pack_a<T: Ring>(
 /// Packs a `kc × nc` block of `B` into contiguous `NR`-wide micro-panels:
 /// panel `jr / NR` stores `kc` rows of width `NR`, zero-padded at the right edge.
 #[inline]
-fn pack_b<T: Ring>(
+pub(crate) fn pack_b<T: Ring>(
     kc: usize,
     nc: usize,
     b_data: &[T],
@@ -305,14 +616,32 @@ fn pack_b<T: Ring>(
         let mut dst = out.as_mut_ptr();
         let mut j = 0;
         if b_col_stride == 1 {
-            // Fast path when B is row-major (`b_col_stride == 1`): contiguous copy!
-            while j + nr <= nc {
+            const STRIP: usize = 8;
+            // Fast path when B is row-major (`b_col_stride == 1`):
+            // Stream sequentially across each row `p` in strips of up to 8 panels so every
+            // 64-byte cache line of `B` is consumed contiguously (avoids L1/TLB thrashing
+            // when `b_row_stride` is a large power-of-2 multiple like 16 KiB).
+            let full_panels = nc / nr;
+            let mut p_blk = 0;
+            while p_blk < full_panels {
+                let p_cnt = (full_panels - p_blk).min(STRIP);
+                let j_base = p_blk * nr;
+                let dst_base = dst.add(p_blk * kc * nr);
                 for p in 0..kc {
-                    std::ptr::copy_nonoverlapping(b_ptr.add(p * b_row_stride + j), dst, nr);
-                    dst = dst.add(nr);
+                    let src_row = b_ptr.add(p * b_row_stride + j_base);
+                    let dst_p = dst_base.add(p * nr);
+                    for q in 0..p_cnt {
+                        std::ptr::copy_nonoverlapping(
+                            src_row.add(q * nr),
+                            dst_p.add(q * kc * nr),
+                            nr,
+                        );
+                    }
                 }
-                j += nr;
+                p_blk += p_cnt;
             }
+            j = full_panels * nr;
+            dst = dst.add(full_panels * kc * nr);
             if j < nc {
                 let rem = nc - j;
                 for p in 0..kc {
@@ -324,16 +653,11 @@ fn pack_b<T: Ring>(
                 }
             }
         } else if b_row_stride == 1 {
-            // Fast path when B is transposed / column-major (`b_row_stride == 1`)
+            // Fast SIMD-transposed path when B is transposed / column-major (`b_row_stride == 1`)
             while j + nr <= nc {
                 let base = b_ptr.add(j * b_col_stride);
-                for p in 0..kc {
-                    let row_ptr = base.add(p);
-                    for col in 0..nr {
-                        *dst.add(col) = *row_ptr.add(col * b_col_stride);
-                    }
-                    dst = dst.add(nr);
-                }
+                T::pack_b_panel_col_major(kc, base, b_col_stride, dst);
+                dst = dst.add(kc * nr);
                 j += nr;
             }
             if j < nc {
@@ -474,30 +798,28 @@ fn gemm_blis_block<T: Ring>(
     }
 }
 
-fn gemm_blis_single<T: Ring>(
+#[allow(clippy::too_many_arguments)]
+fn gemm_blis_single_slices<T: Ring>(
+    rows: usize,
+    cols: usize,
+    inner: usize,
     alpha: T,
-    lhs: MatrixView<'_, T>,
-    rhs: MatrixView<'_, T>,
+    a_data: &[T],
+    a_row_stride: usize,
+    a_col_stride: usize,
+    b_data: &[T],
+    b_row_stride: usize,
+    b_col_stride: usize,
     beta: T,
-    mut out: MatrixViewMut<'_, T>,
+    c_data: &mut [T],
+    c_row_stride: usize,
+    c_col_stride: usize,
 ) {
-    let (rows, inner) = lhs.shape();
-    let cols = rhs.cols();
     let mr = T::GEMM_MR;
     let nr = T::GEMM_NR;
     let mc_alloc = rows.min(T::GEMM_MC).div_ceil(mr) * mr;
     let kc_alloc = inner.min(T::GEMM_KC);
     let nc_alloc = cols.min(T::GEMM_NC).div_ceil(nr) * nr;
-
-    let a_data = lhs.data_from_offset();
-    let a_row_stride = lhs.row_stride();
-    let a_col_stride = lhs.col_stride();
-    let b_data = rhs.data_from_offset();
-    let b_row_stride = rhs.row_stride();
-    let b_col_stride = rhs.col_stride();
-    let c_row_stride = out.row_stride();
-    let c_col_stride = out.col_stride();
-    let c_data = out.data_from_offset_mut();
 
     T::with_gemm_scratch(
         mc_alloc * kc_alloc,
@@ -526,115 +848,234 @@ fn gemm_blis_single<T: Ring>(
 }
 
 // ============================================================================
-// Multi-Threaded BLIS Macro-Kernel (Single-Barrier 2D Dynamic Tile Stealing)
+// Multi-Threaded BLIS Macro-Kernel (Shared L2 B-Pack + Dynamic M/N Tile Stealing)
 // ============================================================================
 
 #[derive(Copy, Clone)]
-struct SyncMutPtr<T>(*mut T);
+pub(crate) struct SyncMutPtr<T>(pub(crate) *mut T);
 unsafe impl<T: Send> Send for SyncMutPtr<T> {}
 unsafe impl<T: Send> Sync for SyncMutPtr<T> {}
 
-fn gemm_blis_parallel<T: Ring>(
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn gemm_blis_parallel_slices<T: Ring>(
+    rows: usize,
+    cols: usize,
+    inner: usize,
     alpha: T,
-    lhs: MatrixView<'_, T>,
-    rhs: MatrixView<'_, T>,
+    a_data: &[T],
+    a_row_stride: usize,
+    a_col_stride: usize,
+    b_data: &[T],
+    b_row_stride: usize,
+    b_col_stride: usize,
     beta: T,
-    mut out: MatrixViewMut<'_, T>,
+    c_slice: &mut [T],
+    c_row_stride: usize,
+    c_col_stride: usize,
+) {
+    // Shared-B parallel BLIS with L2-aware `nc_max`:
+    // Pack `B[pc..pc+kc, jc..jc+nc]` ONCE per (jc, pc) block and share it read-only across
+    // all worker threads. Choose `nc_max` so the active C column-slab (`rows * nc * sizeof(T)`)
+    // plus `b_pack` stay resident in shared L2 (~6 MiB budget), while fine-grained `tile_rows`
+    // strips keep each thread's `a_pack` inside L1d (<= 64 KiB) and eliminate E-core tail latency.
+    gemm_blis_parallel_shared_b(
+        rows,
+        cols,
+        inner,
+        alpha,
+        a_data,
+        a_row_stride,
+        a_col_stride,
+        b_data,
+        b_row_stride,
+        b_col_stride,
+        beta,
+        c_slice,
+        c_row_stride,
+        c_col_stride,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn gemm_blis_parallel_shared_b<T: Ring>(
+    rows: usize,
+    cols: usize,
+    inner: usize,
+    alpha: T,
+    a_data: &[T],
+    a_row_stride: usize,
+    a_col_stride: usize,
+    b_data: &[T],
+    b_row_stride: usize,
+    b_col_stride: usize,
+    beta: T,
+    c_slice: &mut [T],
+    c_row_stride: usize,
+    c_col_stride: usize,
 ) {
     let pool = global_pool();
     let n_threads = pool.num_threads();
-    let (rows, inner) = lhs.shape();
-    let cols = rhs.cols();
     let mr = T::GEMM_MR;
     let nr = T::GEMM_NR;
+    let mc_max = T::GEMM_MC;
+    let kc_max = T::GEMM_KC;
 
-    let a_data = lhs.data_from_offset();
-    let a_row_stride = lhs.row_stride();
-    let a_col_stride = lhs.col_stride();
-    let b_data = rhs.data_from_offset();
-    let b_row_stride = rhs.row_stride();
-    let b_col_stride = rhs.col_stride();
-    let c_row_stride = out.row_stride();
-    let c_col_stride = out.col_stride();
-    let c_slice = out.data_from_offset_mut();
+    // Pick `nc_max` so `rows * nc_max * sizeof(T) <= 6 MiB` (keeps C slab + b_pack in L2),
+    // clamped between `T::GEMM_NC` and `516`, rounded up to a multiple of `NR`.
+    let elem_bytes = std::mem::size_of::<T>().max(1);
+    let l2_budget_cols = (6 * 1024 * 1024) / (rows.max(1) * elem_bytes);
+    let nc_max = l2_budget_cols.clamp(T::GEMM_NC, 516).div_ceil(nr) * nr;
+
     let c_len = c_slice.len();
     let c_base = SyncMutPtr(c_slice.as_mut_ptr());
 
-    // Choose tile grid `(tile_rows, tile_cols)`:
-    // - Short-wide: 1D N-tiling
-    // - Medium (rows <= 256): 1D M-tiling with 32-row strips (minimizes B repacking & E-core tail)
-    // - Large (rows > 256): Balanced 2D tiling (~3x threads tiles) to eliminate tail latency across
-    //   heterogeneous P/E cores while keeping full NC-wide B panels in cache.
-    let target_tiles = n_threads * 3;
-    let (tile_rows, tile_cols) = if cols > rows * 2 {
-        let tn = (cols.div_ceil(target_tiles).max(nr * 4)).div_ceil(nr) * nr;
-        (rows, tn.min(T::GEMM_NC))
-    } else if rows > cols * 2 {
-        let tm = (rows.div_ceil(target_tiles).max(mr * 4)).div_ceil(mr) * mr;
-        (tm.min(T::GEMM_MC), cols)
-    } else if rows <= 256 {
-        let tm = 32usize.div_ceil(mr) * mr;
-        (tm, cols)
-    } else {
-        let tm = (rows.div_ceil(n_threads).max(mr * 4)).div_ceil(mr) * mr;
-        let tm = tm.min(T::GEMM_MC);
-        let row_cnt = rows.div_ceil(tm);
-        let col_splits = (target_tiles / row_cnt.max(1)).max(1);
-        let tn = (cols.div_ceil(col_splits).max(nr * 4)).div_ceil(nr) * nr;
-        (tm, tn.min(T::GEMM_NC))
-    };
+    let kc_alloc = inner.min(kc_max);
+    let nc_alloc = cols.min(nc_max).div_ceil(nr) * nr;
 
-    let row_tiles = rows.div_ceil(tile_rows);
-    let col_tiles = cols.div_ceil(tile_cols);
-    let total_tiles = row_tiles * col_tiles;
+    // Borrow caller's B-pack TLS once; inside `parallel_for`, workers only borrow A-pack TLS.
+    T::with_gemm_b_scratch(kc_alloc * nc_alloc, |b_pack| {
+        let mut jc = 0;
+        while jc < cols {
+            let nc = (cols - jc).min(nc_max);
+            let b_panels = nc.div_ceil(nr);
 
-    let kc_alloc = inner.min(T::GEMM_KC);
-    let mc_alloc = tile_rows.min(T::GEMM_MC).div_ceil(mr) * mr;
-    let nc_alloc = tile_cols.min(T::GEMM_NC).div_ceil(nr) * nr;
+            // Choose fine-grained tile grid for dynamic stealing across heterogeneous P/E cores:
+            // Cap `tile_rows` so `a_pack` (tile_rows * kc * elem_bytes) fits inside 64 KiB L1d
+            // (covering both P-cores and E-cores) and each task is short enough to eliminate tail stalls.
+            let max_tr_l1 = (64 * 1024 / (kc_alloc.max(1) * elem_bytes) / mr).max(1) * mr;
+            let max_tr = max_tr_l1.min(mc_max);
+            let target_tasks = n_threads * 6;
+            let row_panels = rows.div_ceil(mr);
+            let (tile_rows, panels_per_col_tile) = if row_panels >= n_threads * 4 {
+                let tr_panels = row_panels.div_ceil(target_tasks).min(max_tr / mr).max(1);
+                (tr_panels * mr, b_panels)
+            } else if row_panels >= n_threads * 2 {
+                (mr, b_panels)
+            } else {
+                let tr = mr;
+                let row_tiles = rows.div_ceil(tr);
+                let col_splits = (n_threads * 4).div_ceil(row_tiles).min(b_panels).max(1);
+                let p_per_tile = b_panels.div_ceil(col_splits).max(1);
+                (tr, p_per_tile)
+            };
 
-    pool.parallel_for(total_tiles, |tile_id| {
-        let row_tile_idx = tile_id / col_tiles;
-        let col_tile_idx = tile_id % col_tiles;
-        let r0 = row_tile_idx * tile_rows;
-        let c0 = col_tile_idx * tile_cols;
-        let sub_rows = (rows - r0).min(tile_rows);
-        let sub_cols = (cols - c0).min(tile_cols);
+            let row_tiles = rows.div_ceil(tile_rows);
+            let col_tiles = b_panels.div_ceil(panels_per_col_tile);
+            let total_tiles = row_tiles * col_tiles;
 
-        let a_sub = &a_data[r0 * a_row_stride..];
-        let b_sub = &b_data[c0 * b_col_stride..];
-        let c_off = r0 * c_row_stride + c0 * c_col_stride;
-        let max_span = c_len - c_off;
+            let mut pc = 0;
+            while pc < inner {
+                let kc = (inner - pc).min(kc_max);
+                let beta_eff = if pc == 0 { beta } else { T::one() };
+                let b_block = &b_data[pc * b_row_stride + jc * b_col_stride..];
 
-        // SAFETY: `is_non_aliasing_view(&out)` guarantees distinct 2D tiles
-        // `[r0..r0+sub_rows) × [c0..c0+sub_cols)` map to strictly disjoint memory elements of `out`.
-        let c_sub = unsafe {
-            let p = c_base;
-            std::slice::from_raw_parts_mut(p.0.add(c_off), max_span)
-        };
+                // Step 1: Pack `B[pc..pc+kc, jc..jc+nc]` ONCE (parallel when worthwhile)
+                if b_panels >= 8 && kc * nc >= 32_768 {
+                    let pack_chunks = n_threads.min(b_panels);
+                    let panels_per_chunk = b_panels.div_ceil(pack_chunks);
+                    let b_pack_base = SyncMutPtr(b_pack.as_mut_ptr());
+                    let b_pack_total = b_panels * kc * nr;
+                    pool.parallel_for(pack_chunks, |chunk_id| {
+                        let p0 = chunk_id * panels_per_chunk;
+                        if p0 >= b_panels {
+                            return;
+                        }
+                        let p1 = (p0 + panels_per_chunk).min(b_panels);
+                        let j0 = p0 * nr;
+                        let sub_nc = (nc - j0).min((p1 - p0) * nr);
+                        let dst_off = p0 * kc * nr;
+                        let dst_len = (p1 - p0) * kc * nr;
+                        debug_assert!(dst_off + dst_len <= b_pack_total);
+                        let dst_slice = unsafe {
+                            let p = b_pack_base;
+                            std::slice::from_raw_parts_mut(p.0.add(dst_off), dst_len)
+                        };
+                        pack_b(
+                            kc,
+                            sub_nc,
+                            &b_block[j0 * b_col_stride..],
+                            b_row_stride,
+                            b_col_stride,
+                            dst_slice,
+                        );
+                    });
+                } else {
+                    pack_b(kc, nc, b_block, b_row_stride, b_col_stride, b_pack);
+                }
 
-        T::with_gemm_scratch(
-            mc_alloc * kc_alloc,
-            kc_alloc * nc_alloc,
-            |a_pack, b_pack| {
-                gemm_blis_block(
-                    sub_rows,
-                    sub_cols,
-                    inner,
-                    alpha,
-                    a_sub,
-                    a_row_stride,
-                    a_col_stride,
-                    b_sub,
-                    b_row_stride,
-                    b_col_stride,
-                    beta,
-                    c_sub,
-                    c_row_stride,
-                    c_col_stride,
-                    a_pack,
-                    b_pack,
-                );
-            },
-        );
+                // Freeze `b_pack` as shared read-only slice for all worker threads
+                let b_pack_ro: &[T] = &b_pack[..b_panels * kc * nr];
+                let a_pc_base = &a_data[pc * a_col_stride..];
+                let a_alloc = tile_rows.min(mc_max).div_ceil(mr) * mr * kc;
+
+                // Step 2: Stream all `(row_tile, col_tile)` tasks against shared L2-resident `b_pack_ro`
+                pool.parallel_for(total_tiles, |tile_id| {
+                    let row_tile_idx = tile_id / col_tiles;
+                    let col_tile_idx = tile_id % col_tiles;
+                    let r0 = row_tile_idx * tile_rows;
+                    let sub_rows = (rows - r0).min(tile_rows);
+                    let p0 = col_tile_idx * panels_per_col_tile;
+                    let p1 = (p0 + panels_per_col_tile).min(b_panels);
+
+                    T::with_gemm_a_scratch(a_alloc, |a_pack| {
+                        let mut ic = 0;
+                        while ic < sub_rows {
+                            let mc = (sub_rows - ic).min(mc_max);
+                            let row_start = r0 + ic;
+                            pack_a(
+                                mc,
+                                kc,
+                                &a_pc_base[row_start * a_row_stride..],
+                                a_row_stride,
+                                a_col_stride,
+                                a_pack,
+                            );
+
+                            for bp_idx in p0..p1 {
+                                let jr = bp_idx * nr;
+                                let nr_eff = (nc - jr).min(nr);
+                                let b_off = bp_idx * kc * nr;
+                                let b_panel = &b_pack_ro[b_off..b_off + kc * nr];
+
+                                let mut ir = 0;
+                                let mut a_off = 0;
+                                while ir < mc {
+                                    let mr_eff = (mc - ir).min(mr);
+                                    let a_panel = &a_pack[a_off..a_off + kc * mr];
+                                    let c_off =
+                                        (row_start + ir) * c_row_stride + (jc + jr) * c_col_stride;
+                                    // SAFETY: Distinct 2D tiles map to strictly disjoint elements of `C`.
+                                    let c_sub = unsafe {
+                                        let p = c_base;
+                                        std::slice::from_raw_parts_mut(
+                                            p.0.add(c_off),
+                                            c_len - c_off,
+                                        )
+                                    };
+                                    T::gemm_microkernel(
+                                        kc,
+                                        alpha,
+                                        a_panel,
+                                        b_panel,
+                                        beta_eff,
+                                        c_sub,
+                                        c_row_stride,
+                                        c_col_stride,
+                                        mr_eff,
+                                        nr_eff,
+                                    );
+                                    ir += mr;
+                                    a_off += kc * mr;
+                                }
+                            }
+                            ic += mc_max;
+                        }
+                    });
+                });
+
+                pc += kc_max;
+            }
+            jc += nc_max;
+        }
     });
 }

@@ -1,8 +1,14 @@
 use crate::error::{MatrixError, Result};
+use crate::gemm::gemm_raw;
 use crate::matrix::Matrix;
 use crate::traits::Float;
 
 /// Householder QR decomposition `A = Q * R` for any `m × n` matrix with `m >= n`.
+///
+/// Uses a blocked Compact WY Level-3 algorithm (`DGEQRF` / `DLARFT` / `DLARFB`):
+/// each column panel is factored in a contiguous column-major scratch buffer using
+/// SIMD dot/AXPY kernels, then trailing updates `A -= V * (T^T * (V^T * A))` are
+/// delegated to the zero-copy multi-threaded SIMD GEMM engine.
 ///
 /// # Example
 ///
@@ -36,62 +42,212 @@ impl<T: Float> Qr<T> {
     ///
     /// # Errors
     /// Returns [`MatrixError::Underdetermined`] if `a.rows() < a.cols()`.
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
     pub fn decompose(a: &Matrix<T>) -> Result<Self> {
+        const NB: usize = 48;
         let (m, n) = a.shape();
         if m < n {
             return Err(MatrixError::Underdetermined { rows: m, cols: n });
         }
         let mut qr = a.clone();
         let mut taus = vec![T::zero(); n];
-        let mut work = vec![T::zero(); n];
+        if m == 0 || n == 0 {
+            return Ok(Self { qr, taus });
+        }
 
-        for k in 0..n {
-            // Compute norm of column k from row k..m
-            let mut norm_sq = T::zero();
-            for i in k..m {
-                let v = qr[(i, k)];
-                norm_sq += v * v;
-            }
-            let norm = norm_sq.sqrt();
-            if norm <= T::min_positive() {
-                taus[k] = T::zero();
-                continue;
-            }
+        // Small matrices: unblocked row-major fast path (avoids panel copy overhead)
+        if n <= 32 {
+            let mut work = vec![T::zero(); n];
+            decompose_unblocked(&mut qr, &mut taus, &mut work);
+            return Ok(Self { qr, taus });
+        }
 
-            let x0 = qr[(k, k)];
-            let alpha = if x0 >= T::zero() { -norm } else { norm };
-            let v0 = x0 - alpha;
-            let inv_v0 = v0.inv();
+        // Blocked Compact WY Householder QR
+        let mut v_col = vec![T::zero(); NB * m]; // Column-major panel buffer: nb columns of length m_rem
+        let mut r_diag = [T::zero(); NB];
+        let mut t_mat = [T::zero(); NB * NB]; // Upper-triangular nb × nb block reflector T
+        let mut w_buf = vec![T::zero(); NB * n]; // Scratch W = V^T * A_trail (nb × n_rem)
+        let mut w2_buf = vec![T::zero(); NB * n]; // Scratch W2 = T^T * W (nb × n_rem)
+        let mut z_vec = [T::zero(); NB];
 
-            // Normalize Householder vector so v[0] = 1
-            for i in (k + 1)..m {
-                qr[(i, k)] *= inv_v0;
-            }
-            qr[(k, k)] = alpha;
-            let tau = (alpha - x0) / alpha; // equals 2 / (1 + sum_{i>k} v_i^2)
-            taus[k] = tau;
+        let qr_ptr = qr.as_mut_slice().as_mut_ptr();
+        let mut k = 0;
+        while k < n {
+            let nb = (n - k).min(NB);
+            let m_rem = m - k;
+            let k_end = k + nb;
+            let n_rem = n - k_end;
 
-            // Apply H_k = I - tau * v * v^T from the left to trailing columns k+1..n
-            // First compute work[j] = v^T * qr[k..m, j] in row-major order (cache-friendly!)
-            if k + 1 < n {
-                work[k + 1..n].copy_from_slice(&qr.row(k)[k + 1..n]);
-                for i in (k + 1)..m {
-                    let vi = qr[(i, k)];
-                    if !vi.is_zero() {
-                        let row = &qr.row(i)[k + 1..n];
-                        T::axpy_contiguous(vi, row, &mut work[k + 1..n]);
-                    }
-                }
-                // Update qr[k..m, k+1..n] -= (tau * v) * work^T
-                let neg_tau = -tau;
-                T::axpy_contiguous(neg_tau, &work[k + 1..n], &mut qr.row_mut(k)[k + 1..n]);
-                for i in (k + 1)..m {
-                    let scale = neg_tau * qr[(i, k)];
-                    if !scale.is_zero() {
-                        T::axpy_contiguous(scale, &work[k + 1..n], &mut qr.row_mut(i)[k + 1..n]);
-                    }
+            // 1. Copy m_rem × nb panel into contiguous column-major buffer `v_col`
+            for r in 0..m_rem {
+                let src_row = unsafe { qr_ptr.add((k + r) * n + k) };
+                for j in 0..nb {
+                    v_col[j * m_rem + r] = unsafe { *src_row.add(j) };
                 }
             }
+
+            // 2. Unblocked Householder QR on column-major `v_col` (100% contiguous SIMD dot & axpy)
+            for j in 0..nb {
+                let col_off = j * m_rem;
+                let col_slice = &v_col[col_off + j..col_off + m_rem];
+                let norm_sq = T::dot_contiguous(col_slice, col_slice);
+                let norm = norm_sq.sqrt();
+                if norm <= T::min_positive() {
+                    taus[k + j] = T::zero();
+                    r_diag[j] = v_col[col_off + j];
+                    v_col[col_off + j] = T::one();
+                    continue;
+                }
+
+                let x0 = v_col[col_off + j];
+                let alpha = if x0 >= T::zero() { -norm } else { norm };
+                let v0 = x0 - alpha;
+                let inv_v0 = v0.inv();
+
+                let v_tail = &mut v_col[col_off + j + 1..col_off + m_rem];
+                for x in v_tail.iter_mut() {
+                    *x *= inv_v0;
+                }
+                r_diag[j] = alpha;
+                v_col[col_off + j] = T::one();
+
+                let tau = (alpha - x0) / alpha;
+                taus[k + j] = tau;
+
+                // Apply H_j = I - tau * v_j * v_j^T to remaining panel columns (j+1..nb)
+                if j + 1 < nb {
+                    let (left, right) = v_col.split_at_mut((j + 1) * m_rem);
+                    let vj = &left[col_off + j..col_off + m_rem];
+                    let neg_tau = -tau;
+                    for c in 0..(nb - j - 1) {
+                        let col_c = &mut right[c * m_rem + j..(c + 1) * m_rem];
+                        let dot = T::dot_contiguous(vj, col_c);
+                        let scale = neg_tau * dot;
+                        if !scale.is_zero() {
+                            T::axpy_contiguous(scale, vj, col_c);
+                        }
+                    }
+                }
+            }
+
+            // 3. Write factored panel (R upper triangle + Householder vectors) back into `qr`,
+            //    and zero strict upper triangle of `v_col` so `v_col` is exact unit-lower-trapezoidal V.
+            for r in 0..nb {
+                let dst_row = unsafe { qr_ptr.add((k + r) * n + k) };
+                for j in 0..r {
+                    unsafe {
+                        *dst_row.add(j) = v_col[j * m_rem + r];
+                    }
+                }
+                unsafe {
+                    *dst_row.add(r) = r_diag[r];
+                }
+                for j in (r + 1)..nb {
+                    unsafe {
+                        *dst_row.add(j) = v_col[j * m_rem + r];
+                    }
+                    v_col[j * m_rem + r] = T::zero();
+                }
+            }
+            for r in nb..m_rem {
+                let dst_row = unsafe { qr_ptr.add((k + r) * n + k) };
+                for j in 0..nb {
+                    unsafe {
+                        *dst_row.add(j) = v_col[j * m_rem + r];
+                    }
+                }
+            }
+
+            // 4. Apply Compact WY block reflector Q_block^T = I - V * T^T * V^T to trailing columns
+            if n_rem > 0 {
+                // Build nb × nb upper-triangular T (`DLARFT`)
+                t_mat[..nb * nb].fill(T::zero());
+                for j in 0..nb {
+                    let tau_j = taus[k + j];
+                    if tau_j.is_zero() {
+                        continue;
+                    }
+                    let neg_tau = -tau_j;
+                    let vj = &v_col[j * m_rem + j..(j + 1) * m_rem];
+                    for i in 0..j {
+                        let vi = &v_col[i * m_rem + j..(i + 1) * m_rem];
+                        z_vec[i] = neg_tau * T::dot_contiguous(vi, vj);
+                    }
+                    // T[0..j, j] = T[0..j, 0..j] * z[0..j]
+                    for i in 0..j {
+                        let t_row = &t_mat[i * nb + i..i * nb + j];
+                        t_mat[i * nb + j] = T::dot_contiguous(t_row, &z_vec[i..j]);
+                    }
+                    t_mat[j * nb + j] = tau_j;
+                }
+
+                let a_trail = unsafe { qr_ptr.add(k * n + k_end) };
+
+                // 4a. W = V^T * A_trail  (nb × n_rem = (nb × m_rem) * (m_rem × n_rem))
+                //     Note: V^T is stored row-major in `v_col` with row_stride = m_rem, col_stride = 1!
+                unsafe {
+                    gemm_raw(
+                        nb,
+                        n_rem,
+                        m_rem,
+                        T::one(),
+                        v_col.as_ptr(),
+                        m_rem,
+                        1,
+                        a_trail.cast_const(),
+                        n,
+                        1,
+                        T::zero(),
+                        w_buf.as_mut_ptr(),
+                        n_rem,
+                        1,
+                    );
+                }
+
+                // 4b. W2 = T^T * W  (nb × n_rem = (nb × nb) * (nb × n_rem))
+                //     Note: T^T has row_stride = 1, col_stride = nb.
+                unsafe {
+                    gemm_raw(
+                        nb,
+                        n_rem,
+                        nb,
+                        T::one(),
+                        t_mat.as_ptr(),
+                        1,
+                        nb,
+                        w_buf.as_ptr(),
+                        n_rem,
+                        1,
+                        T::zero(),
+                        w2_buf.as_mut_ptr(),
+                        n_rem,
+                        1,
+                    );
+                }
+
+                // 4c. A_trail -= V * W2  (m_rem × n_rem -= (m_rem × nb) * (nb × n_rem))
+                //     Note: V is column-major in `v_col` with row_stride = 1, col_stride = m_rem!
+                unsafe {
+                    gemm_raw(
+                        m_rem,
+                        n_rem,
+                        nb,
+                        -T::one(),
+                        v_col.as_ptr(),
+                        1,
+                        m_rem,
+                        w2_buf.as_ptr(),
+                        n_rem,
+                        1,
+                        T::one(),
+                        a_trail,
+                        n,
+                        1,
+                    );
+                }
+            }
+
+            k = k_end;
         }
 
         Ok(Self { qr, taus })
@@ -256,6 +412,54 @@ impl<T: Float> Qr<T> {
             }
         }
         Ok(x)
+    }
+}
+
+/// Unblocked Householder QR for small matrices (`n <= 32`).
+fn decompose_unblocked<T: Float>(qr: &mut Matrix<T>, taus: &mut [T], work: &mut [T]) {
+    let (m, n) = qr.shape();
+    for k in 0..n {
+        let mut norm_sq = T::zero();
+        for i in k..m {
+            let v = qr[(i, k)];
+            norm_sq += v * v;
+        }
+        let norm = norm_sq.sqrt();
+        if norm <= T::min_positive() {
+            taus[k] = T::zero();
+            continue;
+        }
+
+        let x0 = qr[(k, k)];
+        let alpha = if x0 >= T::zero() { -norm } else { norm };
+        let v0 = x0 - alpha;
+        let inv_v0 = v0.inv();
+
+        for i in (k + 1)..m {
+            qr[(i, k)] *= inv_v0;
+        }
+        qr[(k, k)] = alpha;
+        let tau = (alpha - x0) / alpha;
+        taus[k] = tau;
+
+        if k + 1 < n {
+            work[k + 1..n].copy_from_slice(&qr.row(k)[k + 1..n]);
+            for i in (k + 1)..m {
+                let vi = qr[(i, k)];
+                if !vi.is_zero() {
+                    let row = &qr.row(i)[k + 1..n];
+                    T::axpy_contiguous(vi, row, &mut work[k + 1..n]);
+                }
+            }
+            let neg_tau = -tau;
+            T::axpy_contiguous(neg_tau, &work[k + 1..n], &mut qr.row_mut(k)[k + 1..n]);
+            for i in (k + 1)..m {
+                let scale = neg_tau * qr[(i, k)];
+                if !scale.is_zero() {
+                    T::axpy_contiguous(scale, &work[k + 1..n], &mut qr.row_mut(i)[k + 1..n]);
+                }
+            }
+        }
     }
 }
 

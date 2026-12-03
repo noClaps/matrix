@@ -135,13 +135,322 @@ fn micro_i32_scalar_8x8(
 // ============================================================================
 
 #[cfg(target_arch = "aarch64")]
+#[allow(clippy::inline_always)]
 mod neon {
     use std::arch::aarch64::{
-        vaddq_f32, vaddq_f64, vaddq_s32, vaddvq_f32, vaddvq_f64, vdupq_n_f32, vdupq_n_f64,
-        vdupq_n_s32, vfmaq_f32, vfmaq_f64, vfmaq_laneq_f32, vfmaq_laneq_f64, vld1q_f32, vld1q_f64,
-        vld1q_s32, vmlaq_laneq_s32, vmlaq_s32, vmulq_f32, vmulq_f64, vmulq_s32, vst1q_f32,
-        vst1q_f64, vst1q_s32,
+        vaddq_f32, vaddq_f64, vaddq_s32, vaddvq_f32, vaddvq_f64, vcombine_f32, vdupq_n_f32,
+        vdupq_n_f64, vdupq_n_s32, vfmaq_f32, vfmaq_f64, vfmaq_laneq_f32, vfmaq_laneq_f64,
+        vget_high_f32, vget_low_f32, vld1q_f32, vld1q_f64, vld1q_s32, vmlaq_laneq_s32, vmlaq_s32,
+        vmulq_f32, vmulq_f64, vmulq_laneq_f32, vmulq_laneq_f64, vmulq_s32, vst1q_f32, vst1q_f64,
+        vst1q_s32, vtrn1q_f32, vtrn1q_f64, vtrn2q_f32, vtrn2q_f64,
     };
+
+    /// Pairwise-tree NEON 4×4 `f32` matmul: `(a0*b0 + a1*b1) + (a2*b2 + a3*b3)` reduces
+    /// critical-path latency from 15-16 cycles down to 10 cycles (mul + fma + add).
+    #[inline(always)]
+    pub fn matmul_4x4_f32(lhs: &[f32; 16], rhs: &[f32; 16]) -> [f32; 16] {
+        unsafe {
+            let lp = lhs.as_ptr();
+            let rp = rhs.as_ptr();
+
+            let b0 = vld1q_f32(rp);
+            let b1 = vld1q_f32(rp.add(4));
+            let b2 = vld1q_f32(rp.add(8));
+            let b3 = vld1q_f32(rp.add(12));
+
+            let a0 = vld1q_f32(lp);
+            let a1 = vld1q_f32(lp.add(4));
+            let a2 = vld1q_f32(lp.add(8));
+            let a3 = vld1q_f32(lp.add(12));
+
+            let r0 = vaddq_f32(
+                vfmaq_laneq_f32::<1>(vmulq_laneq_f32::<0>(b0, a0), b1, a0),
+                vfmaq_laneq_f32::<3>(vmulq_laneq_f32::<2>(b2, a0), b3, a0),
+            );
+            let r1 = vaddq_f32(
+                vfmaq_laneq_f32::<1>(vmulq_laneq_f32::<0>(b0, a1), b1, a1),
+                vfmaq_laneq_f32::<3>(vmulq_laneq_f32::<2>(b2, a1), b3, a1),
+            );
+            let r2 = vaddq_f32(
+                vfmaq_laneq_f32::<1>(vmulq_laneq_f32::<0>(b0, a2), b1, a2),
+                vfmaq_laneq_f32::<3>(vmulq_laneq_f32::<2>(b2, a2), b3, a2),
+            );
+            let r3 = vaddq_f32(
+                vfmaq_laneq_f32::<1>(vmulq_laneq_f32::<0>(b0, a3), b1, a3),
+                vfmaq_laneq_f32::<3>(vmulq_laneq_f32::<2>(b2, a3), b3, a3),
+            );
+
+            let mut out = std::mem::MaybeUninit::<[f32; 16]>::uninit();
+            let op = out.as_mut_ptr().cast::<f32>();
+            vst1q_f32(op, r0);
+            vst1q_f32(op.add(4), r1);
+            vst1q_f32(op.add(8), r2);
+            vst1q_f32(op.add(12), r3);
+            out.assume_init()
+        }
+    }
+
+    /// Pairwise-tree NEON 4×4 `f64` matmul: `(a0*b0 + a1*b1) + (a2*b2 + a3*b3)`.
+    #[inline(always)]
+    pub fn matmul_4x4_f64(lhs: &[f64; 16], rhs: &[f64; 16]) -> [f64; 16] {
+        unsafe {
+            let lp = lhs.as_ptr();
+            let rp = rhs.as_ptr();
+
+            let b00 = vld1q_f64(rp);
+            let b01 = vld1q_f64(rp.add(2));
+            let b10 = vld1q_f64(rp.add(4));
+            let b11 = vld1q_f64(rp.add(6));
+            let b20 = vld1q_f64(rp.add(8));
+            let b21 = vld1q_f64(rp.add(10));
+            let b30 = vld1q_f64(rp.add(12));
+            let b31 = vld1q_f64(rp.add(14));
+
+            let mut out = std::mem::MaybeUninit::<[f64; 16]>::uninit();
+            let op = out.as_mut_ptr().cast::<f64>();
+
+            for i in 0..4 {
+                let a_lo = vld1q_f64(lp.add(i * 4));
+                let a_hi = vld1q_f64(lp.add(i * 4 + 2));
+
+                let c0 = vaddq_f64(
+                    vfmaq_laneq_f64::<1>(vmulq_laneq_f64::<0>(b00, a_lo), b10, a_lo),
+                    vfmaq_laneq_f64::<1>(vmulq_laneq_f64::<0>(b20, a_hi), b30, a_hi),
+                );
+                let c1 = vaddq_f64(
+                    vfmaq_laneq_f64::<1>(vmulq_laneq_f64::<0>(b01, a_lo), b11, a_lo),
+                    vfmaq_laneq_f64::<1>(vmulq_laneq_f64::<0>(b21, a_hi), b31, a_hi),
+                );
+                vst1q_f64(op.add(i * 4), c0);
+                vst1q_f64(op.add(i * 4 + 2), c1);
+            }
+            out.assume_init()
+        }
+    }
+
+    /// NEON 4×4 f32 matrix transpose storing into `dst` with row stride `dst_stride`.
+    #[inline(always)]
+    unsafe fn transpose_4x4_f32(
+        r0: *const f32,
+        r1: *const f32,
+        r2: *const f32,
+        r3: *const f32,
+        dst: *mut f32,
+        dst_stride: usize,
+    ) {
+        unsafe {
+            let v0 = vld1q_f32(r0);
+            let v1 = vld1q_f32(r1);
+            let v2 = vld1q_f32(r2);
+            let v3 = vld1q_f32(r3);
+
+            let t0 = vtrn1q_f32(v0, v1);
+            let t1 = vtrn2q_f32(v0, v1);
+            let t2 = vtrn1q_f32(v2, v3);
+            let t3 = vtrn2q_f32(v2, v3);
+
+            let c0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+            let c1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+            let c2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+            let c3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+
+            vst1q_f32(dst, c0);
+            vst1q_f32(dst.add(dst_stride), c1);
+            vst1q_f32(dst.add(2 * dst_stride), c2);
+            vst1q_f32(dst.add(3 * dst_stride), c3);
+        }
+    }
+
+    #[inline]
+    pub unsafe fn pack_a_8_row_major_f32(
+        kc: usize,
+        src: *const f32,
+        row_stride: usize,
+        dst: *mut f32,
+    ) {
+        unsafe {
+            let r0 = src;
+            let r1 = src.add(row_stride);
+            let r2 = src.add(2 * row_stride);
+            let r3 = src.add(3 * row_stride);
+            let r4 = src.add(4 * row_stride);
+            let r5 = src.add(5 * row_stride);
+            let r6 = src.add(6 * row_stride);
+            let r7 = src.add(7 * row_stride);
+
+            let mut p = 0;
+            let mut d = dst;
+            while p + 4 <= kc {
+                transpose_4x4_f32(r0.add(p), r1.add(p), r2.add(p), r3.add(p), d, 8);
+                transpose_4x4_f32(r4.add(p), r5.add(p), r6.add(p), r7.add(p), d.add(4), 8);
+                d = d.add(32);
+                p += 4;
+            }
+            while p < kc {
+                *d = *r0.add(p);
+                *d.add(1) = *r1.add(p);
+                *d.add(2) = *r2.add(p);
+                *d.add(3) = *r3.add(p);
+                *d.add(4) = *r4.add(p);
+                *d.add(5) = *r5.add(p);
+                *d.add(6) = *r6.add(p);
+                *d.add(7) = *r7.add(p);
+                d = d.add(8);
+                p += 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub unsafe fn pack_b_12_col_major_f32(
+        kc: usize,
+        src: *const f32,
+        col_stride: usize,
+        dst: *mut f32,
+    ) {
+        unsafe {
+            let mut p = 0;
+            let mut d = dst;
+            while p + 4 <= kc {
+                transpose_4x4_f32(
+                    src.add(p),
+                    src.add(col_stride + p),
+                    src.add(2 * col_stride + p),
+                    src.add(3 * col_stride + p),
+                    d,
+                    12,
+                );
+                transpose_4x4_f32(
+                    src.add(4 * col_stride + p),
+                    src.add(5 * col_stride + p),
+                    src.add(6 * col_stride + p),
+                    src.add(7 * col_stride + p),
+                    d.add(4),
+                    12,
+                );
+                transpose_4x4_f32(
+                    src.add(8 * col_stride + p),
+                    src.add(9 * col_stride + p),
+                    src.add(10 * col_stride + p),
+                    src.add(11 * col_stride + p),
+                    d.add(8),
+                    12,
+                );
+                d = d.add(48);
+                p += 4;
+            }
+            while p < kc {
+                let row_ptr = src.add(p);
+                for c in 0..12 {
+                    *d.add(c) = *row_ptr.add(c * col_stride);
+                }
+                d = d.add(12);
+                p += 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub unsafe fn pack_a_8_row_major_f64(
+        kc: usize,
+        src: *const f64,
+        row_stride: usize,
+        dst: *mut f64,
+    ) {
+        unsafe {
+            let r0 = src;
+            let r1 = src.add(row_stride);
+            let r2 = src.add(2 * row_stride);
+            let r3 = src.add(3 * row_stride);
+            let r4 = src.add(4 * row_stride);
+            let r5 = src.add(5 * row_stride);
+            let r6 = src.add(6 * row_stride);
+            let r7 = src.add(7 * row_stride);
+
+            let mut p = 0;
+            let mut d = dst;
+            while p + 2 <= kc {
+                let a0 = vld1q_f64(r0.add(p));
+                let a1 = vld1q_f64(r1.add(p));
+                let a2 = vld1q_f64(r2.add(p));
+                let a3 = vld1q_f64(r3.add(p));
+                let a4 = vld1q_f64(r4.add(p));
+                let a5 = vld1q_f64(r5.add(p));
+                let a6 = vld1q_f64(r6.add(p));
+                let a7 = vld1q_f64(r7.add(p));
+
+                vst1q_f64(d, vtrn1q_f64(a0, a1));
+                vst1q_f64(d.add(2), vtrn1q_f64(a2, a3));
+                vst1q_f64(d.add(4), vtrn1q_f64(a4, a5));
+                vst1q_f64(d.add(6), vtrn1q_f64(a6, a7));
+
+                vst1q_f64(d.add(8), vtrn2q_f64(a0, a1));
+                vst1q_f64(d.add(10), vtrn2q_f64(a2, a3));
+                vst1q_f64(d.add(12), vtrn2q_f64(a4, a5));
+                vst1q_f64(d.add(14), vtrn2q_f64(a6, a7));
+
+                d = d.add(16);
+                p += 2;
+            }
+            if p < kc {
+                *d = *r0.add(p);
+                *d.add(1) = *r1.add(p);
+                *d.add(2) = *r2.add(p);
+                *d.add(3) = *r3.add(p);
+                *d.add(4) = *r4.add(p);
+                *d.add(5) = *r5.add(p);
+                *d.add(6) = *r6.add(p);
+                *d.add(7) = *r7.add(p);
+            }
+        }
+    }
+
+    #[inline]
+    pub unsafe fn pack_b_6_col_major_f64(
+        kc: usize,
+        src: *const f64,
+        col_stride: usize,
+        dst: *mut f64,
+    ) {
+        unsafe {
+            let c0 = src;
+            let c1 = src.add(col_stride);
+            let c2 = src.add(2 * col_stride);
+            let c3 = src.add(3 * col_stride);
+            let c4 = src.add(4 * col_stride);
+            let c5 = src.add(5 * col_stride);
+
+            let mut p = 0;
+            let mut d = dst;
+            while p + 2 <= kc {
+                let b0 = vld1q_f64(c0.add(p));
+                let b1 = vld1q_f64(c1.add(p));
+                let b2 = vld1q_f64(c2.add(p));
+                let b3 = vld1q_f64(c3.add(p));
+                let b4 = vld1q_f64(c4.add(p));
+                let b5 = vld1q_f64(c5.add(p));
+
+                vst1q_f64(d, vtrn1q_f64(b0, b1));
+                vst1q_f64(d.add(2), vtrn1q_f64(b2, b3));
+                vst1q_f64(d.add(4), vtrn1q_f64(b4, b5));
+
+                vst1q_f64(d.add(6), vtrn2q_f64(b0, b1));
+                vst1q_f64(d.add(8), vtrn2q_f64(b2, b3));
+                vst1q_f64(d.add(10), vtrn2q_f64(b4, b5));
+
+                d = d.add(12);
+                p += 2;
+            }
+            if p < kc {
+                *d = *c0.add(p);
+                *d.add(1) = *c1.add(p);
+                *d.add(2) = *c2.add(p);
+                *d.add(3) = *c3.add(p);
+                *d.add(4) = *c4.add(p);
+                *d.add(5) = *c5.add(p);
+            }
+        }
+    }
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
@@ -177,47 +486,63 @@ mod neon {
             let mut ap = a_packed.as_ptr();
             let mut bp = b_packed.as_ptr();
 
-            for _ in 0..kc {
-                let a0 = vld1q_f32(ap);
-                let a1 = vld1q_f32(ap.add(4));
-                let b0 = vld1q_f32(bp);
-                let b1 = vld1q_f32(bp.add(4));
-                let b2 = vld1q_f32(bp.add(8));
+            macro_rules! step_f32 {
+                ($ao:expr, $bo:expr) => {
+                    let a0 = vld1q_f32(ap.add($ao));
+                    let a1 = vld1q_f32(ap.add($ao + 4));
+                    let b0 = vld1q_f32(bp.add($bo));
+                    let b1 = vld1q_f32(bp.add($bo + 4));
+                    let b2 = vld1q_f32(bp.add($bo + 8));
 
-                c00 = vfmaq_laneq_f32::<0>(c00, b0, a0);
-                c01 = vfmaq_laneq_f32::<0>(c01, b1, a0);
-                c02 = vfmaq_laneq_f32::<0>(c02, b2, a0);
+                    c00 = vfmaq_laneq_f32::<0>(c00, b0, a0);
+                    c01 = vfmaq_laneq_f32::<0>(c01, b1, a0);
+                    c02 = vfmaq_laneq_f32::<0>(c02, b2, a0);
 
-                c10 = vfmaq_laneq_f32::<1>(c10, b0, a0);
-                c11 = vfmaq_laneq_f32::<1>(c11, b1, a0);
-                c12 = vfmaq_laneq_f32::<1>(c12, b2, a0);
+                    c10 = vfmaq_laneq_f32::<1>(c10, b0, a0);
+                    c11 = vfmaq_laneq_f32::<1>(c11, b1, a0);
+                    c12 = vfmaq_laneq_f32::<1>(c12, b2, a0);
 
-                c20 = vfmaq_laneq_f32::<2>(c20, b0, a0);
-                c21 = vfmaq_laneq_f32::<2>(c21, b1, a0);
-                c22 = vfmaq_laneq_f32::<2>(c22, b2, a0);
+                    c20 = vfmaq_laneq_f32::<2>(c20, b0, a0);
+                    c21 = vfmaq_laneq_f32::<2>(c21, b1, a0);
+                    c22 = vfmaq_laneq_f32::<2>(c22, b2, a0);
 
-                c30 = vfmaq_laneq_f32::<3>(c30, b0, a0);
-                c31 = vfmaq_laneq_f32::<3>(c31, b1, a0);
-                c32 = vfmaq_laneq_f32::<3>(c32, b2, a0);
+                    c30 = vfmaq_laneq_f32::<3>(c30, b0, a0);
+                    c31 = vfmaq_laneq_f32::<3>(c31, b1, a0);
+                    c32 = vfmaq_laneq_f32::<3>(c32, b2, a0);
 
-                c40 = vfmaq_laneq_f32::<0>(c40, b0, a1);
-                c41 = vfmaq_laneq_f32::<0>(c41, b1, a1);
-                c42 = vfmaq_laneq_f32::<0>(c42, b2, a1);
+                    c40 = vfmaq_laneq_f32::<0>(c40, b0, a1);
+                    c41 = vfmaq_laneq_f32::<0>(c41, b1, a1);
+                    c42 = vfmaq_laneq_f32::<0>(c42, b2, a1);
 
-                c50 = vfmaq_laneq_f32::<1>(c50, b0, a1);
-                c51 = vfmaq_laneq_f32::<1>(c51, b1, a1);
-                c52 = vfmaq_laneq_f32::<1>(c52, b2, a1);
+                    c50 = vfmaq_laneq_f32::<1>(c50, b0, a1);
+                    c51 = vfmaq_laneq_f32::<1>(c51, b1, a1);
+                    c52 = vfmaq_laneq_f32::<1>(c52, b2, a1);
 
-                c60 = vfmaq_laneq_f32::<2>(c60, b0, a1);
-                c61 = vfmaq_laneq_f32::<2>(c61, b1, a1);
-                c62 = vfmaq_laneq_f32::<2>(c62, b2, a1);
+                    c60 = vfmaq_laneq_f32::<2>(c60, b0, a1);
+                    c61 = vfmaq_laneq_f32::<2>(c61, b1, a1);
+                    c62 = vfmaq_laneq_f32::<2>(c62, b2, a1);
 
-                c70 = vfmaq_laneq_f32::<3>(c70, b0, a1);
-                c71 = vfmaq_laneq_f32::<3>(c71, b1, a1);
-                c72 = vfmaq_laneq_f32::<3>(c72, b2, a1);
+                    c70 = vfmaq_laneq_f32::<3>(c70, b0, a1);
+                    c71 = vfmaq_laneq_f32::<3>(c71, b1, a1);
+                    c72 = vfmaq_laneq_f32::<3>(c72, b2, a1);
+                };
+            }
 
+            let mut k = 0;
+            while k + 4 <= kc {
+                step_f32!(0, 0);
+                step_f32!(8, 12);
+                step_f32!(16, 24);
+                step_f32!(24, 36);
+                ap = ap.add(32);
+                bp = bp.add(48);
+                k += 4;
+            }
+            while k < kc {
+                step_f32!(0, 0);
                 ap = ap.add(8);
                 bp = bp.add(12);
+                k += 1;
             }
 
             let mut rows = [
@@ -326,49 +651,67 @@ mod neon {
             let mut ap = a_packed.as_ptr();
             let mut bp = b_packed.as_ptr();
 
-            for _ in 0..kc {
-                let a0 = vld1q_f64(ap);
-                let a1 = vld1q_f64(ap.add(2));
-                let a2 = vld1q_f64(ap.add(4));
-                let a3 = vld1q_f64(ap.add(6));
-                let b0 = vld1q_f64(bp);
-                let b1 = vld1q_f64(bp.add(2));
-                let b2 = vld1q_f64(bp.add(4));
+            macro_rules! step_f64 {
+                ($ao:expr, $bo:expr) => {
+                    let b0 = vld1q_f64(bp.add($bo));
+                    let b1 = vld1q_f64(bp.add($bo + 2));
+                    let b2 = vld1q_f64(bp.add($bo + 4));
 
-                c00 = vfmaq_laneq_f64::<0>(c00, b0, a0);
-                c01 = vfmaq_laneq_f64::<0>(c01, b1, a0);
-                c02 = vfmaq_laneq_f64::<0>(c02, b2, a0);
+                    let a0 = vld1q_f64(ap.add($ao));
+                    let a1 = vld1q_f64(ap.add($ao + 2));
 
-                c10 = vfmaq_laneq_f64::<1>(c10, b0, a0);
-                c11 = vfmaq_laneq_f64::<1>(c11, b1, a0);
-                c12 = vfmaq_laneq_f64::<1>(c12, b2, a0);
+                    c00 = vfmaq_laneq_f64::<0>(c00, b0, a0);
+                    c01 = vfmaq_laneq_f64::<0>(c01, b1, a0);
+                    c02 = vfmaq_laneq_f64::<0>(c02, b2, a0);
 
-                c20 = vfmaq_laneq_f64::<0>(c20, b0, a1);
-                c21 = vfmaq_laneq_f64::<0>(c21, b1, a1);
-                c22 = vfmaq_laneq_f64::<0>(c22, b2, a1);
+                    c10 = vfmaq_laneq_f64::<1>(c10, b0, a0);
+                    c11 = vfmaq_laneq_f64::<1>(c11, b1, a0);
+                    c12 = vfmaq_laneq_f64::<1>(c12, b2, a0);
 
-                c30 = vfmaq_laneq_f64::<1>(c30, b0, a1);
-                c31 = vfmaq_laneq_f64::<1>(c31, b1, a1);
-                c32 = vfmaq_laneq_f64::<1>(c32, b2, a1);
+                    c20 = vfmaq_laneq_f64::<0>(c20, b0, a1);
+                    c21 = vfmaq_laneq_f64::<0>(c21, b1, a1);
+                    c22 = vfmaq_laneq_f64::<0>(c22, b2, a1);
 
-                c40 = vfmaq_laneq_f64::<0>(c40, b0, a2);
-                c41 = vfmaq_laneq_f64::<0>(c41, b1, a2);
-                c42 = vfmaq_laneq_f64::<0>(c42, b2, a2);
+                    c30 = vfmaq_laneq_f64::<1>(c30, b0, a1);
+                    c31 = vfmaq_laneq_f64::<1>(c31, b1, a1);
+                    c32 = vfmaq_laneq_f64::<1>(c32, b2, a1);
 
-                c50 = vfmaq_laneq_f64::<1>(c50, b0, a2);
-                c51 = vfmaq_laneq_f64::<1>(c51, b1, a2);
-                c52 = vfmaq_laneq_f64::<1>(c52, b2, a2);
+                    let a2 = vld1q_f64(ap.add($ao + 4));
+                    let a3 = vld1q_f64(ap.add($ao + 6));
 
-                c60 = vfmaq_laneq_f64::<0>(c60, b0, a3);
-                c61 = vfmaq_laneq_f64::<0>(c61, b1, a3);
-                c62 = vfmaq_laneq_f64::<0>(c62, b2, a3);
+                    c40 = vfmaq_laneq_f64::<0>(c40, b0, a2);
+                    c41 = vfmaq_laneq_f64::<0>(c41, b1, a2);
+                    c42 = vfmaq_laneq_f64::<0>(c42, b2, a2);
 
-                c70 = vfmaq_laneq_f64::<1>(c70, b0, a3);
-                c71 = vfmaq_laneq_f64::<1>(c71, b1, a3);
-                c72 = vfmaq_laneq_f64::<1>(c72, b2, a3);
+                    c50 = vfmaq_laneq_f64::<1>(c50, b0, a2);
+                    c51 = vfmaq_laneq_f64::<1>(c51, b1, a2);
+                    c52 = vfmaq_laneq_f64::<1>(c52, b2, a2);
 
+                    c60 = vfmaq_laneq_f64::<0>(c60, b0, a3);
+                    c61 = vfmaq_laneq_f64::<0>(c61, b1, a3);
+                    c62 = vfmaq_laneq_f64::<0>(c62, b2, a3);
+
+                    c70 = vfmaq_laneq_f64::<1>(c70, b0, a3);
+                    c71 = vfmaq_laneq_f64::<1>(c71, b1, a3);
+                    c72 = vfmaq_laneq_f64::<1>(c72, b2, a3);
+                };
+            }
+
+            let mut k = 0;
+            while k + 4 <= kc {
+                step_f64!(0, 0);
+                step_f64!(8, 6);
+                step_f64!(16, 12);
+                step_f64!(24, 18);
+                ap = ap.add(32);
+                bp = bp.add(24);
+                k += 4;
+            }
+            while k < kc {
+                step_f64!(0, 0);
                 ap = ap.add(8);
                 bp = bp.add(6);
+                k += 1;
             }
 
             let mut rows = [
@@ -618,6 +961,160 @@ mod neon {
                 idx += 1;
             }
             sum
+        }
+    }
+
+    #[inline]
+    pub unsafe fn scale_to_uninit_f64(alpha: f64, src: &[f64], dst: *mut f64) {
+        let len = src.len();
+        let sp = src.as_ptr();
+        unsafe {
+            let va = vdupq_n_f64(alpha);
+            let mut i = 0;
+            while i + 8 <= len {
+                vst1q_f64(dst.add(i), vmulq_f64(va, vld1q_f64(sp.add(i))));
+                vst1q_f64(dst.add(i + 2), vmulq_f64(va, vld1q_f64(sp.add(i + 2))));
+                vst1q_f64(dst.add(i + 4), vmulq_f64(va, vld1q_f64(sp.add(i + 4))));
+                vst1q_f64(dst.add(i + 6), vmulq_f64(va, vld1q_f64(sp.add(i + 6))));
+                i += 8;
+            }
+            while i + 2 <= len {
+                vst1q_f64(dst.add(i), vmulq_f64(va, vld1q_f64(sp.add(i))));
+                i += 2;
+            }
+            if i < len {
+                dst.add(i).write(alpha * *sp.add(i));
+            }
+        }
+    }
+
+    #[inline]
+    pub unsafe fn scale_to_uninit_f32(alpha: f32, src: &[f32], dst: *mut f32) {
+        let len = src.len();
+        let sp = src.as_ptr();
+        unsafe {
+            let va = vdupq_n_f32(alpha);
+            let mut i = 0;
+            while i + 16 <= len {
+                vst1q_f32(dst.add(i), vmulq_f32(va, vld1q_f32(sp.add(i))));
+                vst1q_f32(dst.add(i + 4), vmulq_f32(va, vld1q_f32(sp.add(i + 4))));
+                vst1q_f32(dst.add(i + 8), vmulq_f32(va, vld1q_f32(sp.add(i + 8))));
+                vst1q_f32(dst.add(i + 12), vmulq_f32(va, vld1q_f32(sp.add(i + 12))));
+                i += 16;
+            }
+            while i + 4 <= len {
+                vst1q_f32(dst.add(i), vmulq_f32(va, vld1q_f32(sp.add(i))));
+                i += 4;
+            }
+            while i < len {
+                dst.add(i).write(alpha * *sp.add(i));
+                i += 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn symv_lower_row_f64(row: &[f64], v: &[f64], y: &mut [f64], vr: f64) -> f64 {
+        let len = row.len();
+        debug_assert_eq!(len, v.len());
+        debug_assert_eq!(len, y.len());
+        unsafe {
+            let vvr = vdupq_n_f64(vr);
+            let mut d0 = vdupq_n_f64(0.0);
+            let mut d1 = vdupq_n_f64(0.0);
+            let mut d2 = vdupq_n_f64(0.0);
+            let mut d3 = vdupq_n_f64(0.0);
+            let rp = row.as_ptr();
+            let vp = v.as_ptr();
+            let yp = y.as_mut_ptr();
+            let mut idx = 0;
+            while idx + 8 <= len {
+                let a0 = vld1q_f64(rp.add(idx));
+                let a1 = vld1q_f64(rp.add(idx + 2));
+                let a2 = vld1q_f64(rp.add(idx + 4));
+                let a3 = vld1q_f64(rp.add(idx + 6));
+
+                d0 = vfmaq_f64(d0, a0, vld1q_f64(vp.add(idx)));
+                d1 = vfmaq_f64(d1, a1, vld1q_f64(vp.add(idx + 2)));
+                d2 = vfmaq_f64(d2, a2, vld1q_f64(vp.add(idx + 4)));
+                d3 = vfmaq_f64(d3, a3, vld1q_f64(vp.add(idx + 6)));
+
+                vst1q_f64(yp.add(idx), vfmaq_f64(vld1q_f64(yp.add(idx)), vvr, a0));
+                vst1q_f64(
+                    yp.add(idx + 2),
+                    vfmaq_f64(vld1q_f64(yp.add(idx + 2)), vvr, a1),
+                );
+                vst1q_f64(
+                    yp.add(idx + 4),
+                    vfmaq_f64(vld1q_f64(yp.add(idx + 4)), vvr, a2),
+                );
+                vst1q_f64(
+                    yp.add(idx + 6),
+                    vfmaq_f64(vld1q_f64(yp.add(idx + 6)), vvr, a3),
+                );
+                idx += 8;
+            }
+            while idx + 2 <= len {
+                let a0 = vld1q_f64(rp.add(idx));
+                d0 = vfmaq_f64(d0, a0, vld1q_f64(vp.add(idx)));
+                vst1q_f64(yp.add(idx), vfmaq_f64(vld1q_f64(yp.add(idx)), vvr, a0));
+                idx += 2;
+            }
+            let mut sum = vaddvq_f64(vaddq_f64(vaddq_f64(d0, d1), vaddq_f64(d2, d3)));
+            while idx < len {
+                let a = *rp.add(idx);
+                sum = a.mul_add(*vp.add(idx), sum);
+                let yptr = yp.add(idx);
+                *yptr = vr.mul_add(a, *yptr);
+                idx += 1;
+            }
+            sum
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn apply_givens_8_f64(a: *mut f64, b: *mut f64, c: f64, s: f64) {
+        unsafe {
+            let vc = vdupq_n_f64(c);
+            let vs = vdupq_n_f64(s);
+            let vns = vdupq_n_f64(-s);
+
+            let a0 = vld1q_f64(a);
+            let b0 = vld1q_f64(b);
+            let a1 = vld1q_f64(a.add(2));
+            let b1 = vld1q_f64(b.add(2));
+            let a2 = vld1q_f64(a.add(4));
+            let b2 = vld1q_f64(b.add(4));
+            let a3 = vld1q_f64(a.add(6));
+            let b3 = vld1q_f64(b.add(6));
+
+            vst1q_f64(a, vfmaq_f64(vmulq_f64(vc, a0), vs, b0));
+            vst1q_f64(b, vfmaq_f64(vmulq_f64(vc, b0), vns, a0));
+            vst1q_f64(a.add(2), vfmaq_f64(vmulq_f64(vc, a1), vs, b1));
+            vst1q_f64(b.add(2), vfmaq_f64(vmulq_f64(vc, b1), vns, a1));
+            vst1q_f64(a.add(4), vfmaq_f64(vmulq_f64(vc, a2), vs, b2));
+            vst1q_f64(b.add(4), vfmaq_f64(vmulq_f64(vc, b2), vns, a2));
+            vst1q_f64(a.add(6), vfmaq_f64(vmulq_f64(vc, a3), vs, b3));
+            vst1q_f64(b.add(6), vfmaq_f64(vmulq_f64(vc, b3), vns, a3));
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn apply_givens_8_f32(a: *mut f32, b: *mut f32, c: f32, s: f32) {
+        unsafe {
+            let vc = vdupq_n_f32(c);
+            let vs = vdupq_n_f32(s);
+            let vns = vdupq_n_f32(-s);
+
+            let a0 = vld1q_f32(a);
+            let b0 = vld1q_f32(b);
+            let a1 = vld1q_f32(a.add(4));
+            let b1 = vld1q_f32(b.add(4));
+
+            vst1q_f32(a, vfmaq_f32(vmulq_f32(vc, a0), vs, b0));
+            vst1q_f32(b, vfmaq_f32(vmulq_f32(vc, b0), vns, a0));
+            vst1q_f32(a.add(4), vfmaq_f32(vmulq_f32(vc, a1), vs, b1));
+            vst1q_f32(b.add(4), vfmaq_f32(vmulq_f32(vc, b1), vns, a1));
         }
     }
 }
@@ -976,21 +1473,63 @@ impl Ring for f32 {
         b_len: usize,
         f: F,
     ) -> R {
+        Self::with_gemm_a_scratch(a_len, |a| Self::with_gemm_b_scratch(b_len, |b| f(a, b)))
+    }
+
+    #[inline]
+    fn with_gemm_a_scratch<R, F: FnOnce(&mut [Self]) -> R>(a_len: usize, f: F) -> R {
         use std::cell::RefCell;
         thread_local! {
-            static BUFS: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+            static BUF_A: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
         }
-        BUFS.with(|cell| {
+        BUF_A.with(|cell| {
             let mut guard = cell.borrow_mut();
-            if guard.0.len() < a_len {
-                guard.0.resize(a_len, 0.0);
+            if guard.len() < a_len {
+                guard.resize(a_len, 0.0);
             }
-            if guard.1.len() < b_len {
-                guard.1.resize(b_len, 0.0);
-            }
-            let (a, b) = &mut *guard;
-            f(&mut a[..a_len], &mut b[..b_len])
+            f(&mut guard[..a_len])
         })
+    }
+
+    #[inline]
+    fn with_gemm_b_scratch<R, F: FnOnce(&mut [Self]) -> R>(b_len: usize, f: F) -> R {
+        use std::cell::RefCell;
+        thread_local! {
+            static BUF_B: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+        }
+        BUF_B.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.len() < b_len {
+                guard.resize(b_len, 0.0);
+            }
+            f(&mut guard[..b_len])
+        })
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn pack_a_panel_row_major(
+        kc: usize,
+        src: *const Self,
+        row_stride: usize,
+        dst: *mut Self,
+    ) {
+        unsafe {
+            neon::pack_a_8_row_major_f32(kc, src, row_stride, dst);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn pack_b_panel_col_major(
+        kc: usize,
+        src: *const Self,
+        col_stride: usize,
+        dst: *mut Self,
+    ) {
+        unsafe {
+            neon::pack_b_12_col_major_f32(kc, src, col_stride, dst);
+        }
     }
 
     #[inline]
@@ -1101,6 +1640,30 @@ impl Ring for f32 {
                 .fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
         }
     }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn matmul_4x4_flat(lhs: &[Self; 16], rhs: &[Self; 16]) -> [Self; 16] {
+        neon::matmul_4x4_f32(lhs, rhs)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn scale_to_uninit(alpha: Self, src: &[Self], dst: *mut Self) {
+        unsafe {
+            neon::scale_to_uninit_f32(alpha, src, dst);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn apply_givens_8(a: *mut Self, b: *mut Self, c: Self, s: Self) {
+        unsafe {
+            neon::apply_givens_8_f32(a, b, c, s);
+        }
+    }
 }
 
 impl Ring for f64 {
@@ -1145,21 +1708,63 @@ impl Ring for f64 {
         b_len: usize,
         f: F,
     ) -> R {
+        Self::with_gemm_a_scratch(a_len, |a| Self::with_gemm_b_scratch(b_len, |b| f(a, b)))
+    }
+
+    #[inline]
+    fn with_gemm_a_scratch<R, F: FnOnce(&mut [Self]) -> R>(a_len: usize, f: F) -> R {
         use std::cell::RefCell;
         thread_local! {
-            static BUFS: RefCell<(Vec<f64>, Vec<f64>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+            static BUF_A: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
         }
-        BUFS.with(|cell| {
+        BUF_A.with(|cell| {
             let mut guard = cell.borrow_mut();
-            if guard.0.len() < a_len {
-                guard.0.resize(a_len, 0.0);
+            if guard.len() < a_len {
+                guard.resize(a_len, 0.0);
             }
-            if guard.1.len() < b_len {
-                guard.1.resize(b_len, 0.0);
-            }
-            let (a, b) = &mut *guard;
-            f(&mut a[..a_len], &mut b[..b_len])
+            f(&mut guard[..a_len])
         })
+    }
+
+    #[inline]
+    fn with_gemm_b_scratch<R, F: FnOnce(&mut [Self]) -> R>(b_len: usize, f: F) -> R {
+        use std::cell::RefCell;
+        thread_local! {
+            static BUF_B: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+        }
+        BUF_B.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.len() < b_len {
+                guard.resize(b_len, 0.0);
+            }
+            f(&mut guard[..b_len])
+        })
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn pack_a_panel_row_major(
+        kc: usize,
+        src: *const Self,
+        row_stride: usize,
+        dst: *mut Self,
+    ) {
+        unsafe {
+            neon::pack_a_8_row_major_f64(kc, src, row_stride, dst);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn pack_b_panel_col_major(
+        kc: usize,
+        src: *const Self,
+        col_stride: usize,
+        dst: *mut Self,
+    ) {
+        unsafe {
+            neon::pack_b_6_col_major_f64(kc, src, col_stride, dst);
+        }
     }
 
     #[inline]
@@ -1270,6 +1875,36 @@ impl Ring for f64 {
                 .fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
         }
     }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn matmul_4x4_flat(lhs: &[Self; 16], rhs: &[Self; 16]) -> [Self; 16] {
+        neon::matmul_4x4_f64(lhs, rhs)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn scale_to_uninit(alpha: Self, src: &[Self], dst: *mut Self) {
+        unsafe {
+            neon::scale_to_uninit_f64(alpha, src, dst);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn symv_lower_row(row: &[Self], v: &[Self], y: &mut [Self], vr: Self) -> Self {
+        neon::symv_lower_row_f64(row, v, y, vr)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn apply_givens_8(a: *mut Self, b: *mut Self, c: Self, s: Self) {
+        unsafe {
+            neon::apply_givens_8_f64(a, b, c, s);
+        }
+    }
 }
 
 impl Ring for i32 {
@@ -1298,20 +1933,36 @@ impl Ring for i32 {
         b_len: usize,
         f: F,
     ) -> R {
+        Self::with_gemm_a_scratch(a_len, |a| Self::with_gemm_b_scratch(b_len, |b| f(a, b)))
+    }
+
+    #[inline]
+    fn with_gemm_a_scratch<R, F: FnOnce(&mut [Self]) -> R>(a_len: usize, f: F) -> R {
         use std::cell::RefCell;
         thread_local! {
-            static BUFS: RefCell<(Vec<i32>, Vec<i32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+            static BUF_A: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
         }
-        BUFS.with(|cell| {
+        BUF_A.with(|cell| {
             let mut guard = cell.borrow_mut();
-            if guard.0.len() < a_len {
-                guard.0.resize(a_len, 0);
+            if guard.len() < a_len {
+                guard.resize(a_len, 0);
             }
-            if guard.1.len() < b_len {
-                guard.1.resize(b_len, 0);
+            f(&mut guard[..a_len])
+        })
+    }
+
+    #[inline]
+    fn with_gemm_b_scratch<R, F: FnOnce(&mut [Self]) -> R>(b_len: usize, f: F) -> R {
+        use std::cell::RefCell;
+        thread_local! {
+            static BUF_B: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+        }
+        BUF_B.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.len() < b_len {
+                guard.resize(b_len, 0);
             }
-            let (a, b) = &mut *guard;
-            f(&mut a[..a_len], &mut b[..b_len])
+            f(&mut guard[..b_len])
         })
     }
 

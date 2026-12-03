@@ -1,4 +1,8 @@
 use crate::error::{MatrixError, Result};
+use crate::gemm::gemm_raw;
+use crate::linalg::{
+    apply_givens_parallel, apply_wy_block_to_identity_panel, build_wy_t, fast_hypot,
+};
 use crate::matrix::Matrix;
 use crate::traits::Float;
 
@@ -9,8 +13,9 @@ use crate::traits::Float;
 /// - [`Self::s`]: length-`k` singular values sorted in descending order (`s[0] >= s[1] >= ... >= 0`)
 /// - [`Self::v`]: `n × k` with orthonormal columns (`V^T V = I_k`), so `A = U * diag(s) * V^T`
 ///
-/// Algorithm: Golub-Kahan-Reinsch Householder bidiagonalization + implicit QR
-/// with Wilkinson shift (full machine accuracy even for ill-conditioned matrices).
+/// Algorithm: Blocked Householder bidiagonalization (`DGEBRD`/`DLABRD`), Compact WY orthogonal
+/// accumulation (`DORGBR`), and Golub-Kahan-Reinsch implicit bidiagonal QR with single-barrier
+/// parallel L1-blocked SIMD Givens replay.
 ///
 /// # Example
 ///
@@ -68,26 +73,40 @@ impl<T: Float> Svd<T> {
         Self::decompose_tall(a)
     }
 
-    /// Golub-Kahan-Reinsch SVD for `m >= n`.
+    /// Blocked Golub-Kahan-Reinsch SVD for `m >= n`.
     fn decompose_tall(a: &Matrix<T>) -> Result<Self> {
         let (rows, cols) = a.shape();
         debug_assert!(rows >= cols);
 
-        let mut u_mat = a.clone();
+        let mut work = a.clone();
         let mut singular_vals = vec![T::zero(); cols];
         let mut super_diag = vec![T::zero(); cols];
-        let mut v_mat = Matrix::zeros(cols, cols);
+        let mut tau_q = vec![T::zero(); cols];
+        let mut tau_p = vec![T::zero(); cols.saturating_sub(1)];
 
-        let (anorm, last_g) = bidiagonalize(&mut u_mat, &mut singular_vals, &mut super_diag);
-        accumulate_v(&u_mat, &super_diag, last_g, &mut v_mat);
-        accumulate_u(&mut u_mat, &singular_vals);
-        diagonalize_bidiagonal(
+        // Phase 1: Blocked Householder bidiagonalization (`DGEBRD`/`DLABRD`)
+        let anorm = gebrd_blocked(
+            &mut work,
+            &mut singular_vals,
+            &mut super_diag,
+            &mut tau_q,
+            &mut tau_p,
+        );
+
+        // Phase 2 & 3: Blocked Compact WY accumulation of U (m × n) and V (n × n)
+        let mut v_mat = orgbr_v_blocked(&work, &tau_p);
+        let mut u_mat = orgbr_u_blocked(&work, &tau_q);
+
+        // Phase 4: Implicit Golub-Kahan bidiagonal QR + parallel L1-blocked SIMD Givens replay
+        diagonalize_bidiagonal_batched(
             &mut u_mat,
             &mut singular_vals,
             &mut super_diag,
             &mut v_mat,
             anorm,
         )?;
+
+        // Phase 5: Sort singular triplets descending in one row-sequential pass
         sort_singular_triplets(&mut u_mat, &mut singular_vals, &mut v_mat);
 
         Ok(Self {
@@ -155,178 +174,547 @@ impl<T: Float> Svd<T> {
     }
 }
 
-/// Phase 1: Householder reduction of `u` (`m × n`, `m >= n`) to bidiagonal form `(s, e)`.
-#[allow(clippy::many_single_char_names)]
-fn bidiagonalize<T: Float>(u: &mut Matrix<T>, s: &mut [T], e: &mut [T]) -> (T, T) {
-    let (m, n) = u.shape();
-    let mut g = T::zero();
-    let mut scale = T::zero();
+/// Generates Householder reflector `H = I - tau * v * v^T` annihilating `x[1..]`:
+/// `H * x = [alpha, 0, ..., 0]^T`. Normalizes `x[0] = 1` and returns `(alpha, tau)`.
+#[inline]
+fn householder_vec<T: Float>(x: &mut [T]) -> (T, T) {
+    let len = x.len();
+    if len == 0 {
+        return (T::zero(), T::zero());
+    }
+    let x0 = x[0];
+    if len == 1 {
+        x[0] = T::one();
+        return (x0, T::zero());
+    }
+    let tail_sq = T::dot_contiguous(&x[1..], &x[1..]);
+    if tail_sq <= T::min_positive() * T::min_positive() {
+        x[0] = T::one();
+        return (x0, T::zero());
+    }
+    let norm = (x0 * x0 + tail_sq).sqrt();
+    let alpha = if x0 >= T::zero() { -norm } else { norm };
+    let v0 = x0 - alpha;
+    let inv_v0 = v0.inv();
+    for val in &mut x[1..] {
+        *val *= inv_v0;
+    }
+    x[0] = T::one();
+    let tau = (alpha - x0) / alpha;
+    (alpha, tau)
+}
+
+/// Phase 1: Blocked Householder bidiagonalization (`DGEBRD` / `DLABRD`) for `m × n` (`m >= n`).
+///
+/// Writes:
+/// - `s[0..n]`: diagonal of bidiagonal `B`
+/// - `e[0..n]`: `e[0] = 0`, `e[j + 1] = B[j, j + 1]` superdiagonal for `j = 0..n-1`
+/// - Left Householder vectors below diagonal of `a` (implicit 1 at `(j, j)`), `tau_q[0..n]`
+/// - Right Householder vectors strictly above superdiagonal of `a` (implicit 1 at `(j, j+1)`), `tau_p[0..n-1]`
+#[allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::many_single_char_names
+)]
+fn gebrd_blocked<T: Float>(
+    a: &mut Matrix<T>,
+    s: &mut [T],
+    e: &mut [T],
+    tau_q: &mut [T],
+    tau_p: &mut [T],
+) -> T {
+    const NB: usize = 32;
+    let (m, n) = a.shape();
+    let a_ptr = a.as_mut_slice().as_mut_ptr();
+    e[0] = T::zero();
+
+    let mut u_col = vec![T::zero(); NB * m];
+    let mut v_col = vec![T::zero(); NB * n];
+    let mut x_col = vec![T::zero(); NB * m];
+    let mut y_col = vec![T::zero(); NB * n];
+
+    let mut k = 0;
+    while k + NB < n {
+        let m_rem = m - k;
+        let n_rem = n - k;
+        let nb = NB;
+        let a_sub = unsafe { a_ptr.add(k * n + k) };
+
+        // DLABRD: reduce `nb` columns and `nb` rows of `A_sub` (`m_rem × n_rem`)
+        for j in 0..nb {
+            let uj_off = j * m_rem;
+            let yj_off = j * n_rem;
+            let vj_off = j * n_rem;
+            let xj_off = j * m_rem;
+
+            // 1. Copy column `j` (rows `j..m_rem`) into `u_col[uj_off + j..]` and apply pending updates
+            u_col[uj_off..uj_off + j].fill(T::zero());
+            for r in j..m_rem {
+                u_col[uj_off + r] = unsafe { *a_sub.add(r * n + j) };
+            }
+            for p in 0..j {
+                let yp_j = y_col[p * n_rem + j];
+                let vp_j = v_col[p * n_rem + j];
+                if !yp_j.is_zero() {
+                    let (left, right) = u_col.split_at_mut(uj_off);
+                    T::axpy_contiguous(
+                        -yp_j,
+                        &left[p * m_rem + j..p * m_rem + m_rem],
+                        &mut right[j..m_rem],
+                    );
+                }
+                if !vp_j.is_zero() {
+                    T::axpy_contiguous(
+                        -vp_j,
+                        &x_col[p * m_rem + j..p * m_rem + m_rem],
+                        &mut u_col[uj_off + j..uj_off + m_rem],
+                    );
+                }
+            }
+
+            // 2. Generate left Householder reflector H_j on `u_col[uj_off + j..uj_off + m_rem]`
+            let (alpha_s, tq) = householder_vec(&mut u_col[uj_off + j..uj_off + m_rem]);
+            s[k + j] = alpha_s;
+            tau_q[k + j] = tq;
+            for r in (j + 1)..m_rem {
+                unsafe {
+                    *a_sub.add(r * n + j) = u_col[uj_off + r];
+                }
+            }
+
+            // 3. Compute Y[:, j] = tq * A_cur^T * u_j on columns `j+1..n_rem`
+            y_col[yj_off..yj_off + n_rem].fill(T::zero());
+            if !tq.is_zero() && j + 1 < n_rem {
+                let c_start = j + 1;
+                let c_len = n_rem - c_start;
+                let yj_tail = &mut y_col[yj_off + c_start..yj_off + n_rem];
+                let uj_slice = &u_col[uj_off + j..uj_off + m_rem];
+
+                // A_sub[j..m_rem, j+1..n_rem]^T * u_j[j..m_rem] (100% row-contiguous SIMD AXPY!)
+                for r in j..m_rem {
+                    let ur = u_col[uj_off + r];
+                    if !ur.is_zero() {
+                        let a_row = unsafe {
+                            std::slice::from_raw_parts(a_sub.add(r * n + c_start), c_len)
+                        };
+                        T::axpy_contiguous(ur, a_row, yj_tail);
+                    }
+                }
+
+                // Subtract pending block updates for p in 0..j
+                for p in 0..j {
+                    let dot_u =
+                        T::dot_contiguous(&u_col[p * m_rem + j..p * m_rem + m_rem], uj_slice);
+                    let dot_x =
+                        T::dot_contiguous(&x_col[p * m_rem + j..p * m_rem + m_rem], uj_slice);
+                    if !dot_u.is_zero() {
+                        let (left, right) = y_col.split_at_mut(yj_off);
+                        T::axpy_contiguous(
+                            -dot_u,
+                            &left[p * n_rem + c_start..p * n_rem + n_rem],
+                            &mut right[c_start..n_rem],
+                        );
+                    }
+                    if !dot_x.is_zero() {
+                        T::axpy_contiguous(
+                            -dot_x,
+                            &v_col[p * n_rem + c_start..p * n_rem + n_rem],
+                            &mut y_col[yj_off + c_start..yj_off + n_rem],
+                        );
+                    }
+                }
+
+                for yv in &mut y_col[yj_off + c_start..yj_off + n_rem] {
+                    *yv *= tq;
+                }
+            }
+
+            // 4. Copy row `j` (cols `j+1..n_rem`) into `v_col[vj_off + j+1..]` and apply pending updates
+            v_col[vj_off..=vj_off + j].fill(T::zero());
+            if j + 1 < n_rem {
+                let c_start = j + 1;
+                let c_len = n_rem - c_start;
+                let a_row =
+                    unsafe { std::slice::from_raw_parts(a_sub.add(j * n + c_start), c_len) };
+                v_col[vj_off + c_start..vj_off + n_rem].copy_from_slice(a_row);
+
+                // Subtract sum_{p=0..=j} U[j, p] * Y[c_start..n_rem, p]
+                for p in 0..=j {
+                    let up_j = u_col[p * m_rem + j];
+                    if !up_j.is_zero() {
+                        T::axpy_contiguous(
+                            -up_j,
+                            &y_col[p * n_rem + c_start..p * n_rem + n_rem],
+                            &mut v_col[vj_off + c_start..vj_off + n_rem],
+                        );
+                    }
+                }
+                // Subtract sum_{p=0..j} X[j, p] * V[c_start..n_rem, p]
+                for p in 0..j {
+                    let xp_j = x_col[p * m_rem + j];
+                    if !xp_j.is_zero() {
+                        let (left, right) = v_col.split_at_mut(vj_off);
+                        T::axpy_contiguous(
+                            -xp_j,
+                            &left[p * n_rem + c_start..p * n_rem + n_rem],
+                            &mut right[c_start..n_rem],
+                        );
+                    }
+                }
+
+                // 5. Generate right Householder reflector G_j on `v_col[vj_off + j+1..vj_off + n_rem]`
+                let (alpha_e, tp) = householder_vec(&mut v_col[vj_off + c_start..vj_off + n_rem]);
+                e[k + j + 1] = alpha_e;
+                tau_p[k + j] = tp;
+                for c in (j + 2)..n_rem {
+                    unsafe {
+                        *a_sub.add(j * n + c) = v_col[vj_off + c];
+                    }
+                }
+
+                // 6. Compute X[:, j] = tp * A_mid * v_j on rows `j+1..m_rem`
+                x_col[xj_off..xj_off + m_rem].fill(T::zero());
+                if !tp.is_zero() && j + 1 < m_rem {
+                    let r_start = j + 1;
+                    let vj_slice = &v_col[vj_off + c_start..vj_off + n_rem];
+
+                    // A_sub[j+1..m_rem, j+1..n_rem] * v_j (100% row-contiguous SIMD dot!)
+                    for r in r_start..m_rem {
+                        let row = unsafe {
+                            std::slice::from_raw_parts(a_sub.add(r * n + c_start), c_len)
+                        };
+                        x_col[xj_off + r] = T::dot_contiguous(row, vj_slice);
+                    }
+
+                    // Subtract pending updates: U_{0..=j} * (Y_{0..=j}^T * v_j) and X_{0..j} * (V_{0..j}^T * v_j)
+                    for p in 0..=j {
+                        let dot_y = T::dot_contiguous(
+                            &y_col[p * n_rem + c_start..p * n_rem + n_rem],
+                            vj_slice,
+                        );
+                        if !dot_y.is_zero() {
+                            T::axpy_contiguous(
+                                -dot_y,
+                                &u_col[p * m_rem + r_start..p * m_rem + m_rem],
+                                &mut x_col[xj_off + r_start..xj_off + m_rem],
+                            );
+                        }
+                    }
+                    for p in 0..j {
+                        let dot_v = T::dot_contiguous(
+                            &v_col[p * n_rem + c_start..p * n_rem + n_rem],
+                            vj_slice,
+                        );
+                        if !dot_v.is_zero() {
+                            let (left, right) = x_col.split_at_mut(xj_off);
+                            T::axpy_contiguous(
+                                -dot_v,
+                                &left[p * m_rem + r_start..p * m_rem + m_rem],
+                                &mut right[r_start..m_rem],
+                            );
+                        }
+                    }
+
+                    for xv in &mut x_col[xj_off + r_start..xj_off + m_rem] {
+                        *xv *= tp;
+                    }
+                }
+            } else {
+                x_col[xj_off..xj_off + m_rem].fill(T::zero());
+            }
+        }
+
+        // 7. Trailing matrix update: A22 -= U_bot * Y_bot^T + X_bot * V_bot^T
+        let m2 = m_rem - nb;
+        let n2 = n_rem - nb;
+        let a22 = unsafe { a_sub.add(nb * n + nb) };
+        unsafe {
+            gemm_raw(
+                m2,
+                n2,
+                nb,
+                -T::one(),
+                u_col.as_ptr().add(nb),
+                1,
+                m_rem,
+                y_col.as_ptr().add(nb),
+                n_rem,
+                1,
+                T::one(),
+                a22,
+                n,
+                1,
+            );
+            gemm_raw(
+                m2,
+                n2,
+                nb,
+                -T::one(),
+                x_col.as_ptr().add(nb),
+                1,
+                m_rem,
+                v_col.as_ptr().add(nb),
+                n_rem,
+                1,
+                T::one(),
+                a22,
+                n,
+                1,
+            );
+        }
+
+        k += nb;
+    }
+
+    // Unblocked row-contiguous finish (`GEBD2`) for remaining `n - k <= NB` columns
+    let mut u_rem = vec![T::zero(); m - k];
+    let mut v_rem = vec![T::zero(); n - k];
+    let mut work = vec![T::zero(); n - k];
+
+    for j in k..n {
+        let r_len = m - j;
+        for (r, slot) in u_rem.iter_mut().enumerate().take(r_len) {
+            *slot = unsafe { *a_ptr.add((j + r) * n + j) };
+        }
+        let (alpha_s, tq) = householder_vec(&mut u_rem[..r_len]);
+        s[j] = alpha_s;
+        tau_q[j] = tq;
+        for (r, &val) in u_rem.iter().enumerate().take(r_len).skip(1) {
+            unsafe {
+                *a_ptr.add((j + r) * n + j) = val;
+            }
+        }
+
+        // Apply H_j from the left to A[j..m, j+1..n] (row-contiguous SIMD!)
+        if !tq.is_zero() && j + 1 < n {
+            let c_start = j + 1;
+            let c_len = n - c_start;
+            work[..c_len].fill(T::zero());
+            for (r, &ur) in u_rem.iter().enumerate().take(r_len) {
+                if !ur.is_zero() {
+                    let row = unsafe {
+                        std::slice::from_raw_parts(a_ptr.add((j + r) * n + c_start), c_len)
+                    };
+                    T::axpy_contiguous(ur, row, &mut work[..c_len]);
+                }
+            }
+            let neg_tq = -tq;
+            for (r, &ur) in u_rem.iter().enumerate().take(r_len) {
+                let scale = neg_tq * ur;
+                if !scale.is_zero() {
+                    let row = unsafe {
+                        std::slice::from_raw_parts_mut(a_ptr.add((j + r) * n + c_start), c_len)
+                    };
+                    T::axpy_contiguous(scale, &work[..c_len], row);
+                }
+            }
+        }
+
+        // Right Householder reflector G_j on row `j`, cols `j+1..n`
+        if j + 1 < n {
+            let c_start = j + 1;
+            let c_len = n - c_start;
+            let row_j = unsafe { std::slice::from_raw_parts(a_ptr.add(j * n + c_start), c_len) };
+            v_rem[..c_len].copy_from_slice(row_j);
+            let (alpha_e, tp) = householder_vec(&mut v_rem[..c_len]);
+            e[j + 1] = alpha_e;
+            tau_p[j] = tp;
+            for (c, &val) in v_rem.iter().enumerate().take(c_len).skip(1) {
+                unsafe {
+                    *a_ptr.add(j * n + c_start + c) = val;
+                }
+            }
+
+            // Apply G_j from the right to A[j+1..m, j+1..n] (row-contiguous SIMD!)
+            if !tp.is_zero() && j + 1 < m {
+                let neg_tp = -tp;
+                for r in (j + 1)..m {
+                    let row = unsafe {
+                        std::slice::from_raw_parts_mut(a_ptr.add(r * n + c_start), c_len)
+                    };
+                    let dot = T::dot_contiguous(row, &v_rem[..c_len]);
+                    let scale = neg_tp * dot;
+                    if !scale.is_zero() {
+                        T::axpy_contiguous(scale, &v_rem[..c_len], row);
+                    }
+                }
+            }
+        }
+    }
+
     let mut anorm = T::zero();
-
     for i in 0..n {
-        let l = i + 1;
-        e[i] = scale * g;
-        g = T::zero();
-        let mut sum_sq = T::zero();
-        scale = T::zero();
-
-        if i < m {
-            for k in i..m {
-                scale += u[(k, i)].abs();
-            }
-            if scale != T::zero() {
-                let inv_scale = scale.inv();
-                for k in i..m {
-                    let val = u[(k, i)] * inv_scale;
-                    u[(k, i)] = val;
-                    sum_sq += val * val;
-                }
-                let f = u[(i, i)];
-                g = -sum_sq.sqrt().copysign(f);
-                let h = f * g - sum_sq;
-                u[(i, i)] = f - g;
-                for j in l..n {
-                    let mut dot = T::zero();
-                    for k in i..m {
-                        dot += u[(k, i)] * u[(k, j)];
-                    }
-                    let factor = dot / h;
-                    for k in i..m {
-                        let val = u[(k, j)] + factor * u[(k, i)];
-                        u[(k, j)] = val;
-                    }
-                }
-                for k in i..m {
-                    u[(k, i)] *= scale;
-                }
-            }
-        }
-        s[i] = scale * g;
-
-        g = T::zero();
-        sum_sq = T::zero();
-        scale = T::zero();
-
-        if i < m && i + 1 < n {
-            for k in l..n {
-                scale += u[(i, k)].abs();
-            }
-            if scale != T::zero() {
-                let inv_scale = scale.inv();
-                for k in l..n {
-                    let val = u[(i, k)] * inv_scale;
-                    u[(i, k)] = val;
-                    sum_sq += val * val;
-                }
-                let f = u[(i, l)];
-                g = -sum_sq.sqrt().copysign(f);
-                let h = f * g - sum_sq;
-                u[(i, l)] = f - g;
-                for k in l..n {
-                    e[k] = u[(i, k)] / h;
-                }
-                for j in l..m {
-                    let mut dot = T::zero();
-                    for k in l..n {
-                        dot += u[(j, k)] * u[(i, k)];
-                    }
-                    for k in l..n {
-                        let val = u[(j, k)] + dot * e[k];
-                        u[(j, k)] = val;
-                    }
-                }
-                for k in l..n {
-                    u[(i, k)] *= scale;
-                }
-            }
-        }
         anorm = anorm.max_val(s[i].abs() + e[i].abs());
     }
-
-    (anorm, g)
+    anorm
 }
 
-/// Phase 2: Accumulate right-hand orthogonal transformations `V` (`n × n`).
-#[allow(clippy::many_single_char_names)]
-fn accumulate_v<T: Float>(u: &Matrix<T>, e: &[T], mut g: T, v: &mut Matrix<T>) {
-    let n = u.cols();
-    for i in (0..n).rev() {
-        let l = i + 1;
-        if i + 1 < n {
-            if g != T::zero() {
-                let inv_uil_g = (u[(i, l)] * g).inv();
-                for j in l..n {
-                    v[(j, i)] = u[(i, j)] * inv_uil_g;
-                }
-                for j in l..n {
-                    let mut dot = T::zero();
-                    for k in l..n {
-                        dot += u[(i, k)] * v[(k, j)];
-                    }
-                    for k in l..n {
-                        let val = v[(k, j)] + dot * v[(k, i)];
-                        v[(k, j)] = val;
-                    }
-                }
-            }
-            for j in l..n {
-                v[(i, j)] = T::zero();
-                v[(j, i)] = T::zero();
+/// Phase 2: Forms `V` (`n × n`) from the `n - 1` right Householder vectors stored in rows
+/// `0..n-1` of `a` (starting at `(k, k + 1)`), using Blocked Compact WY GEMM updates.
+#[allow(clippy::similar_names)]
+fn orgbr_v_blocked<T: Float>(a: &Matrix<T>, tau_p: &[T]) -> Matrix<T> {
+    const NB: usize = 32;
+    let n = a.cols();
+    let mut v = Matrix::zeros(n, n);
+    if n == 0 {
+        return v;
+    }
+    v[(0, 0)] = T::one();
+    if n == 1 {
+        return v;
+    }
+
+    let n_ref = n - 1;
+    let a_ptr = a.as_slice().as_ptr();
+    let v_ptr = v.as_mut_slice().as_mut_ptr();
+
+    let mut v_col = vec![T::zero(); NB * n_ref];
+    let mut t_mat = [T::zero(); NB * NB];
+    let mut z_vec = [T::zero(); NB];
+    let mut w_buf = vec![T::zero(); NB * n_ref];
+    let mut w2_buf = vec![T::zero(); NB * n_ref];
+    let mut tv_buf = [T::zero(); NB * NB];
+
+    let mut end = n_ref;
+    while end > 0 {
+        let nb = end.min(NB);
+        let start = end - nb;
+        let m_rem = n_ref - start;
+
+        for j in 0..nb {
+            let col_off = j * m_rem;
+            v_col[col_off..col_off + j].fill(T::zero());
+            v_col[col_off + j] = T::one();
+            let a_row = start + j;
+            let tail_len = m_rem - (j + 1);
+            if tail_len > 0 {
+                let src = unsafe {
+                    std::slice::from_raw_parts(a_ptr.add(a_row * n + start + 1 + j + 1), tail_len)
+                };
+                v_col[col_off + j + 1..col_off + m_rem].copy_from_slice(src);
             }
         }
-        v[(i, i)] = T::one();
-        g = e[i];
+
+        build_wy_t(
+            &v_col,
+            m_rem,
+            nb,
+            &tau_p[start..end],
+            &mut t_mat,
+            &mut z_vec,
+        );
+
+        let v_sub = unsafe { v_ptr.add((start + 1) * n + (start + 1)) };
+        unsafe {
+            apply_wy_block_to_identity_panel(
+                &v_col,
+                &t_mat,
+                m_rem,
+                nb,
+                v_sub,
+                n,
+                m_rem,
+                &mut w_buf,
+                &mut w2_buf,
+                &mut tv_buf,
+            );
+        }
+
+        end = start;
     }
+
+    v
 }
 
-/// Phase 3: Accumulate left-hand orthogonal transformations `U` (`m × n`).
-#[allow(clippy::many_single_char_names)]
-fn accumulate_u<T: Float>(u: &mut Matrix<T>, s: &[T]) {
-    let (m, n) = u.shape();
-    for i in (0..n).rev() {
-        let l = i + 1;
-        let g = s[i];
-        for j in l..n {
-            u[(i, j)] = T::zero();
-        }
-        if g == T::zero() {
-            for j in i..m {
-                u[(j, i)] = T::zero();
-            }
-        } else {
-            let inv_g = g.inv();
-            for j in l..n {
-                let mut dot = T::zero();
-                for k in l..m {
-                    dot += u[(k, i)] * u[(k, j)];
-                }
-                let f = (dot / u[(i, i)]) * inv_g;
-                for k in i..m {
-                    let val = u[(k, j)] + f * u[(k, i)];
-                    u[(k, j)] = val;
-                }
-            }
-            for j in i..m {
-                u[(j, i)] *= inv_g;
-            }
-        }
-        u[(i, i)] += T::one();
+/// Phase 3: Forms thin `U` (`m × n`, `m >= n`) from the `n` left Householder vectors stored
+/// below the diagonal of `a`, using Blocked Compact WY GEMM updates.
+#[allow(clippy::similar_names)]
+fn orgbr_u_blocked<T: Float>(a: &Matrix<T>, tau_q: &[T]) -> Matrix<T> {
+    const NB: usize = 32;
+    let (m, n) = a.shape();
+    let mut u = Matrix::zeros(m, n);
+    if n == 0 {
+        return u;
     }
+
+    let a_ptr = a.as_slice().as_ptr();
+    let u_ptr = u.as_mut_slice().as_mut_ptr();
+
+    let mut v_col = vec![T::zero(); NB * m];
+    let mut t_mat = [T::zero(); NB * NB];
+    let mut z_vec = [T::zero(); NB];
+    let mut w_buf = vec![T::zero(); NB * n];
+    let mut w2_buf = vec![T::zero(); NB * n];
+    let mut tv_buf = [T::zero(); NB * NB];
+
+    let mut end = n;
+    while end > 0 {
+        let nb = end.min(NB);
+        let start = end - nb;
+        let m_rem = m - start;
+        let q_cols = n - start;
+
+        for j in 0..nb {
+            let col_off = j * m_rem;
+            v_col[col_off..col_off + j].fill(T::zero());
+            v_col[col_off + j] = T::one();
+            let a_col = start + j;
+            for r in (j + 1)..m_rem {
+                v_col[col_off + r] = unsafe { *a_ptr.add((start + r) * n + a_col) };
+            }
+        }
+
+        build_wy_t(
+            &v_col,
+            m_rem,
+            nb,
+            &tau_q[start..end],
+            &mut t_mat,
+            &mut z_vec,
+        );
+
+        let u_sub = unsafe { u_ptr.add(start * n + start) };
+        unsafe {
+            apply_wy_block_to_identity_panel(
+                &v_col,
+                &t_mat,
+                m_rem,
+                nb,
+                u_sub,
+                n,
+                q_cols,
+                &mut w_buf,
+                &mut w2_buf,
+                &mut tv_buf,
+            );
+        }
+
+        end = start;
+    }
+
+    u
 }
 
 /// Phase 4: Diagonalization of bidiagonal form via Golub-Kahan implicit QR iterations.
+/// Computes pure 1D bidiagonal QR with inline `fast_hypot`, recording plane rotations in batches
+/// and replaying them in parallel L1-blocked SIMD strips onto `u` and `v`.
 #[allow(clippy::many_single_char_names, clippy::too_many_lines)]
-fn diagonalize_bidiagonal<T: Float>(
+fn diagonalize_bidiagonal_batched<T: Float>(
     u: &mut Matrix<T>,
     s: &mut [T],
     e: &mut [T],
     v: &mut Matrix<T>,
     anorm: T,
 ) -> Result<()> {
-    let (m, n) = u.shape();
+    const FLUSH_THRESHOLD: usize = 65_536;
+    let n = u.cols();
     let eps = T::eps();
     let tiny = T::min_positive() / eps;
     let two = T::from_f64(2.0);
+
+    let mut u_rots: Vec<(u32, u32, T, T)> = Vec::with_capacity((n * n).min(FLUSH_THRESHOLD));
+    let mut v_rots: Vec<(u32, u32, T, T)> = Vec::with_capacity((n * n).min(FLUSH_THRESHOLD));
+    let mut v_negate = vec![false; n];
 
     for k in (0..n).rev() {
         let mut converged = false;
@@ -361,17 +749,13 @@ fn diagonalize_bidiagonal<T: Float>(
                         break;
                     }
                     let gi = s[i];
-                    let h = f.hypot(gi);
+                    let h = fast_hypot(f, gi);
                     s[i] = h;
                     let inv_h = h.inv();
                     c = gi * inv_h;
                     sn = -f * inv_h;
-                    for j in 0..m {
-                        let y = u[(j, nm)];
-                        let z = u[(j, i)];
-                        u[(j, nm)] = y * c + z * sn;
-                        u[(j, i)] = z * c - y * sn;
-                    }
+                    #[allow(clippy::cast_possible_truncation)]
+                    u_rots.push((nm as u32, i as u32, c, sn));
                 }
             }
 
@@ -379,9 +763,7 @@ fn diagonalize_bidiagonal<T: Float>(
             if l == k {
                 if z < T::zero() {
                     s[k] = -z;
-                    for j in 0..n {
-                        v[(j, k)] = -v[(j, k)];
-                    }
+                    v_negate[k] = true;
                 }
                 converged = true;
                 break;
@@ -394,7 +776,7 @@ fn diagonalize_bidiagonal<T: Float>(
             let g_val = e[nm];
             let h_val = e[k];
             let mut f = ((y - z) * (y + z) + (g_val - h_val) * (g_val + h_val)) / (two * h_val * y);
-            let g_shift = f.hypot(T::one());
+            let g_shift = fast_hypot(f, T::one());
             f = ((x - z) * (x + z) + h_val * ((y / (f + g_shift.copysign(f))) - h_val)) / x;
 
             // Next QR transformation (bulge chase from l to k)
@@ -406,78 +788,108 @@ fn diagonalize_bidiagonal<T: Float>(
                 y = s[i];
                 let h = sn * gi;
                 gi *= c;
-                z = f.hypot(h);
+                z = fast_hypot(f, h);
                 e[j] = z;
-                c = f / z;
-                sn = h / z;
+                let inv_z = z.inv();
+                c = f * inv_z;
+                sn = h * inv_z;
                 f = x * c + gi * sn;
                 gi = gi * c - x * sn;
                 let hi = y * sn;
                 y *= c;
 
-                for jj in 0..n {
-                    let vx = v[(jj, j)];
-                    let vz = v[(jj, i)];
-                    v[(jj, j)] = vx * c + vz * sn;
-                    v[(jj, i)] = vz * c - vx * sn;
-                }
+                #[allow(clippy::cast_possible_truncation)]
+                v_rots.push((j as u32, i as u32, c, sn));
 
-                z = f.hypot(hi);
+                z = fast_hypot(f, hi);
                 s[j] = z;
                 if z != T::zero() {
-                    let inv_z = z.inv();
-                    c = f * inv_z;
-                    sn = hi * inv_z;
+                    let inv_z2 = z.inv();
+                    c = f * inv_z2;
+                    sn = hi * inv_z2;
                 }
                 f = c * gi + sn * y;
                 x = c * y - sn * gi;
-                for jj in 0..m {
-                    let ux = u[(jj, j)];
-                    let uz = u[(jj, i)];
-                    u[(jj, j)] = ux * c + uz * sn;
-                    u[(jj, i)] = uz * c - ux * sn;
-                }
+
+                #[allow(clippy::cast_possible_truncation)]
+                u_rots.push((j as u32, i as u32, c, sn));
             }
             e[l] = T::zero();
             e[k] = f;
             s[k] = x;
+
+            if u_rots.len() >= FLUSH_THRESHOLD {
+                apply_givens_parallel(u, &u_rots);
+                u_rots.clear();
+            }
+            if v_rots.len() >= FLUSH_THRESHOLD {
+                apply_givens_parallel(v, &v_rots);
+                v_rots.clear();
+            }
         }
         if !converged {
             return Err(MatrixError::ConvergenceFailure);
         }
     }
+
+    if !u_rots.is_empty() {
+        apply_givens_parallel(u, &u_rots);
+    }
+    if !v_rots.is_empty() {
+        apply_givens_parallel(v, &v_rots);
+    }
+
+    // Apply deferred sign flips to columns of V (column k was never touched after converging)
+    if v_negate.iter().any(|&neg| neg) {
+        let vn = v.rows();
+        for r in 0..vn {
+            let row = v.row_mut(r);
+            for (c, &neg) in v_negate.iter().enumerate() {
+                if neg {
+                    row[c] = -row[c];
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
-/// Sorts singular values descending and permutes columns of `U` and `V` accordingly.
+/// Sorts singular values descending and permutes columns of `U` and `V` in one row-sequential pass.
 fn sort_singular_triplets<T: Float>(
     u_mat: &mut Matrix<T>,
     singular_vals: &mut [T],
     v_mat: &mut Matrix<T>,
 ) {
     let (rows, cols) = u_mat.shape();
-    for i in 0..cols {
-        let mut max_idx = i;
-        let mut max_val = singular_vals[i];
-        for (j, &sj) in singular_vals.iter().enumerate().skip(i + 1) {
-            if sj > max_val {
-                max_val = sj;
-                max_idx = j;
-            }
+    let mut perm: Vec<usize> = (0..cols).collect();
+    perm.sort_by(|&a, &b| {
+        singular_vals[b]
+            .partial_cmp(&singular_vals[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    if perm.iter().enumerate().all(|(i, &p)| i == p) {
+        return;
+    }
+
+    let s_sorted: Vec<T> = perm.iter().map(|&p| singular_vals[p]).collect();
+    singular_vals.copy_from_slice(&s_sorted);
+
+    let mut row_tmp = vec![T::zero(); cols];
+    for r in 0..rows {
+        let row = u_mat.row_mut(r);
+        for (dst_c, &src_c) in perm.iter().enumerate() {
+            row_tmp[dst_c] = row[src_c];
         }
-        if max_idx != i {
-            singular_vals.swap(i, max_idx);
-            for row in 0..rows {
-                let tmp = u_mat[(row, i)];
-                u_mat[(row, i)] = u_mat[(row, max_idx)];
-                u_mat[(row, max_idx)] = tmp;
-            }
-            for row in 0..cols {
-                let tmp = v_mat[(row, i)];
-                v_mat[(row, i)] = v_mat[(row, max_idx)];
-                v_mat[(row, max_idx)] = tmp;
-            }
+        row.copy_from_slice(&row_tmp);
+    }
+    for r in 0..cols {
+        let row = v_mat.row_mut(r);
+        for (dst_c, &src_c) in perm.iter().enumerate() {
+            row_tmp[dst_c] = row[src_c];
         }
+        row.copy_from_slice(&row_tmp);
     }
 }
 
