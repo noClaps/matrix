@@ -1,0 +1,18 @@
+[package]
+name = "matrix"
+version = "0.1.0"
+edition = "2024"
+readme = "README.md"
+description = "High-performance, zero-dependency generic matrix and linear algebra library in Rust"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
