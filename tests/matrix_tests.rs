@@ -1019,4 +1019,44 @@ fn test_ring_stride_and_size_overflow_checks() {
         })
         .is_err()
     );
+    // Regression checks for `kc * MR` / `kc * NR` overflow in release builds
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut c = [0.0f64; 48];
+            f64::gemm_microkernel(usize::MAX / 8 + 1, 1.0, &[], &[], 0.0, &mut c, 6, 1, 1, 1);
+        })
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut c = [0.0f32; 96];
+            f32::gemm_microkernel(usize::MAX / 8 + 1, 1.0, &[], &[], 0.0, &mut c, 12, 1, 1, 1);
+        })
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut c = [0i32; 96];
+            i32::gemm_microkernel(usize::MAX / 8 + 1, 1, &[], &[], 0, &mut c, 12, 1, 1, 1);
+        })
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut c = [Complex::new(0.0f64, 0.0); 24];
+            f64::complex_gemm_microkernel(
+                usize::MAX / 4 + 1,
+                Complex::new(1.0, 0.0),
+                &[],
+                &[],
+                Complex::new(0.0, 0.0),
+                &mut c,
+                6,
+                1,
+                1,
+                1,
+            );
+        })
+        .is_err()
+    );
 }

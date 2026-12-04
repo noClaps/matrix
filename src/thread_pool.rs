@@ -379,22 +379,18 @@ impl ThreadPool {
         f: F,
     ) {
         assert!(chunk_size > 0, "chunk_size must be non-zero");
-        let len = slice.len();
-        if len == 0 {
+        if slice.is_empty() {
             return;
         }
-        let num_chunks = len.div_ceil(chunk_size);
-        let base = SendMutPtr(slice.as_mut_ptr());
-        self.parallel_for_capped(max_threads, num_chunks, |tid| {
-            let start = tid * chunk_size;
-            let chunk_len = (len - start).min(chunk_size);
-            let ptr = base;
-            // SAFETY: Each `tid` in `0..num_chunks` is claimed at most once by atomic
-            // `fetch_add`, and `[tid * chunk_size .. min(len, (tid+1) * chunk_size))` are
-            // pairwise disjoint sub-slices within `slice` while `slice` is exclusively borrowed.
-            let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(start), chunk_len) };
-            f(tid, chunk);
-        });
+        let num_chunks = slice.len().div_ceil(chunk_size);
+        let effective_threads = max_threads.min(self.num_threads);
+        if num_chunks <= 1 || effective_threads <= 1 {
+            for (tid, chunk) in slice.chunks_mut(chunk_size).enumerate() {
+                f(tid, chunk);
+            }
+            return;
+        }
+        dispatch_slice_chunks(self, max_threads, num_chunks, slice.chunks_mut(chunk_size), f);
     }
 
     /// Executes `f_a` over disjoint `chunk_a`-element slices of `slice_a` and `f_b` over
@@ -413,32 +409,29 @@ impl ThreadPool {
         f_b: FB,
     ) {
         assert!(chunk_a > 0 && chunk_b > 0, "chunk size must be non-zero");
-        let len_a = slice_a.len();
-        let len_b = slice_b.len();
-        let count_a = len_a.div_ceil(chunk_a);
-        let count_b = len_b.div_ceil(chunk_b);
+        let count_a = slice_a.len().div_ceil(chunk_a);
+        let count_b = slice_b.len().div_ceil(chunk_b);
         let total = count_a + count_b;
         if total == 0 {
             return;
         }
-        let base_a = SendMutPtr(slice_a.as_mut_ptr());
-        let base_b = SendMutPtr(slice_b.as_mut_ptr());
-        self.parallel_for(total, |tid| {
+        if total <= 1 || self.num_threads <= 1 {
+            for (tid, chunk) in slice_a.chunks_mut(chunk_a).enumerate() {
+                f_a(tid, chunk);
+            }
+            for (tid, chunk) in slice_b.chunks_mut(chunk_b).enumerate() {
+                f_b(tid, chunk);
+            }
+            return;
+        }
+        let iter = slice_a
+            .chunks_mut(chunk_a)
+            .chain(slice_b.chunks_mut(chunk_b));
+        dispatch_slice_chunks(self, self.num_threads, total, iter, |tid, chunk| {
             if tid < count_a {
-                let start = tid * chunk_a;
-                let chunk_len = (len_a - start).min(chunk_a);
-                let ptr = base_a;
-                // SAFETY: `tid` is unique in `0..count_a`; chunks are pairwise disjoint in `slice_a`.
-                let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(start), chunk_len) };
                 f_a(tid, chunk);
             } else {
-                let b_tid = tid - count_a;
-                let start = b_tid * chunk_b;
-                let chunk_len = (len_b - start).min(chunk_b);
-                let ptr = base_b;
-                // SAFETY: `b_tid` is unique in `0..count_b`; chunks are pairwise disjoint in `slice_b`.
-                let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(start), chunk_len) };
-                f_b(b_tid, chunk);
+                f_b(tid - count_a, chunk);
             }
         });
     }
@@ -512,18 +505,57 @@ impl<T> ChunkWriter<'_, T> {
     }
 }
 
-struct SendMutPtr<T>(*mut T);
-impl<T> Copy for SendMutPtr<T> {}
-impl<T> Clone for SendMutPtr<T> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
+/// Safe lock-contention-free dispatch of disjoint `&mut [T]` chunks across `pool`:
+/// each task `tid` owns a dedicated `Mutex<Option<&mut [T]>>` slot.
+fn dispatch_slice_chunks<'a, T, I, F>(
+    pool: &ThreadPool,
+    max_threads: usize,
+    num_chunks: usize,
+    chunks: I,
+    f: F,
+) where
+    T: Send + 'a,
+    I: Iterator<Item = &'a mut [T]>,
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    macro_rules! run_stack {
+        ($n:expr) => {{
+            let mut slots: [Mutex<Option<&'a mut [T]>>; $n] = [const { Mutex::new(None) }; $n];
+            for (slot, chunk) in slots.iter_mut().zip(chunks) {
+                *slot
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(chunk);
+            }
+            pool.parallel_for_capped(max_threads, num_chunks, |tid| {
+                let chunk = slots[tid]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(chunk) = chunk {
+                    f(tid, chunk);
+                }
+            });
+        }};
+    }
+    if num_chunks <= 8 {
+        run_stack!(8);
+    } else if num_chunks <= 16 {
+        run_stack!(16);
+    } else if num_chunks <= 64 {
+        run_stack!(64);
+    } else {
+        let slots: Vec<Mutex<Option<&'a mut [T]>>> = chunks.map(|c| Mutex::new(Some(c))).collect();
+        pool.parallel_for_capped(max_threads, num_chunks, |tid| {
+            let chunk = slots[tid]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(chunk) = chunk {
+                f(tid, chunk);
+            }
+        });
     }
 }
-// SAFETY: Used exclusively inside `parallel_for_*_chunks_mut` where each task receives
-// a strictly disjoint `&mut [T]` slice of the exclusively borrowed parent slice.
-unsafe impl<T: Send> Send for SendMutPtr<T> {}
-unsafe impl<T: Send> Sync for SendMutPtr<T> {}
 
 impl Drop for ThreadPool {
     fn drop(&mut self) {

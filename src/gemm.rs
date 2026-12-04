@@ -821,6 +821,10 @@ fn gemm_small_sub<T: Ring>(
 // High-Performance SIMD-Accelerated Packing
 // ============================================================================
 
+/// Largest micro-panel width (`GEMM_MR` / `GEMM_NR`) routed through the slice-based
+/// fast packing hooks; wider custom panels fall back to the generic strided path.
+const MAX_PANEL: usize = 16;
+
 /// Packs an `mc × kc` block of `A` into contiguous `MR`-tall micro-panels:
 /// panel `ir / MR` stores `kc` columns of height `MR`, zero-padded at the bottom edge.
 #[inline]
@@ -859,15 +863,15 @@ fn pack_a<T: Ring>(a: SubMatRef<'_, T>, out: &mut [T]) {
                 dst_off += mr;
             }
         }
-    } else if a_col_stride == 1 {
-        // Fast SIMD-transposed path when A is row-major (`a_col_stride == 1`)
+    } else if a_col_stride == 1 && mr <= MAX_PANEL {
+        // Fast transposed path when A is row-major (`a_col_stride == 1`): hand the kernel
+        // `mr` disjoint row slices (never a slice spanning across rows).
+        let mut rows: [&[T]; MAX_PANEL] = [&[]; MAX_PANEL];
         while i + mr <= mc {
-            // SAFETY: `SubMatRef` guarantees all `(i..i+mr, 0..kc)` are valid to read,
-            // and the upfront assertion guarantees `out[dst_off..dst_off + kc * mr]` is in bounds.
-            unsafe {
-                let base = a.as_ptr().add(i * a_row_stride);
-                T::pack_a_panel_row_major(kc, base, a_row_stride, out.as_mut_ptr().add(dst_off));
+            for (r, slot) in rows[..mr].iter_mut().enumerate() {
+                *slot = a.row(i + r);
             }
+            T::pack_a_panel(&rows[..mr], kc, &mut out[dst_off..dst_off + kc * mr]);
             dst_off += kc * mr;
             i += mr;
         }
@@ -951,23 +955,23 @@ fn pack_b<T: Ring>(b: SubMatRef<'_, T>, out: &mut [T]) {
                 dst[rem..].fill(zero);
             }
         }
-    } else if b_row_stride == 1 {
-        // Fast SIMD-transposed path when B is transposed / column-major (`b_row_stride == 1`)
+    } else if b_row_stride == 1 && nr <= MAX_PANEL {
+        // Fast transposed path when B is transposed / column-major (`b_row_stride == 1`):
+        // columns of `B` are contiguous rows of `B^T`.
+        let b_t = b.t();
+        let mut cols: [&[T]; MAX_PANEL] = [&[]; MAX_PANEL];
         let mut dst_off = 0;
         let mut j = 0;
         while j + nr <= nc {
-            // SAFETY: `SubMatRef` guarantees all `(0..kc, j..j+nr)` are valid to read,
-            // and the upfront assertion guarantees `out[dst_off..dst_off + kc * nr]` is in bounds.
-            unsafe {
-                let base = b.as_ptr().add(j * b_col_stride);
-                T::pack_b_panel_col_major(kc, base, b_col_stride, out.as_mut_ptr().add(dst_off));
+            for (c, slot) in cols[..nr].iter_mut().enumerate() {
+                *slot = b_t.row(j + c);
             }
+            T::pack_b_panel(&cols[..nr], kc, &mut out[dst_off..dst_off + kc * nr]);
             dst_off += kc * nr;
             j += nr;
         }
         if j < nc {
             let rem = nc - j;
-            let b_t = b.t();
             for p in 0..kc {
                 for col in 0..rem {
                     out[dst_off + col] = b_t.row(j + col)[p];

@@ -8,6 +8,7 @@
 
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::Mutex;
 
 use crate::matrix::Matrix;
 use crate::thread_pool::global_pool;
@@ -141,11 +142,6 @@ impl<'a, T> SubMatRef<'a, T> {
     #[inline]
     pub(crate) const fn col_stride(&self) -> usize {
         self.cs
-    }
-
-    #[inline]
-    pub(crate) const fn as_ptr(&self) -> *const T {
-        self.ptr.as_ptr().cast_const()
     }
 
     /// Zero-copy transpose view.
@@ -603,28 +599,18 @@ impl<'a, T> SubMatMut<'a, T> {
             return;
         }
         let num_chunks = self.rows.div_ceil(chunk_rows);
-        let base = SyncNonNull(self.ptr);
-        let rows = self.rows;
-        let cols = self.cols;
-        let rs = self.rs;
-        let cs = self.cs;
-        global_pool().parallel_for(num_chunks, |tid| {
-            let r0 = tid * chunk_rows;
-            let r_cnt = (rows - r0).min(chunk_rows);
-            let b = base;
-            // SAFETY: Each `tid` is unique; row ranges `[r0..r0+r_cnt)` are pairwise disjoint
-            // within the exclusively borrowed non-aliasing `SubMatMut`.
-            let ptr = unsafe { b.0.add(r0 * rs) };
-            let sub = SubMatMut {
-                ptr,
-                rows: r_cnt,
-                cols,
-                rs,
-                cs,
-                _marker: PhantomData,
-            };
-            f(tid, sub);
-        });
+        let mut rem = Some(self.rb_mut());
+        let mut next_chunk = || {
+            let cur = rem.take()?;
+            if cur.rows > chunk_rows {
+                let (head, tail) = cur.split_at_row_mut(chunk_rows);
+                rem = Some(tail);
+                Some(head)
+            } else {
+                Some(cur)
+            }
+        };
+        dispatch_submat_chunks(num_chunks, &mut next_chunk, f);
     }
 
     /// Dispatches disjoint column chunks of width `chunk_cols` in parallel across the global pool.
@@ -638,40 +624,66 @@ impl<'a, T> SubMatMut<'a, T> {
             return;
         }
         let num_chunks = self.cols.div_ceil(chunk_cols);
-        let base = SyncNonNull(self.ptr);
-        let rows = self.rows;
-        let cols = self.cols;
-        let rs = self.rs;
-        let cs = self.cs;
-        global_pool().parallel_for(num_chunks, |tid| {
-            let c0 = tid * chunk_cols;
-            let c_cnt = (cols - c0).min(chunk_cols);
-            let b = base;
-            // SAFETY: Each `tid` is unique; column ranges `[c0..c0+c_cnt)` are pairwise disjoint
-            // within the exclusively borrowed non-aliasing `SubMatMut`.
-            let ptr = unsafe { b.0.add(c0 * cs) };
-            let sub = SubMatMut {
-                ptr,
-                rows,
-                cols: c_cnt,
-                rs,
-                cs,
-                _marker: PhantomData,
-            };
-            f(tid, sub);
-        });
+        let mut rem = Some(self.rb_mut());
+        let mut next_chunk = || {
+            let cur = rem.take()?;
+            if cur.cols > chunk_cols {
+                let (head, tail) = cur.split_at_col_mut(chunk_cols);
+                rem = Some(tail);
+                Some(head)
+            } else {
+                Some(cur)
+            }
+        };
+        dispatch_submat_chunks(num_chunks, &mut next_chunk, f);
     }
 }
 
-struct SyncNonNull<T>(NonNull<T>);
-impl<T> Copy for SyncNonNull<T> {}
-impl<T> Clone for SyncNonNull<T> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
+/// Safe lock-contention-free dispatch of disjoint [`SubMatMut`] slabs across `global_pool()`:
+/// each task `tid` takes its own dedicated `Mutex<Option<SubMatMut>>` slot.
+fn dispatch_submat_chunks<'a, T, N, F>(num_chunks: usize, next_chunk: &mut N, f: F)
+where
+    T: Send + 'a,
+    N: FnMut() -> Option<SubMatMut<'a, T>>,
+    F: Fn(usize, SubMatMut<'_, T>) + Sync,
+{
+    macro_rules! run_stack {
+        ($n:expr) => {{
+            let mut slots: [Mutex<Option<SubMatMut<'a, T>>>; $n] = [const { Mutex::new(None) }; $n];
+            for slot in slots.iter_mut().take(num_chunks) {
+                *slot
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = next_chunk();
+            }
+            global_pool().parallel_for(num_chunks, |tid| {
+                let sub = slots[tid]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(sub) = sub {
+                    f(tid, sub);
+                }
+            });
+        }};
+    }
+    if num_chunks <= 8 {
+        run_stack!(8);
+    } else if num_chunks <= 16 {
+        run_stack!(16);
+    } else if num_chunks <= 64 {
+        run_stack!(64);
+    } else {
+        let slots: Vec<Mutex<Option<SubMatMut<'a, T>>>> = (0..num_chunks)
+            .map(|_| Mutex::new(next_chunk()))
+            .collect();
+        global_pool().parallel_for(num_chunks, |tid| {
+            let sub = slots[tid]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(sub) = sub {
+                f(tid, sub);
+            }
+        });
     }
 }
-// SAFETY: Used exclusively inside `par_for_*_chunks_mut` where each task receives
-// a strictly disjoint `SubMatMut` subrectangle.
-unsafe impl<T: Send> Send for SyncNonNull<T> {}
-unsafe impl<T: Send> Sync for SyncNonNull<T> {}

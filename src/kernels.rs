@@ -1,14 +1,14 @@
 //! Architecture-specialized SIMD micro-kernels and fused multi-row primitives for primitive types.
 //!
-//! Only kernels empirically verified to outperform safe Rust are implemented with
-//! `unsafe` SIMD intrinsics (GEMM micro-kernels for `f32`, `f64`, `i32`, `Complex<f64>`,
-//! fused 4-row `dot4_f64` / `symv_lower_4rows_f64`, and 4×4 NEON packing / `f64` unpacking).
+//! Only kernels empirically verified to outperform safe Rust use `unsafe` SIMD intrinsics
+//! (GEMM micro-kernels for `f32`, `f64`, `i32`, `Complex<f64>`, and 32-bit 4×4 NEON packing).
 //! Elementwise ops (`add`, `sub`, `mul`, `scale`, `axpy`, `axpy4`), `dot`, `symv_lower_row`,
-//! `matmul_4x4_flat`, `apply_givens_8_batch`, and `f64::pack_8_rows_to_strip` use safe Rust
-//! where LLVM auto-vectorization matches or beats hand-written intrinsics.
+//! `matmul_4x4_flat`, `apply_givens_8_batch`, and all `f64` packing / strip unpacking use
+//! 100% portable safe Rust; `dot4_f64` and `symv_lower_4rows_f64` use pointer-free safe
+//! `#[target_feature(enable = "neon")]` value intrinsics over slice chunks.
 
 use crate::complex::Complex;
-use crate::traits::Ring;
+use crate::traits::{Ring, assert_packed_len};
 
 /// 16-accumulator safe `f32` dot product (matches 4 × 4-lane SIMD FMA throughput).
 #[inline]
@@ -52,7 +52,8 @@ unsafe fn micro_f32_scalar_8x12(
     nr_eff: usize,
 ) {
     assert!(mr_eff <= 8 && nr_eff <= 12);
-    assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 12);
+    assert_packed_len(a_packed.len(), kc, 8);
+    assert_packed_len(b_packed.len(), kc, 12);
     let mut acc = [[0.0f32; 12]; 8];
     let (a_chunks, _) = a_packed[..kc * 8].as_chunks::<8>();
     let (b_chunks, _) = b_packed[..kc * 12].as_chunks::<12>();
@@ -96,7 +97,8 @@ unsafe fn micro_f64_scalar_8x6(
     nr_eff: usize,
 ) {
     assert!(mr_eff <= 8 && nr_eff <= 6);
-    assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 6);
+    assert_packed_len(a_packed.len(), kc, 8);
+    assert_packed_len(b_packed.len(), kc, 6);
     let mut acc = [[0.0f64; 6]; 8];
     let (a_chunks, _) = a_packed[..kc * 8].as_chunks::<8>();
     let (b_chunks, _) = b_packed[..kc * 6].as_chunks::<6>();
@@ -140,7 +142,8 @@ unsafe fn micro_i32_scalar_8x8(
     nr_eff: usize,
 ) {
     assert!(mr_eff <= 8 && nr_eff <= 8);
-    assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 8);
+    assert_packed_len(a_packed.len(), kc, 8);
+    assert_packed_len(b_packed.len(), kc, 8);
     let mut acc = [[0i32; 8]; 8];
     let (a_chunks, _) = a_packed[..kc * 8].as_chunks::<8>();
     let (b_chunks, _) = b_packed[..kc * 8].as_chunks::<8>();
@@ -175,15 +178,16 @@ unsafe fn micro_i32_scalar_8x8(
 #[allow(clippy::inline_always)]
 mod neon {
     use std::arch::aarch64::{
-        float64x2x2_t, vaddq_f32, vaddq_f64, vaddq_s32, vaddvq_f64, vcombine_f32, vcombine_s32,
-        vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vfmaq_f32, vfmaq_f64, vfmaq_laneq_f32,
-        vfmaq_laneq_f64, vfmsq_f64, vfmsq_laneq_f64, vget_high_f32, vget_high_s32, vget_low_f32,
-        vget_low_s32, vld1q_f32, vld1q_f64, vld1q_s32, vld2q_f64, vmlaq_laneq_s32, vmlaq_s32,
-        vmulq_f32, vmulq_f64, vmulq_s32, vst1q_f32, vst1q_f64, vst1q_s32, vst2q_f64, vtrn1q_f32,
-        vtrn1q_f64, vtrn1q_s32, vtrn2q_f32, vtrn2q_f64, vtrn2q_s32,
+        float64x2_t, float64x2x2_t, vaddq_f32, vaddq_f64, vaddq_s32, vaddvq_f64, vcombine_f32,
+        vcombine_s32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vfmaq_f32, vfmaq_f64,
+        vfmaq_laneq_f32, vfmaq_laneq_f64, vfmsq_f64, vfmsq_laneq_f64, vget_high_f32, vget_high_s32,
+        vget_low_f32, vget_low_s32, vgetq_lane_f64, vld1q_f32, vld1q_f64, vld1q_s32, vld2q_f64,
+        vmlaq_laneq_s32, vmlaq_s32, vmulq_f32, vmulq_f64, vmulq_s32, vsetq_lane_f64, vst1q_f32,
+        vst1q_f64, vst1q_s32, vst2q_f64, vtrn1q_f32, vtrn1q_s32, vtrn2q_f32, vtrn2q_s32,
     };
 
     use crate::complex::Complex;
+    use crate::traits::assert_packed_len;
 
     /// NEON 4×4 f32 matrix transpose storing into `dst` with row stride `dst_stride`.
     #[inline(always)]
@@ -219,24 +223,26 @@ mod neon {
     }
 
     #[inline]
-    pub unsafe fn pack_a_8_row_major_f32(
-        kc: usize,
-        src: *const f32,
-        row_stride: usize,
-        dst: *mut f32,
-    ) {
+    pub fn pack_a_8_f32(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
+        assert_eq!(rows.len(), 8);
+        for row in rows {
+            assert!(row.len() >= kc);
+        }
+        assert_packed_len(dst.len(), kc, 8);
+        // SAFETY: Upfront assertions verify every row has `>= kc` elements and `dst` has
+        // `>= kc * 8` elements.
         unsafe {
-            let r0 = src;
-            let r1 = src.add(row_stride);
-            let r2 = src.add(2 * row_stride);
-            let r3 = src.add(3 * row_stride);
-            let r4 = src.add(4 * row_stride);
-            let r5 = src.add(5 * row_stride);
-            let r6 = src.add(6 * row_stride);
-            let r7 = src.add(7 * row_stride);
+            let r0 = rows[0].as_ptr();
+            let r1 = rows[1].as_ptr();
+            let r2 = rows[2].as_ptr();
+            let r3 = rows[3].as_ptr();
+            let r4 = rows[4].as_ptr();
+            let r5 = rows[5].as_ptr();
+            let r6 = rows[6].as_ptr();
+            let r7 = rows[7].as_ptr();
 
             let mut p = 0;
-            let mut d = dst;
+            let mut d = dst.as_mut_ptr();
             while p + 4 <= kc {
                 transpose_4x4_f32(r0.add(p), r1.add(p), r2.add(p), r3.add(p), d, 8);
                 transpose_4x4_f32(r4.add(p), r5.add(p), r6.add(p), r7.add(p), d.add(4), 8);
@@ -259,37 +265,40 @@ mod neon {
     }
 
     #[inline]
-    pub unsafe fn pack_b_12_col_major_f32(
-        kc: usize,
-        src: *const f32,
-        col_stride: usize,
-        dst: *mut f32,
-    ) {
+    pub fn pack_b_12_f32(cols: &[&[f32]], kc: usize, dst: &mut [f32]) {
+        assert_eq!(cols.len(), 12);
+        for col in cols {
+            assert!(col.len() >= kc);
+        }
+        assert_packed_len(dst.len(), kc, 12);
+        // SAFETY: Upfront assertions verify every column has `>= kc` elements and `dst` has
+        // `>= kc * 12` elements.
         unsafe {
+            let c: [*const f32; 12] = std::array::from_fn(|i| cols[i].as_ptr());
             let mut p = 0;
-            let mut d = dst;
+            let mut d = dst.as_mut_ptr();
             while p + 4 <= kc {
                 transpose_4x4_f32(
-                    src.add(p),
-                    src.add(col_stride + p),
-                    src.add(2 * col_stride + p),
-                    src.add(3 * col_stride + p),
+                    c[0].add(p),
+                    c[1].add(p),
+                    c[2].add(p),
+                    c[3].add(p),
                     d,
                     12,
                 );
                 transpose_4x4_f32(
-                    src.add(4 * col_stride + p),
-                    src.add(5 * col_stride + p),
-                    src.add(6 * col_stride + p),
-                    src.add(7 * col_stride + p),
+                    c[4].add(p),
+                    c[5].add(p),
+                    c[6].add(p),
+                    c[7].add(p),
                     d.add(4),
                     12,
                 );
                 transpose_4x4_f32(
-                    src.add(8 * col_stride + p),
-                    src.add(9 * col_stride + p),
-                    src.add(10 * col_stride + p),
-                    src.add(11 * col_stride + p),
+                    c[8].add(p),
+                    c[9].add(p),
+                    c[10].add(p),
+                    c[11].add(p),
                     d.add(8),
                     12,
                 );
@@ -297,169 +306,11 @@ mod neon {
                 p += 4;
             }
             while p < kc {
-                let row_ptr = src.add(p);
-                for c in 0..12 {
-                    *d.add(c) = *row_ptr.add(c * col_stride);
+                for (col_idx, &col_ptr) in c.iter().enumerate() {
+                    *d.add(col_idx) = *col_ptr.add(p);
                 }
                 d = d.add(12);
                 p += 1;
-            }
-        }
-    }
-
-    #[inline]
-    pub unsafe fn pack_a_8_row_major_f64(
-        kc: usize,
-        src: *const f64,
-        row_stride: usize,
-        dst: *mut f64,
-    ) {
-        unsafe {
-            let r0 = src;
-            let r1 = src.add(row_stride);
-            let r2 = src.add(2 * row_stride);
-            let r3 = src.add(3 * row_stride);
-            let r4 = src.add(4 * row_stride);
-            let r5 = src.add(5 * row_stride);
-            let r6 = src.add(6 * row_stride);
-            let r7 = src.add(7 * row_stride);
-
-            let mut p = 0;
-            let mut d = dst;
-            while p + 2 <= kc {
-                let a0 = vld1q_f64(r0.add(p));
-                let a1 = vld1q_f64(r1.add(p));
-                let a2 = vld1q_f64(r2.add(p));
-                let a3 = vld1q_f64(r3.add(p));
-                let a4 = vld1q_f64(r4.add(p));
-                let a5 = vld1q_f64(r5.add(p));
-                let a6 = vld1q_f64(r6.add(p));
-                let a7 = vld1q_f64(r7.add(p));
-
-                vst1q_f64(d, vtrn1q_f64(a0, a1));
-                vst1q_f64(d.add(2), vtrn1q_f64(a2, a3));
-                vst1q_f64(d.add(4), vtrn1q_f64(a4, a5));
-                vst1q_f64(d.add(6), vtrn1q_f64(a6, a7));
-
-                vst1q_f64(d.add(8), vtrn2q_f64(a0, a1));
-                vst1q_f64(d.add(10), vtrn2q_f64(a2, a3));
-                vst1q_f64(d.add(12), vtrn2q_f64(a4, a5));
-                vst1q_f64(d.add(14), vtrn2q_f64(a6, a7));
-
-                d = d.add(16);
-                p += 2;
-            }
-            if p < kc {
-                *d = *r0.add(p);
-                *d.add(1) = *r1.add(p);
-                *d.add(2) = *r2.add(p);
-                *d.add(3) = *r3.add(p);
-                *d.add(4) = *r4.add(p);
-                *d.add(5) = *r5.add(p);
-                *d.add(6) = *r6.add(p);
-                *d.add(7) = *r7.add(p);
-            }
-        }
-    }
-
-    #[inline]
-    pub unsafe fn unpack_8_row_major_f64(
-        cols: usize,
-        src: *const f64,
-        dst: *mut f64,
-        row_stride: usize,
-    ) {
-        unsafe {
-            let r0 = dst;
-            let r1 = dst.add(row_stride);
-            let r2 = dst.add(2 * row_stride);
-            let r3 = dst.add(3 * row_stride);
-            let r4 = dst.add(4 * row_stride);
-            let r5 = dst.add(5 * row_stride);
-            let r6 = dst.add(6 * row_stride);
-            let r7 = dst.add(7 * row_stride);
-
-            let mut c = 0;
-            let mut s = src;
-            while c + 2 <= cols {
-                let s00 = vld1q_f64(s);
-                let s01 = vld1q_f64(s.add(2));
-                let s02 = vld1q_f64(s.add(4));
-                let s03 = vld1q_f64(s.add(6));
-
-                let s10 = vld1q_f64(s.add(8));
-                let s11 = vld1q_f64(s.add(10));
-                let s12 = vld1q_f64(s.add(12));
-                let s13 = vld1q_f64(s.add(14));
-
-                vst1q_f64(r0.add(c), vtrn1q_f64(s00, s10));
-                vst1q_f64(r1.add(c), vtrn2q_f64(s00, s10));
-                vst1q_f64(r2.add(c), vtrn1q_f64(s01, s11));
-                vst1q_f64(r3.add(c), vtrn2q_f64(s01, s11));
-                vst1q_f64(r4.add(c), vtrn1q_f64(s02, s12));
-                vst1q_f64(r5.add(c), vtrn2q_f64(s02, s12));
-                vst1q_f64(r6.add(c), vtrn1q_f64(s03, s13));
-                vst1q_f64(r7.add(c), vtrn2q_f64(s03, s13));
-
-                s = s.add(16);
-                c += 2;
-            }
-            if c < cols {
-                *r0.add(c) = *s;
-                *r1.add(c) = *s.add(1);
-                *r2.add(c) = *s.add(2);
-                *r3.add(c) = *s.add(3);
-                *r4.add(c) = *s.add(4);
-                *r5.add(c) = *s.add(5);
-                *r6.add(c) = *s.add(6);
-                *r7.add(c) = *s.add(7);
-            }
-        }
-    }
-
-    #[inline]
-    pub unsafe fn pack_b_6_col_major_f64(
-        kc: usize,
-        src: *const f64,
-        col_stride: usize,
-        dst: *mut f64,
-    ) {
-        unsafe {
-            let c0 = src;
-            let c1 = src.add(col_stride);
-            let c2 = src.add(2 * col_stride);
-            let c3 = src.add(3 * col_stride);
-            let c4 = src.add(4 * col_stride);
-            let c5 = src.add(5 * col_stride);
-
-            let mut p = 0;
-            let mut d = dst;
-            while p + 2 <= kc {
-                let b0 = vld1q_f64(c0.add(p));
-                let b1 = vld1q_f64(c1.add(p));
-                let b2 = vld1q_f64(c2.add(p));
-                let b3 = vld1q_f64(c3.add(p));
-                let b4 = vld1q_f64(c4.add(p));
-                let b5 = vld1q_f64(c5.add(p));
-
-                vst1q_f64(d, vtrn1q_f64(b0, b1));
-                vst1q_f64(d.add(2), vtrn1q_f64(b2, b3));
-                vst1q_f64(d.add(4), vtrn1q_f64(b4, b5));
-
-                vst1q_f64(d.add(6), vtrn2q_f64(b0, b1));
-                vst1q_f64(d.add(8), vtrn2q_f64(b2, b3));
-                vst1q_f64(d.add(10), vtrn2q_f64(b4, b5));
-
-                d = d.add(12);
-                p += 2;
-            }
-            if p < kc {
-                *d = *c0.add(p);
-                *d.add(1) = *c1.add(p);
-                *d.add(2) = *c2.add(p);
-                *d.add(3) = *c3.add(p);
-                *d.add(4) = *c4.add(p);
-                *d.add(5) = *c5.add(p);
             }
         }
     }
@@ -479,7 +330,8 @@ mod neon {
         nr_eff: usize,
     ) {
         assert!(mr_eff <= 8 && nr_eff <= 12);
-        assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 12);
+        assert_packed_len(a_packed.len(), kc, 8);
+        assert_packed_len(b_packed.len(), kc, 12);
 
         unsafe {
             let zero = vdupq_n_f32(0.0);
@@ -700,7 +552,8 @@ mod neon {
         nr_eff: usize,
     ) {
         assert!(mr_eff <= 8 && nr_eff <= 6);
-        assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 6);
+        assert_packed_len(a_packed.len(), kc, 8);
+        assert_packed_len(b_packed.len(), kc, 6);
 
         unsafe {
             let zero = vdupq_n_f64(0.0);
@@ -943,24 +796,26 @@ mod neon {
     }
 
     #[inline]
-    pub unsafe fn pack_a_8_row_major_i32(
-        kc: usize,
-        src: *const i32,
-        row_stride: usize,
-        dst: *mut i32,
-    ) {
+    pub fn pack_a_8_i32(rows: &[&[i32]], kc: usize, dst: &mut [i32]) {
+        assert_eq!(rows.len(), 8);
+        for row in rows {
+            assert!(row.len() >= kc);
+        }
+        assert_packed_len(dst.len(), kc, 8);
+        // SAFETY: Upfront assertions verify every row has `>= kc` elements and `dst` has
+        // `>= kc * 8` elements.
         unsafe {
-            let r0 = src;
-            let r1 = src.add(row_stride);
-            let r2 = src.add(2 * row_stride);
-            let r3 = src.add(3 * row_stride);
-            let r4 = src.add(4 * row_stride);
-            let r5 = src.add(5 * row_stride);
-            let r6 = src.add(6 * row_stride);
-            let r7 = src.add(7 * row_stride);
+            let r0 = rows[0].as_ptr();
+            let r1 = rows[1].as_ptr();
+            let r2 = rows[2].as_ptr();
+            let r3 = rows[3].as_ptr();
+            let r4 = rows[4].as_ptr();
+            let r5 = rows[5].as_ptr();
+            let r6 = rows[6].as_ptr();
+            let r7 = rows[7].as_ptr();
 
             let mut p = 0;
-            let mut d = dst;
+            let mut d = dst.as_mut_ptr();
             while p + 4 <= kc {
                 transpose_4x4_s32(r0.add(p), r1.add(p), r2.add(p), r3.add(p), d, 8);
                 transpose_4x4_s32(r4.add(p), r5.add(p), r6.add(p), r7.add(p), d.add(4), 8);
@@ -983,37 +838,40 @@ mod neon {
     }
 
     #[inline]
-    pub unsafe fn pack_b_12_col_major_i32(
-        kc: usize,
-        src: *const i32,
-        col_stride: usize,
-        dst: *mut i32,
-    ) {
+    pub fn pack_b_12_i32(cols: &[&[i32]], kc: usize, dst: &mut [i32]) {
+        assert_eq!(cols.len(), 12);
+        for col in cols {
+            assert!(col.len() >= kc);
+        }
+        assert_packed_len(dst.len(), kc, 12);
+        // SAFETY: Upfront assertions verify every column has `>= kc` elements and `dst` has
+        // `>= kc * 12` elements.
         unsafe {
+            let c: [*const i32; 12] = std::array::from_fn(|i| cols[i].as_ptr());
             let mut p = 0;
-            let mut d = dst;
+            let mut d = dst.as_mut_ptr();
             while p + 4 <= kc {
                 transpose_4x4_s32(
-                    src.add(p),
-                    src.add(col_stride + p),
-                    src.add(2 * col_stride + p),
-                    src.add(3 * col_stride + p),
+                    c[0].add(p),
+                    c[1].add(p),
+                    c[2].add(p),
+                    c[3].add(p),
                     d,
                     12,
                 );
                 transpose_4x4_s32(
-                    src.add(4 * col_stride + p),
-                    src.add(5 * col_stride + p),
-                    src.add(6 * col_stride + p),
-                    src.add(7 * col_stride + p),
+                    c[4].add(p),
+                    c[5].add(p),
+                    c[6].add(p),
+                    c[7].add(p),
                     d.add(4),
                     12,
                 );
                 transpose_4x4_s32(
-                    src.add(8 * col_stride + p),
-                    src.add(9 * col_stride + p),
-                    src.add(10 * col_stride + p),
-                    src.add(11 * col_stride + p),
+                    c[8].add(p),
+                    c[9].add(p),
+                    c[10].add(p),
+                    c[11].add(p),
                     d.add(8),
                     12,
                 );
@@ -1021,9 +879,8 @@ mod neon {
                 p += 4;
             }
             while p < kc {
-                let row_ptr = src.add(p);
-                for c in 0..12 {
-                    *d.add(c) = *row_ptr.add(c * col_stride);
+                for (col_idx, &col_ptr) in c.iter().enumerate() {
+                    *d.add(col_idx) = *col_ptr.add(p);
                 }
                 d = d.add(12);
                 p += 1;
@@ -1046,7 +903,8 @@ mod neon {
         nr_eff: usize,
     ) {
         assert!(mr_eff <= 8 && nr_eff <= 12);
-        assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 12);
+        assert_packed_len(a_packed.len(), kc, 8);
+        assert_packed_len(b_packed.len(), kc, 12);
 
         unsafe {
             let zero = vdupq_n_s32(0);
@@ -1262,7 +1120,8 @@ mod neon {
         nr_eff: usize,
     ) {
         assert!(mr_eff <= 4 && nr_eff <= 6);
-        assert!(a_packed.len() >= kc * 4 && b_packed.len() >= kc * 6);
+        assert_packed_len(a_packed.len(), kc, 4);
+        assert_packed_len(b_packed.len(), kc, 6);
 
         unsafe {
             let z = vdupq_n_f64(0.0);
@@ -1493,8 +1352,22 @@ mod neon {
         }
     }
 
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn load2_f64(a: [f64; 2]) -> float64x2_t {
+        vsetq_lane_f64::<1>(a[1], vdupq_n_f64(a[0]))
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn store2_f64(v: float64x2_t) -> [f64; 2] {
+        [vgetq_lane_f64::<0>(v), vgetq_lane_f64::<1>(v)]
+    }
+
     /// Four-row fused NEON symmetric lower-triangle matvec step for `f64`:
-    /// loads `v` and loads/stores `y` once per 4 rows of `A`.
+    /// loads `v` and loads/stores `y` once per 4 rows of `A`, with zero raw pointers
+    /// or `unsafe` blocks inside the function body.
+    #[target_feature(enable = "neon")]
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn symv_lower_4rows_f64(
@@ -1509,162 +1382,131 @@ mod neon {
         let len = v.len();
         assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
         assert_eq!(y.len(), len);
-        unsafe {
-            let p0 = r0.as_ptr();
-            let p1 = r1.as_ptr();
-            let p2 = r2.as_ptr();
-            let p3 = r3.as_ptr();
-            let vp = v.as_ptr();
-            let yp = y.as_mut_ptr();
 
-            let vr0 = vdupq_n_f64(vr[0]);
-            let vr1 = vdupq_n_f64(vr[1]);
-            let vr2 = vdupq_n_f64(vr[2]);
-            let vr3 = vdupq_n_f64(vr[3]);
+        let vr0 = vdupq_n_f64(vr[0]);
+        let vr1 = vdupq_n_f64(vr[1]);
+        let vr2 = vdupq_n_f64(vr[2]);
+        let vr3 = vdupq_n_f64(vr[3]);
 
-            let z = vdupq_n_f64(0.0);
-            let (mut d0a, mut d0b) = (z, z);
-            let (mut d1a, mut d1b) = (z, z);
-            let (mut d2a, mut d2b) = (z, z);
-            let (mut d3a, mut d3b) = (z, z);
+        let z = vdupq_n_f64(0.0);
+        let (mut d0a, mut d0b) = (z, z);
+        let (mut d1a, mut d1b) = (z, z);
+        let (mut d2a, mut d2b) = (z, z);
+        let (mut d3a, mut d3b) = (z, z);
 
-            let mut j = 0;
-            while j + 4 <= len {
-                let va = vld1q_f64(vp.add(j));
-                let vb = vld1q_f64(vp.add(j + 2));
-                let mut ya = vld1q_f64(yp.add(j));
-                let mut yb = vld1q_f64(yp.add(j + 2));
+        let (cv, tv) = v.as_chunks::<4>();
+        let (cy, ty) = y.as_chunks_mut::<4>();
+        let (c0, t0) = r0.as_chunks::<4>();
+        let (c1, t1) = r1.as_chunks::<4>();
+        let (c2, t2) = r2.as_chunks::<4>();
+        let (c3, t3) = r3.as_chunks::<4>();
 
-                let a0a = vld1q_f64(p0.add(j));
-                let a0b = vld1q_f64(p0.add(j + 2));
-                d0a = vfmaq_f64(d0a, a0a, va);
-                d0b = vfmaq_f64(d0b, a0b, vb);
-                ya = vfmaq_f64(ya, vr0, a0a);
-                yb = vfmaq_f64(yb, vr0, a0b);
+        for (((((vc, yc), a0), a1), a2), a3) in cv.iter().zip(cy).zip(c0).zip(c1).zip(c2).zip(c3) {
+            let va = load2_f64([vc[0], vc[1]]);
+            let vb = load2_f64([vc[2], vc[3]]);
+            let mut ya = load2_f64([yc[0], yc[1]]);
+            let mut yb = load2_f64([yc[2], yc[3]]);
 
-                let a1a = vld1q_f64(p1.add(j));
-                let a1b = vld1q_f64(p1.add(j + 2));
-                d1a = vfmaq_f64(d1a, a1a, va);
-                d1b = vfmaq_f64(d1b, a1b, vb);
-                ya = vfmaq_f64(ya, vr1, a1a);
-                yb = vfmaq_f64(yb, vr1, a1b);
+            let a0a = load2_f64([a0[0], a0[1]]);
+            let a0b = load2_f64([a0[2], a0[3]]);
+            d0a = vfmaq_f64(d0a, a0a, va);
+            d0b = vfmaq_f64(d0b, a0b, vb);
+            ya = vfmaq_f64(ya, vr0, a0a);
+            yb = vfmaq_f64(yb, vr0, a0b);
 
-                let a2a = vld1q_f64(p2.add(j));
-                let a2b = vld1q_f64(p2.add(j + 2));
-                d2a = vfmaq_f64(d2a, a2a, va);
-                d2b = vfmaq_f64(d2b, a2b, vb);
-                ya = vfmaq_f64(ya, vr2, a2a);
-                yb = vfmaq_f64(yb, vr2, a2b);
+            let a1a = load2_f64([a1[0], a1[1]]);
+            let a1b = load2_f64([a1[2], a1[3]]);
+            d1a = vfmaq_f64(d1a, a1a, va);
+            d1b = vfmaq_f64(d1b, a1b, vb);
+            ya = vfmaq_f64(ya, vr1, a1a);
+            yb = vfmaq_f64(yb, vr1, a1b);
 
-                let a3a = vld1q_f64(p3.add(j));
-                let a3b = vld1q_f64(p3.add(j + 2));
-                d3a = vfmaq_f64(d3a, a3a, va);
-                d3b = vfmaq_f64(d3b, a3b, vb);
-                ya = vfmaq_f64(ya, vr3, a3a);
-                yb = vfmaq_f64(yb, vr3, a3b);
+            let a2a = load2_f64([a2[0], a2[1]]);
+            let a2b = load2_f64([a2[2], a2[3]]);
+            d2a = vfmaq_f64(d2a, a2a, va);
+            d2b = vfmaq_f64(d2b, a2b, vb);
+            ya = vfmaq_f64(ya, vr2, a2a);
+            yb = vfmaq_f64(yb, vr2, a2b);
 
-                vst1q_f64(yp.add(j), ya);
-                vst1q_f64(yp.add(j + 2), yb);
-                j += 4;
-            }
-            while j + 2 <= len {
-                let va = vld1q_f64(vp.add(j));
-                let mut ya = vld1q_f64(yp.add(j));
-                let a0 = vld1q_f64(p0.add(j));
-                let a1 = vld1q_f64(p1.add(j));
-                let a2 = vld1q_f64(p2.add(j));
-                let a3 = vld1q_f64(p3.add(j));
-                d0a = vfmaq_f64(d0a, a0, va);
-                d1a = vfmaq_f64(d1a, a1, va);
-                d2a = vfmaq_f64(d2a, a2, va);
-                d3a = vfmaq_f64(d3a, a3, va);
-                ya = vfmaq_f64(ya, vr0, a0);
-                ya = vfmaq_f64(ya, vr1, a1);
-                ya = vfmaq_f64(ya, vr2, a2);
-                ya = vfmaq_f64(ya, vr3, a3);
-                vst1q_f64(yp.add(j), ya);
-                j += 2;
-            }
-            let mut s0 = vaddvq_f64(vaddq_f64(d0a, d0b));
-            let mut s1 = vaddvq_f64(vaddq_f64(d1a, d1b));
-            let mut s2 = vaddvq_f64(vaddq_f64(d2a, d2b));
-            let mut s3 = vaddvq_f64(vaddq_f64(d3a, d3b));
-            while j < len {
-                let vj = *vp.add(j);
-                let a0 = *p0.add(j);
-                let a1 = *p1.add(j);
-                let a2 = *p2.add(j);
-                let a3 = *p3.add(j);
-                s0 = a0.mul_add(vj, s0);
-                s1 = a1.mul_add(vj, s1);
-                s2 = a2.mul_add(vj, s2);
-                s3 = a3.mul_add(vj, s3);
-                let yptr = yp.add(j);
-                let mut yj = *yptr;
-                yj = vr[0].mul_add(a0, yj);
-                yj = vr[1].mul_add(a1, yj);
-                yj = vr[2].mul_add(a2, yj);
-                yj = vr[3].mul_add(a3, yj);
-                *yptr = yj;
-                j += 1;
-            }
-            [s0, s1, s2, s3]
+            let a3a = load2_f64([a3[0], a3[1]]);
+            let a3b = load2_f64([a3[2], a3[3]]);
+            d3a = vfmaq_f64(d3a, a3a, va);
+            d3b = vfmaq_f64(d3b, a3b, vb);
+            ya = vfmaq_f64(ya, vr3, a3a);
+            yb = vfmaq_f64(yb, vr3, a3b);
+
+            let [y0, y1] = store2_f64(ya);
+            let [y2, y3] = store2_f64(yb);
+            *yc = [y0, y1, y2, y3];
         }
+
+        let mut s0 = vaddvq_f64(vaddq_f64(d0a, d0b));
+        let mut s1 = vaddvq_f64(vaddq_f64(d1a, d1b));
+        let mut s2 = vaddvq_f64(vaddq_f64(d2a, d2b));
+        let mut s3 = vaddvq_f64(vaddq_f64(d3a, d3b));
+
+        for (((((&vj, yj), &a0), &a1), &a2), &a3) in
+            tv.iter().zip(ty).zip(t0).zip(t1).zip(t2).zip(t3)
+        {
+            s0 = a0.mul_add(vj, s0);
+            s1 = a1.mul_add(vj, s1);
+            s2 = a2.mul_add(vj, s2);
+            s3 = a3.mul_add(vj, s3);
+            let mut yv = *yj;
+            yv = vr[0].mul_add(a0, yv);
+            yv = vr[1].mul_add(a1, yv);
+            yv = vr[2].mul_add(a2, yv);
+            yv = vr[3].mul_add(a3, yv);
+            *yj = yv;
+        }
+        [s0, s1, s2, s3]
     }
 
-    /// Four-row fused NEON dot product for `f64` (loads `x` once for 4 rows).
+    /// Four-row fused NEON dot product for `f64` (loads `x` once for 4 rows),
+    /// with zero raw pointers or `unsafe` blocks inside the function body.
+    #[target_feature(enable = "neon")]
     #[inline]
     pub fn dot4_f64(r0: &[f64], r1: &[f64], r2: &[f64], r3: &[f64], x: &[f64]) -> [f64; 4] {
         let len = x.len();
         assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
-        unsafe {
-            let p0 = r0.as_ptr();
-            let p1 = r1.as_ptr();
-            let p2 = r2.as_ptr();
-            let p3 = r3.as_ptr();
-            let xp = x.as_ptr();
-            let z = vdupq_n_f64(0.0);
-            let (mut d0a, mut d0b) = (z, z);
-            let (mut d1a, mut d1b) = (z, z);
-            let (mut d2a, mut d2b) = (z, z);
-            let (mut d3a, mut d3b) = (z, z);
 
-            let mut j = 0;
-            while j + 4 <= len {
-                let xa = vld1q_f64(xp.add(j));
-                let xb = vld1q_f64(xp.add(j + 2));
-                d0a = vfmaq_f64(d0a, vld1q_f64(p0.add(j)), xa);
-                d0b = vfmaq_f64(d0b, vld1q_f64(p0.add(j + 2)), xb);
-                d1a = vfmaq_f64(d1a, vld1q_f64(p1.add(j)), xa);
-                d1b = vfmaq_f64(d1b, vld1q_f64(p1.add(j + 2)), xb);
-                d2a = vfmaq_f64(d2a, vld1q_f64(p2.add(j)), xa);
-                d2b = vfmaq_f64(d2b, vld1q_f64(p2.add(j + 2)), xb);
-                d3a = vfmaq_f64(d3a, vld1q_f64(p3.add(j)), xa);
-                d3b = vfmaq_f64(d3b, vld1q_f64(p3.add(j + 2)), xb);
-                j += 4;
-            }
-            while j + 2 <= len {
-                let xa = vld1q_f64(xp.add(j));
-                d0a = vfmaq_f64(d0a, vld1q_f64(p0.add(j)), xa);
-                d1a = vfmaq_f64(d1a, vld1q_f64(p1.add(j)), xa);
-                d2a = vfmaq_f64(d2a, vld1q_f64(p2.add(j)), xa);
-                d3a = vfmaq_f64(d3a, vld1q_f64(p3.add(j)), xa);
-                j += 2;
-            }
-            let mut s0 = vaddvq_f64(vaddq_f64(d0a, d0b));
-            let mut s1 = vaddvq_f64(vaddq_f64(d1a, d1b));
-            let mut s2 = vaddvq_f64(vaddq_f64(d2a, d2b));
-            let mut s3 = vaddvq_f64(vaddq_f64(d3a, d3b));
-            while j < len {
-                let xj = *xp.add(j);
-                s0 = (*p0.add(j)).mul_add(xj, s0);
-                s1 = (*p1.add(j)).mul_add(xj, s1);
-                s2 = (*p2.add(j)).mul_add(xj, s2);
-                s3 = (*p3.add(j)).mul_add(xj, s3);
-                j += 1;
-            }
-            [s0, s1, s2, s3]
+        let z = vdupq_n_f64(0.0);
+        let (mut d0a, mut d0b) = (z, z);
+        let (mut d1a, mut d1b) = (z, z);
+        let (mut d2a, mut d2b) = (z, z);
+        let (mut d3a, mut d3b) = (z, z);
+
+        let (cx, tx) = x.as_chunks::<4>();
+        let (c0, t0) = r0.as_chunks::<4>();
+        let (c1, t1) = r1.as_chunks::<4>();
+        let (c2, t2) = r2.as_chunks::<4>();
+        let (c3, t3) = r3.as_chunks::<4>();
+
+        for ((((xc, a0), a1), a2), a3) in cx.iter().zip(c0).zip(c1).zip(c2).zip(c3) {
+            let xa = load2_f64([xc[0], xc[1]]);
+            let xb = load2_f64([xc[2], xc[3]]);
+            d0a = vfmaq_f64(d0a, load2_f64([a0[0], a0[1]]), xa);
+            d0b = vfmaq_f64(d0b, load2_f64([a0[2], a0[3]]), xb);
+            d1a = vfmaq_f64(d1a, load2_f64([a1[0], a1[1]]), xa);
+            d1b = vfmaq_f64(d1b, load2_f64([a1[2], a1[3]]), xb);
+            d2a = vfmaq_f64(d2a, load2_f64([a2[0], a2[1]]), xa);
+            d2b = vfmaq_f64(d2b, load2_f64([a2[2], a2[3]]), xb);
+            d3a = vfmaq_f64(d3a, load2_f64([a3[0], a3[1]]), xa);
+            d3b = vfmaq_f64(d3b, load2_f64([a3[2], a3[3]]), xb);
         }
+
+        let mut s0 = vaddvq_f64(vaddq_f64(d0a, d0b));
+        let mut s1 = vaddvq_f64(vaddq_f64(d1a, d1b));
+        let mut s2 = vaddvq_f64(vaddq_f64(d2a, d2b));
+        let mut s3 = vaddvq_f64(vaddq_f64(d3a, d3b));
+
+        for ((((&xj, &a0), &a1), &a2), &a3) in tx.iter().zip(t0).zip(t1).zip(t2).zip(t3) {
+            s0 = a0.mul_add(xj, s0);
+            s1 = a1.mul_add(xj, s1);
+            s2 = a2.mul_add(xj, s2);
+            s3 = a3.mul_add(xj, s3);
+        }
+        [s0, s1, s2, s3]
     }
 }
 
@@ -1679,6 +1521,8 @@ mod avx2 {
         _mm256_loadu_pd, _mm256_loadu_ps, _mm256_mul_pd, _mm256_mul_ps, _mm256_set1_pd,
         _mm256_set1_ps, _mm256_setzero_pd, _mm256_setzero_ps, _mm256_storeu_pd, _mm256_storeu_ps,
     };
+
+    use crate::traits::assert_packed_len;
 
     #[target_feature(enable = "avx2,fma")]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
@@ -1695,7 +1539,8 @@ mod avx2 {
         nr_eff: usize,
     ) {
         assert!(mr_eff <= 6 && nr_eff <= 16);
-        assert!(a_packed.len() >= kc * 6 && b_packed.len() >= kc * 16);
+        assert_packed_len(a_packed.len(), kc, 6);
+        assert_packed_len(b_packed.len(), kc, 16);
         unsafe {
             let zero = _mm256_setzero_ps();
             let (mut c00, mut c01) = (zero, zero);
@@ -1801,7 +1646,8 @@ mod avx2 {
         nr_eff: usize,
     ) {
         assert!(mr_eff <= 6 && nr_eff <= 8);
-        assert!(a_packed.len() >= kc * 6 && b_packed.len() >= kc * 8);
+        assert_packed_len(a_packed.len(), kc, 6);
+        assert_packed_len(b_packed.len(), kc, 8);
         unsafe {
             let zero = _mm256_setzero_pd();
             let (mut c00, mut c01) = (zero, zero);
@@ -2004,28 +1850,14 @@ impl Ring for f32 {
 
     #[cfg(target_arch = "aarch64")]
     #[inline]
-    unsafe fn pack_a_panel_row_major(
-        kc: usize,
-        src: *const Self,
-        row_stride: usize,
-        dst: *mut Self,
-    ) {
-        unsafe {
-            neon::pack_a_8_row_major_f32(kc, src, row_stride, dst);
-        }
+    fn pack_a_panel(rows: &[&[Self]], kc: usize, dst: &mut [Self]) {
+        neon::pack_a_8_f32(rows, kc, dst);
     }
 
     #[cfg(target_arch = "aarch64")]
     #[inline]
-    unsafe fn pack_b_panel_col_major(
-        kc: usize,
-        src: *const Self,
-        col_stride: usize,
-        dst: *mut Self,
-    ) {
-        unsafe {
-            neon::pack_b_12_col_major_f32(kc, src, col_stride, dst);
-        }
+    fn pack_b_panel(cols: &[&[Self]], kc: usize, dst: &mut [Self]) {
+        neon::pack_b_12_f32(cols, kc, dst);
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -2035,14 +1867,8 @@ impl Ring for f32 {
             .checked_mul(8)
             .expect("pack_8_rows_to_strip size overflow");
         assert!(src.len() >= total && strip.len() >= cols);
-        unsafe {
-            neon::pack_a_8_row_major_f32(
-                cols,
-                src.as_ptr(),
-                cols,
-                strip.as_flattened_mut().as_mut_ptr(),
-            );
-        }
+        let rows: [&[f32]; 8] = std::array::from_fn(|r| &src[r * cols..(r + 1) * cols]);
+        neon::pack_a_8_f32(&rows, cols, strip[..cols].as_flattened_mut());
     }
 
     #[inline]
@@ -2092,7 +1918,8 @@ impl Ring for f32 {
                 }
             } else {
                 assert!(mr_eff <= 6 && nr_eff <= 16);
-                assert!(a_packed.len() >= kc * 6 && b_packed.len() >= kc * 16);
+                assert_packed_len(a_packed.len(), kc, 6);
+                assert_packed_len(b_packed.len(), kc, 16);
                 let mut acc = [[0.0f32; 16]; 6];
                 let (a_chunks, _) = a_packed[..kc * 6].as_chunks::<6>();
                 let (b_chunks, _) = b_packed[..kc * 16].as_chunks::<16>();
@@ -2220,49 +2047,6 @@ impl Ring for f64 {
         })
     }
 
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    unsafe fn pack_a_panel_row_major(
-        kc: usize,
-        src: *const Self,
-        row_stride: usize,
-        dst: *mut Self,
-    ) {
-        unsafe {
-            neon::pack_a_8_row_major_f64(kc, src, row_stride, dst);
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn unpack_8_rows_from_strip(strip: &[[Self; 8]], dst: &mut [Self], cols: usize) {
-        let total = cols
-            .checked_mul(8)
-            .expect("unpack_8_rows_from_strip size overflow");
-        assert!(strip.len() >= cols && dst.len() >= total);
-        unsafe {
-            neon::unpack_8_row_major_f64(
-                cols,
-                strip.as_flattened().as_ptr(),
-                dst.as_mut_ptr(),
-                cols,
-            );
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    unsafe fn pack_b_panel_col_major(
-        kc: usize,
-        src: *const Self,
-        col_stride: usize,
-        dst: *mut Self,
-    ) {
-        unsafe {
-            neon::pack_b_6_col_major_f64(kc, src, col_stride, dst);
-        }
-    }
-
     #[inline]
     unsafe fn gemm_microkernel_ptr(
         kc: usize,
@@ -2310,7 +2094,8 @@ impl Ring for f64 {
                 }
             } else {
                 assert!(mr_eff <= 6 && nr_eff <= 8);
-                assert!(a_packed.len() >= kc * 6 && b_packed.len() >= kc * 8);
+                assert_packed_len(a_packed.len(), kc, 6);
+                assert_packed_len(b_packed.len(), kc, 8);
                 let mut acc = [[0.0f64; 8]; 6];
                 let (a_chunks, _) = a_packed[..kc * 6].as_chunks::<6>();
                 let (b_chunks, _) = b_packed[..kc * 8].as_chunks::<8>();
@@ -2386,7 +2171,8 @@ impl Ring for f64 {
         y: &mut [Self],
         vr: [Self; 4],
     ) -> [Self; 4] {
-        neon::symv_lower_4rows_f64(r0, r1, r2, r3, v, y, vr)
+        // SAFETY: NEON is mandatory on `aarch64`.
+        unsafe { neon::symv_lower_4rows_f64(r0, r1, r2, r3, v, y, vr) }
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -2398,7 +2184,8 @@ impl Ring for f64 {
         r3: &[Self],
         x: &[Self],
     ) -> [Self; 4] {
-        neon::dot4_f64(r0, r1, r2, r3, x)
+        // SAFETY: NEON is mandatory on `aarch64`.
+        unsafe { neon::dot4_f64(r0, r1, r2, r3, x) }
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -2549,28 +2336,14 @@ impl Ring for i32 {
 
     #[cfg(target_arch = "aarch64")]
     #[inline]
-    unsafe fn pack_a_panel_row_major(
-        kc: usize,
-        src: *const Self,
-        row_stride: usize,
-        dst: *mut Self,
-    ) {
-        unsafe {
-            neon::pack_a_8_row_major_i32(kc, src, row_stride, dst);
-        }
+    fn pack_a_panel(rows: &[&[Self]], kc: usize, dst: &mut [Self]) {
+        neon::pack_a_8_i32(rows, kc, dst);
     }
 
     #[cfg(target_arch = "aarch64")]
     #[inline]
-    unsafe fn pack_b_panel_col_major(
-        kc: usize,
-        src: *const Self,
-        col_stride: usize,
-        dst: *mut Self,
-    ) {
-        unsafe {
-            neon::pack_b_12_col_major_i32(kc, src, col_stride, dst);
-        }
+    fn pack_b_panel(cols: &[&[Self]], kc: usize, dst: &mut [Self]) {
+        neon::pack_b_12_i32(cols, kc, dst);
     }
 
     #[inline]

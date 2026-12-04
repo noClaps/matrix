@@ -115,12 +115,62 @@ pub fn kronecker_views<T: Ring>(lhs: MatrixView<'_, T>, rhs: MatrixView<'_, T>) 
             fill_lhs_rows(i_start, i_end, writer);
         })
     } else {
-        pool.parallel_init_vec_capped(1, total, total, |_, writer| {
-            fill_lhs_rows(0, lhs_rows, writer);
-        })
+        kronecker_serial(lhs, rhs, total)
     };
 
     Matrix::from_vec_unchecked(out_rows, out_cols, out)
+}
+
+fn kronecker_serial<T: Ring>(
+    lhs: MatrixView<'_, T>,
+    rhs: MatrixView<'_, T>,
+    total: usize,
+) -> Vec<T> {
+    let (lhs_rows, lhs_cols) = lhs.shape();
+    let (rhs_rows, rhs_cols) = rhs.shape();
+    let mut out = Vec::with_capacity(total);
+    if rhs.col_stride() == 1 && lhs.col_stride() == 1 {
+        let rhs_data = rhs.data_from_offset();
+        let rhs_rs = rhs.row_stride();
+        let lhs_data = lhs.data_from_offset();
+        let lhs_rs = lhs.row_stride();
+        for i in 0..lhs_rows {
+            let a_row = &lhs_data[i * lhs_rs..i * lhs_rs + lhs_cols];
+            for r in 0..rhs_rows {
+                let b_row = &rhs_data[r * rhs_rs..r * rhs_rs + rhs_cols];
+                for &a_ij in a_row {
+                    out.extend(b_row.iter().map(|&bv| a_ij * bv));
+                }
+            }
+        }
+    } else if rhs.col_stride() == 1 {
+        let rhs_data = rhs.data_from_offset();
+        let rhs_rs = rhs.row_stride();
+        let lhs_data = lhs.data_from_offset();
+        let lhs_rs = lhs.row_stride();
+        let lhs_cs = lhs.col_stride();
+        for i in 0..lhs_rows {
+            for r in 0..rhs_rows {
+                let b_row = &rhs_data[r * rhs_rs..r * rhs_rs + rhs_cols];
+                for j in 0..lhs_cols {
+                    let a_ij = lhs_data[i * lhs_rs + j * lhs_cs];
+                    out.extend(b_row.iter().map(|&bv| a_ij * bv));
+                }
+            }
+        }
+    } else {
+        for i in 0..lhs_rows {
+            for r in 0..rhs_rows {
+                for j in 0..lhs_cols {
+                    let a_ij = lhs[(i, j)];
+                    for s in 0..rhs_cols {
+                        out.push(a_ij * rhs[(r, s)]);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Computes the 2D broadcast output shape for two shapes, following `NumPy` broadcasting rules.

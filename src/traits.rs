@@ -116,31 +116,16 @@ pub trait Ring:
         f(&mut b_buf)
     }
 
-    /// Packs a full `GEMM_MR × kc` row-major (`col_stride == 1`) panel of `A` into
-    /// contiguous `kc` columns of height `GEMM_MR`.
+    /// Packs a full `GEMM_MR × kc` panel of `A`, given as `GEMM_MR` row slices (each of
+    /// length `>= kc`), into `kc` contiguous columns of height `GEMM_MR`:
+    /// `dst[p * GEMM_MR + r] = rows[r][p]`.
     ///
-    /// # Safety
-    /// Caller must ensure `src` is valid for reads up to `(GEMM_MR - 1) * row_stride + kc`
-    /// elements and `dst` is valid for writes of `kc * GEMM_MR` elements.
+    /// # Panics
+    /// Panics if any row is shorter than `kc` or `dst` is shorter than `kc * rows.len()`.
     #[doc(hidden)]
     #[inline]
-    unsafe fn pack_a_panel_row_major(
-        kc: usize,
-        src: *const Self,
-        row_stride: usize,
-        dst: *mut Self,
-    ) {
-        let mr = Self::GEMM_MR;
-        let mut d = dst;
-        for p in 0..kc {
-            let col_ptr = unsafe { src.add(p) };
-            for r in 0..mr {
-                unsafe {
-                    *d.add(r) = *col_ptr.add(r * row_stride);
-                }
-            }
-            d = unsafe { d.add(mr) };
-        }
+    fn pack_a_panel(rows: &[&[Self]], kc: usize, dst: &mut [Self]) {
+        pack_rows_transposed(rows, kc, dst);
     }
 
     /// Packs 8 contiguous row-major rows (`src` of length `>= 8 * cols`) into transposed
@@ -197,39 +182,58 @@ pub trait Ring:
             .checked_mul(8)
             .expect("unpack_8_rows_from_strip size overflow");
         assert!(strip.len() >= cols && dst.len() >= total);
-        for lane in 0..8 {
-            let row = &mut dst[lane * cols..(lane + 1) * cols];
-            for (c, cell) in row.iter_mut().enumerate() {
-                *cell = strip[c][lane];
-            }
+        let (r0, rest) = dst[..total].split_at_mut(cols);
+        let (r1, rest) = rest.split_at_mut(cols);
+        let (r2, rest) = rest.split_at_mut(cols);
+        let (r3, rest) = rest.split_at_mut(cols);
+        let (r4, rest) = rest.split_at_mut(cols);
+        let (r5, rest) = rest.split_at_mut(cols);
+        let (r6, r7) = rest.split_at_mut(cols);
+        // Two columns per step: LLVM lowers the 2×8 transpose into paired loads/stores.
+        let (s2, srem) = strip[..cols].as_chunks::<2>();
+        let n = s2.len();
+        let c0 = &mut r0.as_chunks_mut::<2>().0[..n];
+        let c1 = &mut r1.as_chunks_mut::<2>().0[..n];
+        let c2 = &mut r2.as_chunks_mut::<2>().0[..n];
+        let c3 = &mut r3.as_chunks_mut::<2>().0[..n];
+        let c4 = &mut r4.as_chunks_mut::<2>().0[..n];
+        let c5 = &mut r5.as_chunks_mut::<2>().0[..n];
+        let c6 = &mut r6.as_chunks_mut::<2>().0[..n];
+        let c7 = &mut r7.as_chunks_mut::<2>().0[..n];
+        for i in 0..n {
+            let [a, b] = s2[i];
+            c0[i] = [a[0], b[0]];
+            c1[i] = [a[1], b[1]];
+            c2[i] = [a[2], b[2]];
+            c3[i] = [a[3], b[3]];
+            c4[i] = [a[4], b[4]];
+            c5[i] = [a[5], b[5]];
+            c6[i] = [a[6], b[6]];
+            c7[i] = [a[7], b[7]];
+        }
+        if let Some(last) = srem.first() {
+            let col = n * 2;
+            r0[col] = last[0];
+            r1[col] = last[1];
+            r2[col] = last[2];
+            r3[col] = last[3];
+            r4[col] = last[4];
+            r5[col] = last[5];
+            r6[col] = last[6];
+            r7[col] = last[7];
         }
     }
 
-    /// Packs a full `kc × GEMM_NR` column-major (`row_stride == 1`) panel of `B` into
-    /// contiguous `kc` rows of width `GEMM_NR`.
+    /// Packs a full `kc × GEMM_NR` panel of `B`, given as `GEMM_NR` column slices (each of
+    /// length `>= kc`), into `kc` contiguous rows of width `GEMM_NR`:
+    /// `dst[p * GEMM_NR + c] = cols[c][p]`.
     ///
-    /// # Safety
-    /// Caller must ensure `src` is valid for reads up to `(GEMM_NR - 1) * col_stride + kc`
-    /// elements and `dst` is valid for writes of `kc * GEMM_NR` elements.
+    /// # Panics
+    /// Panics if any column is shorter than `kc` or `dst` is shorter than `kc * cols.len()`.
     #[doc(hidden)]
     #[inline]
-    unsafe fn pack_b_panel_col_major(
-        kc: usize,
-        src: *const Self,
-        col_stride: usize,
-        dst: *mut Self,
-    ) {
-        let nr = Self::GEMM_NR;
-        let mut d = dst;
-        for p in 0..kc {
-            let row_ptr = unsafe { src.add(p) };
-            for c in 0..nr {
-                unsafe {
-                    *d.add(c) = *row_ptr.add(c * col_stride);
-                }
-            }
-            d = unsafe { d.add(nr) };
-        }
+    fn pack_b_panel(cols: &[&[Self]], kc: usize, dst: &mut [Self]) {
+        pack_rows_transposed(cols, kc, dst);
     }
 
     /// Micro-kernel computing `C[0..mr_eff, 0..nr_eff] = beta * C + alpha * A_pack * B_pack`.
@@ -302,8 +306,8 @@ pub trait Ring:
         let mr = Self::GEMM_MR;
         let nr = Self::GEMM_NR;
         assert!(mr_eff <= mr && nr_eff <= nr);
-        assert!(a_packed.len() >= kc * mr);
-        assert!(b_packed.len() >= kc * nr);
+        assert_packed_len(a_packed.len(), kc, mr);
+        assert_packed_len(b_packed.len(), kc, nr);
 
         let mut acc = [[Self::zero(); 4]; 4];
         for p in 0..kc {
@@ -442,30 +446,67 @@ pub trait Ring:
         vr: [Self; 4],
     ) -> [Self; 4] {
         let len = v.len();
-        debug_assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
-        debug_assert_eq!(y.len(), len);
-        let mut d0 = Self::zero();
-        let mut d1 = Self::zero();
-        let mut d2 = Self::zero();
-        let mut d3 = Self::zero();
-        for j in 0..len {
-            let a0 = r0[j];
-            let a1 = r1[j];
-            let a2 = r2[j];
-            let a3 = r3[j];
-            let vj = v[j];
-            d0 = a0.mul_add(vj, d0);
-            d1 = a1.mul_add(vj, d1);
-            d2 = a2.mul_add(vj, d2);
-            d3 = a3.mul_add(vj, d3);
-            let mut yj = y[j];
-            yj = vr[0].mul_add(a0, yj);
-            yj = vr[1].mul_add(a1, yj);
-            yj = vr[2].mul_add(a2, yj);
-            yj = vr[3].mul_add(a3, yj);
-            y[j] = yj;
+        assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
+        assert_eq!(y.len(), len);
+        let mut d0 = [Self::zero(); 8];
+        let mut d1 = [Self::zero(); 8];
+        let mut d2 = [Self::zero(); 8];
+        let mut d3 = [Self::zero(); 8];
+        let (cv, tv) = v.as_chunks::<8>();
+        let (cy, ty) = y.as_chunks_mut::<8>();
+        let (c0, t0) = r0.as_chunks::<8>();
+        let (c1, t1) = r1.as_chunks::<8>();
+        let (c2, t2) = r2.as_chunks::<8>();
+        let (c3, t3) = r3.as_chunks::<8>();
+        for (((((vc, yc), a0), a1), a2), a3) in
+            cv.iter().zip(cy).zip(c0).zip(c1).zip(c2).zip(c3)
+        {
+            let mut yv = *yc;
+            for k in 0..8 {
+                d0[k] = a0[k].mul_add(vc[k], d0[k]);
+            }
+            for k in 0..8 {
+                yv[k] = vr[0].mul_add(a0[k], yv[k]);
+            }
+            for k in 0..8 {
+                d1[k] = a1[k].mul_add(vc[k], d1[k]);
+            }
+            for k in 0..8 {
+                yv[k] = vr[1].mul_add(a1[k], yv[k]);
+            }
+            for k in 0..8 {
+                d2[k] = a2[k].mul_add(vc[k], d2[k]);
+            }
+            for k in 0..8 {
+                yv[k] = vr[2].mul_add(a2[k], yv[k]);
+            }
+            for k in 0..8 {
+                d3[k] = a3[k].mul_add(vc[k], d3[k]);
+            }
+            for k in 0..8 {
+                yv[k] = vr[3].mul_add(a3[k], yv[k]);
+            }
+            *yc = yv;
         }
-        [d0, d1, d2, d3]
+        let mut s0 = ((d0[0] + d0[2]) + (d0[4] + d0[6])) + ((d0[1] + d0[3]) + (d0[5] + d0[7]));
+        let mut s1 = ((d1[0] + d1[2]) + (d1[4] + d1[6])) + ((d1[1] + d1[3]) + (d1[5] + d1[7]));
+        let mut s2 = ((d2[0] + d2[2]) + (d2[4] + d2[6])) + ((d2[1] + d2[3]) + (d2[5] + d2[7]));
+        let mut s3 = ((d3[0] + d3[2]) + (d3[4] + d3[6])) + ((d3[1] + d3[3]) + (d3[5] + d3[7]));
+        for (((((&vj, yj), &a0), &a1), &a2), &a3) in
+            tv.iter().zip(ty).zip(t0).zip(t1).zip(t2).zip(t3)
+        {
+            s0 = a0.mul_add(vj, s0);
+            s1 = a1.mul_add(vj, s1);
+            s2 = a2.mul_add(vj, s2);
+            s3 = a3.mul_add(vj, s3);
+            let mut yv = *yj;
+            yv = vr[0].mul_add(a0, yv);
+            yv = vr[1].mul_add(a1, yv);
+            yv = vr[2].mul_add(a2, yv);
+            yv = vr[3].mul_add(a3, yv);
+            *yj = yv;
+        }
+        [s0, s1, s2, s3]
     }
 
     /// Computes 4 dot products `[dot(r0, x), dot(r1, x), dot(r2, x), dot(r3, x)]` in one pass over `x`.
@@ -477,12 +518,42 @@ pub trait Ring:
         r3: &[Self],
         x: &[Self],
     ) -> [Self; 4] {
-        [
-            Self::dot_contiguous(r0, x),
-            Self::dot_contiguous(r1, x),
-            Self::dot_contiguous(r2, x),
-            Self::dot_contiguous(r3, x),
-        ]
+        let len = x.len();
+        assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
+        let mut d0 = [Self::zero(); 8];
+        let mut d1 = [Self::zero(); 8];
+        let mut d2 = [Self::zero(); 8];
+        let mut d3 = [Self::zero(); 8];
+        let (cx, tx) = x.as_chunks::<8>();
+        let (c0, t0) = r0.as_chunks::<8>();
+        let (c1, t1) = r1.as_chunks::<8>();
+        let (c2, t2) = r2.as_chunks::<8>();
+        let (c3, t3) = r3.as_chunks::<8>();
+        for ((((xc, a0), a1), a2), a3) in cx.iter().zip(c0).zip(c1).zip(c2).zip(c3) {
+            for k in 0..8 {
+                d0[k] = a0[k].mul_add(xc[k], d0[k]);
+            }
+            for k in 0..8 {
+                d1[k] = a1[k].mul_add(xc[k], d1[k]);
+            }
+            for k in 0..8 {
+                d2[k] = a2[k].mul_add(xc[k], d2[k]);
+            }
+            for k in 0..8 {
+                d3[k] = a3[k].mul_add(xc[k], d3[k]);
+            }
+        }
+        let mut s0 = ((d0[0] + d0[2]) + (d0[4] + d0[6])) + ((d0[1] + d0[3]) + (d0[5] + d0[7]));
+        let mut s1 = ((d1[0] + d1[2]) + (d1[4] + d1[6])) + ((d1[1] + d1[3]) + (d1[5] + d1[7]));
+        let mut s2 = ((d2[0] + d2[2]) + (d2[4] + d2[6])) + ((d2[1] + d2[3]) + (d2[5] + d2[7]));
+        let mut s3 = ((d3[0] + d3[2]) + (d3[4] + d3[6])) + ((d3[1] + d3[3]) + (d3[5] + d3[7]));
+        for ((((&xj, &a0), &a1), &a2), &a3) in tx.iter().zip(t0).zip(t1).zip(t2).zip(t3) {
+            s0 = a0.mul_add(xj, s0);
+            s1 = a1.mul_add(xj, s1);
+            s2 = a2.mul_add(xj, s2);
+            s3 = a3.mul_add(xj, s3);
+        }
+        [s0, s1, s2, s3]
     }
 
     /// Fused 4-row AXPY: `y[j] += a[0]*r0[j] + a[1]*r1[j] + a[2]*r2[j] + a[3]*r3[j]` in one pass over `y`.
@@ -688,8 +759,8 @@ pub trait Ring:
         let mr = Self::COMPLEX_GEMM_MR;
         let nr = Self::COMPLEX_GEMM_NR;
         assert!(mr_eff <= mr && nr_eff <= nr);
-        assert!(a_packed.len() >= kc * mr);
-        assert!(b_packed.len() >= kc * nr);
+        assert_packed_len(a_packed.len(), kc, mr);
+        assert_packed_len(b_packed.len(), kc, nr);
 
         let mut acc = [[Complex::new(Self::zero(), Self::zero()); 4]; 4];
         for p in 0..kc {
@@ -715,6 +786,69 @@ pub trait Ring:
                     }
                 }
             }
+        }
+    }
+}
+
+/// Asserts that a packed GEMM panel of `len` elements holds at least `kc * width`
+/// elements, rejecting `kc * width` overflow (which would otherwise wrap to a small
+/// value in release builds and let micro-kernels read out of bounds).
+#[inline]
+#[track_caller]
+pub(crate) fn assert_packed_len(len: usize, kc: usize, width: usize) {
+    assert!(
+        kc.checked_mul(width).is_some_and(|need| len >= need),
+        "packed GEMM panel too short for kc = {kc}, width = {width}"
+    );
+}
+
+/// Transposes `rows.len()` source slices (each `>= kc` long) into `dst` as `kc`
+/// consecutive groups: `dst[p * rows.len() + r] = rows[r][p]`.
+///
+/// Common panel widths are dispatched to a const-generic 2-column kernel that LLVM
+/// lowers to paired loads/stores with no bounds checks in the loop.
+#[inline]
+pub(crate) fn pack_rows_transposed<T: Copy>(rows: &[&[T]], kc: usize, dst: &mut [T]) {
+    match rows.len() {
+        0 => {}
+        4 => pack_rows_transposed_n::<T, 4>(rows, kc, dst),
+        6 => pack_rows_transposed_n::<T, 6>(rows, kc, dst),
+        8 => pack_rows_transposed_n::<T, 8>(rows, kc, dst),
+        12 => pack_rows_transposed_n::<T, 12>(rows, kc, dst),
+        16 => pack_rows_transposed_n::<T, 16>(rows, kc, dst),
+        n => {
+            let total = kc.checked_mul(n).expect("pack size overflow");
+            assert!(dst.len() >= total, "pack destination too short");
+            let rows: Vec<&[T]> = rows.iter().map(|r| &r[..kc]).collect();
+            for (p, out) in dst[..total].chunks_exact_mut(n).enumerate() {
+                for (o, row) in out.iter_mut().zip(&rows) {
+                    *o = row[p];
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn pack_rows_transposed_n<T: Copy, const N: usize>(rows: &[&[T]], kc: usize, dst: &mut [T]) {
+    assert_eq!(rows.len(), N);
+    let total = kc.checked_mul(N).expect("pack size overflow");
+    assert!(dst.len() >= total, "pack destination too short");
+    let rows: [&[T]; N] = std::array::from_fn(|r| &rows[r][..kc]);
+    let n_pairs = kc / 2;
+    let pairs: [&[[T; 2]]; N] = std::array::from_fn(|r| &rows[r].as_chunks::<2>().0[..n_pairs]);
+    let (body, tail) = dst[..total].split_at_mut(n_pairs * 2 * N);
+    for (i, out) in body.chunks_exact_mut(2 * N).enumerate() {
+        let (lo, hi) = out.split_at_mut(N);
+        for r in 0..N {
+            let [x0, x1] = pairs[r][i];
+            lo[r] = x0;
+            hi[r] = x1;
+        }
+    }
+    if kc % 2 == 1 {
+        for (o, row) in tail.iter_mut().zip(&rows) {
+            *o = row[kc - 1];
         }
     }
 }
