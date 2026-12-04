@@ -8,7 +8,7 @@
 //! `#[target_feature(enable = "neon")]` value intrinsics over slice chunks.
 
 use crate::complex::Complex;
-use crate::traits::{Ring, assert_packed_len};
+use crate::traits::{MicroTileMut, Ring, assert_packed_len};
 
 /// 16-accumulator safe `f32` dot product (matches 4 × 4-lane SIMD FMA throughput).
 #[inline]
@@ -38,19 +38,16 @@ fn dot_f32_safe_16(a: &[f32], b: &[f32]) -> f32 {
 
 #[allow(dead_code)]
 #[inline]
-#[allow(clippy::too_many_arguments)]
-unsafe fn micro_f32_scalar_8x12(
+fn micro_f32_scalar_8x12(
     kc: usize,
     alpha: f32,
     a_packed: &[f32],
     b_packed: &[f32],
     beta: f32,
-    cp: *mut f32,
-    c_row_stride: usize,
-    c_col_stride: usize,
-    mr_eff: usize,
-    nr_eff: usize,
+    mut c: MicroTileMut<'_, f32>,
 ) {
+    let mr_eff = c.rows();
+    let nr_eff = c.cols();
     assert!(mr_eff <= 8 && nr_eff <= 12);
     assert_packed_len(a_packed.len(), kc, 8);
     assert_packed_len(b_packed.len(), kc, 12);
@@ -66,36 +63,30 @@ unsafe fn micro_f32_scalar_8x12(
     }
     let beta_zero = beta.is_zero();
     for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
-        let row_off = r * c_row_stride;
         for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
             let prod = alpha * acc_cell;
-            unsafe {
-                let cell = cp.add(row_off + col * c_col_stride);
-                *cell = if beta_zero {
-                    prod
-                } else {
-                    beta.mul_add(*cell, prod)
-                };
-            }
+            let cell = c.get_mut(r, col);
+            *cell = if beta_zero {
+                prod
+            } else {
+                beta.mul_add(*cell, prod)
+            };
         }
     }
 }
 
 #[allow(dead_code)]
 #[inline]
-#[allow(clippy::too_many_arguments)]
-unsafe fn micro_f64_scalar_8x6(
+fn micro_f64_scalar_8x6(
     kc: usize,
     alpha: f64,
     a_packed: &[f64],
     b_packed: &[f64],
     beta: f64,
-    cp: *mut f64,
-    c_row_stride: usize,
-    c_col_stride: usize,
-    mr_eff: usize,
-    nr_eff: usize,
+    mut c: MicroTileMut<'_, f64>,
 ) {
+    let mr_eff = c.rows();
+    let nr_eff = c.cols();
     assert!(mr_eff <= 8 && nr_eff <= 6);
     assert_packed_len(a_packed.len(), kc, 8);
     assert_packed_len(b_packed.len(), kc, 6);
@@ -111,36 +102,30 @@ unsafe fn micro_f64_scalar_8x6(
     }
     let beta_zero = beta.is_zero();
     for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
-        let row_off = r * c_row_stride;
         for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
             let prod = alpha * acc_cell;
-            unsafe {
-                let cell = cp.add(row_off + col * c_col_stride);
-                *cell = if beta_zero {
-                    prod
-                } else {
-                    beta.mul_add(*cell, prod)
-                };
-            }
+            let cell = c.get_mut(r, col);
+            *cell = if beta_zero {
+                prod
+            } else {
+                beta.mul_add(*cell, prod)
+            };
         }
     }
 }
 
 #[allow(dead_code)]
 #[inline]
-#[allow(clippy::too_many_arguments)]
-unsafe fn micro_i32_scalar_8x8(
+fn micro_i32_scalar_8x8(
     kc: usize,
     alpha: i32,
     a_packed: &[i32],
     b_packed: &[i32],
     beta: i32,
-    cp: *mut i32,
-    c_row_stride: usize,
-    c_col_stride: usize,
-    mr_eff: usize,
-    nr_eff: usize,
+    mut c: MicroTileMut<'_, i32>,
 ) {
+    let mr_eff = c.rows();
+    let nr_eff = c.cols();
     assert!(mr_eff <= 8 && nr_eff <= 8);
     assert_packed_len(a_packed.len(), kc, 8);
     assert_packed_len(b_packed.len(), kc, 8);
@@ -155,17 +140,14 @@ unsafe fn micro_i32_scalar_8x8(
         }
     }
     for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
-        let row_off = r * c_row_stride;
         for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
             let prod = alpha.wrapping_mul(acc_cell);
-            unsafe {
-                let cell = cp.add(row_off + col * c_col_stride);
-                *cell = if beta == 0 {
-                    prod
-                } else {
-                    beta.wrapping_mul(*cell).wrapping_add(prod)
-                };
-            }
+            let cell = c.get_mut(r, col);
+            *cell = if beta == 0 {
+                prod
+            } else {
+                beta.wrapping_mul(*cell).wrapping_add(prod)
+            };
         }
     }
 }
@@ -1848,29 +1830,27 @@ impl Ring for f32 {
     }
 
     #[inline]
-    unsafe fn gemm_microkernel_ptr(
+    fn gemm_microkernel_tile(
         kc: usize,
         alpha: Self,
         a_packed: &[Self],
         b_packed: &[Self],
         beta: Self,
-        c: *mut Self,
-        c_row_stride: usize,
-        c_col_stride: usize,
-        mr_eff: usize,
-        nr_eff: usize,
+        mut c: MicroTileMut<'_, Self>,
     ) {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
         unsafe {
+            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
             neon::micro_f32_8x12(
                 kc,
                 alpha,
                 a_packed,
                 b_packed,
                 beta,
-                c,
-                c_row_stride,
-                c_col_stride,
+                c.as_mut_ptr(),
+                rs,
+                cs,
                 mr_eff,
                 nr_eff,
             );
@@ -1878,21 +1858,26 @@ impl Ring for f32 {
         #[cfg(target_arch = "x86_64")]
         {
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                // SAFETY: AVX2+FMA verified above and `MicroTileMut` guarantees in-bounds access.
                 unsafe {
+                    let (rs, cs, mr_eff, nr_eff) =
+                        (c.row_stride(), c.col_stride(), c.rows(), c.cols());
                     avx2::micro_f32_6x16(
                         kc,
                         alpha,
                         a_packed,
                         b_packed,
                         beta,
-                        c,
-                        c_row_stride,
-                        c_col_stride,
+                        c.as_mut_ptr(),
+                        rs,
+                        cs,
                         mr_eff,
                         nr_eff,
                     );
                 }
             } else {
+                let mr_eff = c.rows();
+                let nr_eff = c.cols();
                 assert!(mr_eff <= 6 && nr_eff <= 16);
                 assert_packed_len(a_packed.len(), kc, 6);
                 assert_packed_len(b_packed.len(), kc, 16);
@@ -1909,14 +1894,12 @@ impl Ring for f32 {
                 for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
                     for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
                         let prod = alpha * acc_cell;
-                        unsafe {
-                            let cell = c.add(r * c_row_stride + col * c_col_stride);
-                            *cell = if beta.is_zero() {
-                                prod
-                            } else {
-                                beta.mul_add(*cell, prod)
-                            };
-                        }
+                        let cell = c.get_mut(r, col);
+                        *cell = if beta.is_zero() {
+                            prod
+                        } else {
+                            beta.mul_add(*cell, prod)
+                        };
                     }
                 }
             }
@@ -1925,20 +1908,7 @@ impl Ring for f32 {
             all(target_arch = "aarch64", target_feature = "neon"),
             target_arch = "x86_64"
         )))]
-        unsafe {
-            micro_f32_scalar_8x12(
-                kc,
-                alpha,
-                a_packed,
-                b_packed,
-                beta,
-                c,
-                c_row_stride,
-                c_col_stride,
-                mr_eff,
-                nr_eff,
-            );
-        }
+        micro_f32_scalar_8x12(kc, alpha, a_packed, b_packed, beta, c);
     }
 
     #[inline]
@@ -2027,29 +1997,27 @@ impl Ring for f64 {
     }
 
     #[inline]
-    unsafe fn gemm_microkernel_ptr(
+    fn gemm_microkernel_tile(
         kc: usize,
         alpha: Self,
         a_packed: &[Self],
         b_packed: &[Self],
         beta: Self,
-        c: *mut Self,
-        c_row_stride: usize,
-        c_col_stride: usize,
-        mr_eff: usize,
-        nr_eff: usize,
+        mut c: MicroTileMut<'_, Self>,
     ) {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
         unsafe {
+            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
             neon::micro_f64_8x6(
                 kc,
                 alpha,
                 a_packed,
                 b_packed,
                 beta,
-                c,
-                c_row_stride,
-                c_col_stride,
+                c.as_mut_ptr(),
+                rs,
+                cs,
                 mr_eff,
                 nr_eff,
             );
@@ -2057,21 +2025,26 @@ impl Ring for f64 {
         #[cfg(target_arch = "x86_64")]
         {
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                // SAFETY: AVX2+FMA verified above and `MicroTileMut` guarantees in-bounds access.
                 unsafe {
+                    let (rs, cs, mr_eff, nr_eff) =
+                        (c.row_stride(), c.col_stride(), c.rows(), c.cols());
                     avx2::micro_f64_6x8(
                         kc,
                         alpha,
                         a_packed,
                         b_packed,
                         beta,
-                        c,
-                        c_row_stride,
-                        c_col_stride,
+                        c.as_mut_ptr(),
+                        rs,
+                        cs,
                         mr_eff,
                         nr_eff,
                     );
                 }
             } else {
+                let mr_eff = c.rows();
+                let nr_eff = c.cols();
                 assert!(mr_eff <= 6 && nr_eff <= 8);
                 assert_packed_len(a_packed.len(), kc, 6);
                 assert_packed_len(b_packed.len(), kc, 8);
@@ -2088,14 +2061,12 @@ impl Ring for f64 {
                 for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
                     for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
                         let prod = alpha * acc_cell;
-                        unsafe {
-                            let cell = c.add(r * c_row_stride + col * c_col_stride);
-                            *cell = if beta.is_zero() {
-                                prod
-                            } else {
-                                beta.mul_add(*cell, prod)
-                            };
-                        }
+                        let cell = c.get_mut(r, col);
+                        *cell = if beta.is_zero() {
+                            prod
+                        } else {
+                            beta.mul_add(*cell, prod)
+                        };
                     }
                 }
             }
@@ -2104,20 +2075,7 @@ impl Ring for f64 {
             all(target_arch = "aarch64", target_feature = "neon"),
             target_arch = "x86_64"
         )))]
-        unsafe {
-            micro_f64_scalar_8x6(
-                kc,
-                alpha,
-                a_packed,
-                b_packed,
-                beta,
-                c,
-                c_row_stride,
-                c_col_stride,
-                mr_eff,
-                nr_eff,
-            );
-        }
+        micro_f64_scalar_8x6(kc, alpha, a_packed, b_packed, beta, c);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -2219,28 +2177,26 @@ impl Ring for f64 {
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline]
-    unsafe fn complex_gemm_microkernel_ptr(
+    fn complex_gemm_microkernel_tile(
         kc: usize,
         alpha: Complex<Self>,
         a_packed: &[Complex<Self>],
         b_packed: &[Complex<Self>],
         beta: Complex<Self>,
-        c: *mut Complex<Self>,
-        c_row_stride: usize,
-        c_col_stride: usize,
-        mr_eff: usize,
-        nr_eff: usize,
+        mut c: MicroTileMut<'_, Complex<Self>>,
     ) {
+        // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
         unsafe {
+            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
             neon::micro_c64_4x6(
                 kc,
                 alpha,
                 a_packed,
                 b_packed,
                 beta,
-                c,
-                c_row_stride,
-                c_col_stride,
+                c.as_mut_ptr(),
+                rs,
+                cs,
                 mr_eff,
                 nr_eff,
             );
@@ -2329,48 +2285,37 @@ impl Ring for i32 {
     }
 
     #[inline]
-    unsafe fn gemm_microkernel_ptr(
+    fn gemm_microkernel_tile(
         kc: usize,
         alpha: Self,
         a_packed: &[Self],
         b_packed: &[Self],
         beta: Self,
-        c: *mut Self,
-        c_row_stride: usize,
-        c_col_stride: usize,
-        mr_eff: usize,
-        nr_eff: usize,
+        #[cfg_attr(
+            not(all(target_arch = "aarch64", target_feature = "neon")),
+            allow(unused_mut)
+        )]
+        mut c: MicroTileMut<'_, Self>,
     ) {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
         unsafe {
+            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
             neon::micro_i32_8x12(
                 kc,
                 alpha,
                 a_packed,
                 b_packed,
                 beta,
-                c,
-                c_row_stride,
-                c_col_stride,
+                c.as_mut_ptr(),
+                rs,
+                cs,
                 mr_eff,
                 nr_eff,
             );
         }
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-        unsafe {
-            micro_i32_scalar_8x8(
-                kc,
-                alpha,
-                a_packed,
-                b_packed,
-                beta,
-                c,
-                c_row_stride,
-                c_col_stride,
-                mr_eff,
-                nr_eff,
-            );
-        }
+        micro_i32_scalar_8x8(kc, alpha, a_packed, b_packed, beta, c);
     }
 }
 

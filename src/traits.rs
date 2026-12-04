@@ -42,6 +42,8 @@ use std::fmt::Debug;
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 use crate::complex::Complex;
+#[doc(hidden)]
+pub use crate::submat::MicroTileMut;
 
 /// Base trait for any element stored in a [`crate::Matrix`] or [`crate::SMatrix`].
 pub trait Scalar: Copy + Clone + Default + PartialEq + Debug + Send + Sync {}
@@ -256,55 +258,26 @@ pub trait Ring:
         mr_eff: usize,
         nr_eff: usize,
     ) {
-        if mr_eff > 0 && nr_eff > 0 {
-            let max_idx = (mr_eff - 1)
-                .checked_mul(c_row_stride)
-                .and_then(|r| r.checked_add((nr_eff - 1).checked_mul(c_col_stride)?))
-                .expect("gemm_microkernel stride overflow");
-            assert!(max_idx < c.len(), "gemm_microkernel output out of bounds");
-        }
-        // SAFETY: Upfront assertion verifies every `(i, j)` in `0..mr_eff × 0..nr_eff`
-        // lies within `c`, which is exclusively borrowed.
-        unsafe {
-            Self::gemm_microkernel_ptr(
-                kc,
-                alpha,
-                a_packed,
-                b_packed,
-                beta,
-                c.as_mut_ptr(),
-                c_row_stride,
-                c_col_stride,
-                mr_eff,
-                nr_eff,
-            );
-        }
+        let tile = MicroTileMut::from_strided_slice(c, mr_eff, nr_eff, c_row_stride, c_col_stride);
+        Self::gemm_microkernel_tile(kc, alpha, a_packed, b_packed, beta, tile);
     }
 
-    /// Raw-pointer micro-kernel writing strictly to the 2D strided tile
-    /// `c[i * c_row_stride + j * c_col_stride]` (`0 <= i < mr_eff`, `0 <= j < nr_eff`)
+    /// Safe 2D strided-tile micro-kernel writing strictly to `0..c.rows() × 0..c.cols()`
     /// without constructing an overlapping 1D `&mut [Self]` slice.
-    ///
-    /// # Safety
-    /// Caller must ensure `c.add(i * c_row_stride + j * c_col_stride)` is valid for
-    /// exclusive reads/writes for all `0 <= i < mr_eff`, `0 <= j < nr_eff`.
     #[doc(hidden)]
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn gemm_microkernel_ptr(
+    fn gemm_microkernel_tile(
         kc: usize,
         alpha: Self,
         a_packed: &[Self],
         b_packed: &[Self],
         beta: Self,
-        c: *mut Self,
-        c_row_stride: usize,
-        c_col_stride: usize,
-        mr_eff: usize,
-        nr_eff: usize,
+        mut c: MicroTileMut<'_, Self>,
     ) {
         let mr = Self::GEMM_MR;
         let nr = Self::GEMM_NR;
+        let mr_eff = c.rows();
+        let nr_eff = c.cols();
         assert!(mr_eff <= mr && nr_eff <= nr);
         assert_packed_len(a_packed.len(), kc, mr);
         assert_packed_len(b_packed.len(), kc, nr);
@@ -322,17 +295,13 @@ pub trait Ring:
 
         let beta_zero = beta.is_zero();
         for (i, acc_row) in acc.iter().take(mr_eff).enumerate() {
-            let row_off = i * c_row_stride;
             for (j, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
                 let prod = alpha * acc_cell;
-                // SAFETY: Caller guarantees `(i, j)` is in bounds and exclusively accessible.
-                unsafe {
-                    let cell = c.add(row_off + j * c_col_stride);
-                    if beta_zero {
-                        *cell = prod;
-                    } else {
-                        *cell = beta.mul_add(*cell, prod);
-                    }
+                let cell = c.get_mut(i, j);
+                if beta_zero {
+                    *cell = prod;
+                } else {
+                    *cell = beta.mul_add(*cell, prod);
                 }
             }
         }
@@ -708,54 +677,25 @@ pub trait Ring:
         mr_eff: usize,
         nr_eff: usize,
     ) {
-        if mr_eff > 0 && nr_eff > 0 {
-            let max_idx = (mr_eff - 1)
-                .checked_mul(c_row_stride)
-                .and_then(|r| r.checked_add((nr_eff - 1).checked_mul(c_col_stride)?))
-                .expect("complex_gemm_microkernel stride overflow");
-            assert!(
-                max_idx < c.len(),
-                "complex_gemm_microkernel output out of bounds"
-            );
-        }
-        unsafe {
-            Self::complex_gemm_microkernel_ptr(
-                kc,
-                alpha,
-                a_packed,
-                b_packed,
-                beta,
-                c.as_mut_ptr(),
-                c_row_stride,
-                c_col_stride,
-                mr_eff,
-                nr_eff,
-            );
-        }
+        let tile = MicroTileMut::from_strided_slice(c, mr_eff, nr_eff, c_row_stride, c_col_stride);
+        Self::complex_gemm_microkernel_tile(kc, alpha, a_packed, b_packed, beta, tile);
     }
 
-    /// Raw-pointer GEMM micro-kernel hook for `Complex<Self>`.
-    ///
-    /// # Safety
-    /// Caller must ensure `c.add(i * c_row_stride + j * c_col_stride)` is valid for
-    /// exclusive reads/writes for all `0 <= i < mr_eff`, `0 <= j < nr_eff`.
+    /// Safe 2D strided-tile GEMM micro-kernel hook for `Complex<Self>`.
     #[doc(hidden)]
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn complex_gemm_microkernel_ptr(
+    fn complex_gemm_microkernel_tile(
         kc: usize,
         alpha: Complex<Self>,
         a_packed: &[Complex<Self>],
         b_packed: &[Complex<Self>],
         beta: Complex<Self>,
-        c: *mut Complex<Self>,
-        c_row_stride: usize,
-        c_col_stride: usize,
-        mr_eff: usize,
-        nr_eff: usize,
+        mut c: MicroTileMut<'_, Complex<Self>>,
     ) {
         let mr = Self::COMPLEX_GEMM_MR;
         let nr = Self::COMPLEX_GEMM_NR;
+        let mr_eff = c.rows();
+        let nr_eff = c.cols();
         assert!(mr_eff <= mr && nr_eff <= nr);
         assert_packed_len(a_packed.len(), kc, mr);
         assert_packed_len(b_packed.len(), kc, nr);
@@ -772,16 +712,13 @@ pub trait Ring:
         }
         let beta_zero = beta.is_zero();
         for (i, acc_row) in acc.iter().take(mr_eff).enumerate() {
-            let row_off = i * c_row_stride;
             for (j, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
                 let prod = alpha * acc_cell;
-                unsafe {
-                    let cell = c.add(row_off + j * c_col_stride);
-                    if beta_zero {
-                        *cell = prod;
-                    } else {
-                        *cell = beta * *cell + prod;
-                    }
+                let cell = c.get_mut(i, j);
+                if beta_zero {
+                    *cell = prod;
+                } else {
+                    *cell = beta * *cell + prod;
                 }
             }
         }

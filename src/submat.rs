@@ -572,7 +572,7 @@ impl<'a, T> SubMatMut<'a, T> {
         top.row_mut(lo).swap_with_slice(bot.row_mut(0));
     }
 
-    /// Executes `T::gemm_microkernel_ptr` on the in-bounds `(r0..r0+mr_eff, c0..c0+nr_eff)` tile.
+    /// Executes `T::gemm_microkernel_tile` on the in-bounds `(r0..r0+mr_eff, c0..c0+nr_eff)` tile.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gemm_microkernel_at(
@@ -589,21 +589,11 @@ impl<'a, T> SubMatMut<'a, T> {
     ) where
         T: crate::traits::Ring,
     {
-        assert!(
-            r0.checked_add(mr_eff).is_some_and(|e| e <= self.rows)
-                && c0.checked_add(nr_eff).is_some_and(|e| e <= self.cols)
-        );
+        let tile = MicroTileMut::from_submat(self.rb_mut().submatrix_mut(r0, c0, mr_eff, nr_eff));
         if mr_eff == 0 || nr_eff == 0 {
             return;
         }
-        // SAFETY: `self` holds exclusive non-aliasing access to `0..rows × 0..cols`,
-        // and the assertion above guarantees `(r0..r0+mr_eff, c0..c0+nr_eff)` is in bounds.
-        unsafe {
-            let tile_ptr = self.ptr.as_ptr().add(r0 * self.rs + c0 * self.cs);
-            T::gemm_microkernel_ptr(
-                kc, alpha, a_panel, b_panel, beta, tile_ptr, self.rs, self.cs, mr_eff, nr_eff,
-            );
-        }
+        T::gemm_microkernel_tile(kc, alpha, a_panel, b_panel, beta, tile);
     }
 
     /// Dispatches disjoint row chunks of height `chunk_rows` in parallel across the global pool.
@@ -740,6 +730,109 @@ impl<'a, T> SubMatMut<'a, T> {
             }
         };
         dispatch_submat_chunks(num_chunks, &mut next_chunk, f);
+    }
+}
+
+/// Safe mutable 2D strided micro-tile handle passed to GEMM micro-kernels.
+///
+/// Holds exclusive mutable access to every `(r, c)` in `0..rows × 0..cols` at offset
+/// `r * row_stride + c * col_stride` without materializing an overlapping 1D `&mut [T]`
+/// slice across non-contiguous rows.
+#[doc(hidden)]
+pub struct MicroTileMut<'a, T> {
+    ptr: NonNull<T>,
+    rows: usize,
+    cols: usize,
+    rs: usize,
+    cs: usize,
+    _marker: PhantomData<&'a mut T>,
+}
+
+impl<'a, T> MicroTileMut<'a, T> {
+    /// Wraps an already-validated [`SubMatMut`] tile, consuming it to transfer exclusive access.
+    #[inline]
+    #[allow(clippy::needless_pass_by_value)]
+    pub(crate) const fn from_submat(sub: SubMatMut<'a, T>) -> Self {
+        Self {
+            ptr: sub.ptr,
+            rows: sub.rows,
+            cols: sub.cols,
+            rs: sub.rs,
+            cs: sub.cs,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Constructs a `MicroTileMut` from a mutable slice after verifying stride bounds.
+    #[inline]
+    pub(crate) fn from_strided_slice(
+        data: &'a mut [T],
+        rows: usize,
+        cols: usize,
+        rs: usize,
+        cs: usize,
+    ) -> Self {
+        if rows == 0 || cols == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                rows,
+                cols,
+                rs,
+                cs,
+                _marker: PhantomData,
+            };
+        }
+        let max_idx = (rows - 1)
+            .checked_mul(rs)
+            .and_then(|r| r.checked_add((cols - 1).checked_mul(cs)?))
+            .expect("gemm_microkernel stride overflow");
+        assert!(
+            max_idx < data.len(),
+            "gemm_microkernel output out of bounds"
+        );
+        Self {
+            ptr: NonNull::from_mut(data).cast::<T>(),
+            rows,
+            cols,
+            rs,
+            cs,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[inline]
+    pub(crate) const fn cols(&self) -> usize {
+        self.cols
+    }
+
+    #[inline]
+    pub(crate) const fn row_stride(&self) -> usize {
+        self.rs
+    }
+
+    #[inline]
+    pub(crate) const fn col_stride(&self) -> usize {
+        self.cs
+    }
+
+    /// Returns a mutable reference to element `(r, c)`.
+    #[inline]
+    pub(crate) fn get_mut(&mut self, r: usize, c: usize) -> &mut T {
+        assert!(r < self.rows && c < self.cols);
+        // SAFETY: `(r, c)` is within bounds of this exclusively borrowed tile, and `&mut self`
+        // prevents creating aliasing mutable references even if strides repeat an element.
+        unsafe { &mut *self.ptr.as_ptr().add(r * self.rs + c * self.cs) }
+    }
+
+    /// Returns the raw base pointer for architecture-specific SIMD micro-kernels.
+    #[inline]
+    pub(crate) const fn as_mut_ptr(&mut self) -> *mut T {
+        self.ptr.as_ptr()
     }
 }
 
