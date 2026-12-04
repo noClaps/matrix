@@ -10,19 +10,20 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 const OPEN_BIT: usize = 1 << (usize::BITS - 1);
 
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
 struct Shared {
     /// Phase-locked job gate: `OPEN_BIT` indicates workers may enter the current job;
     /// lower bits count workers currently inside the job closure.
-    job_state: AtomicUsize,
-    /// Maximum number of background workers allowed to enter the current job.
-    max_workers: AtomicUsize,
-    /// Current job closure pointer. Written by caller only when `job_state == 0`;
-    /// read by workers only while holding an active-worker count in `job_state`.
-    func_ptr: UnsafeCell<*const (dyn Fn(usize) + Sync)>,
-    num_tasks: AtomicUsize,
-    next_task: AtomicUsize,
-    /// Monotonically incremented on every job dispatch.
-    gen_atomic: AtomicUsize,
+    /// Placed on its own 128-byte cache line so worker `next_task` steals do not
+    /// false-share with caller polling or worker entry/exit.
+    job_state: CachePadded<AtomicUsize>,
+    /// Atomic task cursor stolen concurrently by caller and workers; isolated on its
+    /// own 128-byte cache line to avoid false sharing with read-only job metadata.
+    next_task: CachePadded<AtomicUsize>,
+    /// Read-mostly per-job metadata written once by caller before opening the gate.
+    meta: CachePadded<JobMeta>,
     /// Number of worker threads currently sleeping on `worker_cv`.
     sleeping_workers: AtomicUsize,
     /// Signals workers to exit during `ThreadPool::drop`.
@@ -30,6 +31,17 @@ struct Shared {
     /// Mutex & Condvar used ONLY when workers park after their spin window expires.
     sleep_mutex: Mutex<()>,
     worker_cv: Condvar,
+}
+
+struct JobMeta {
+    /// Maximum number of background workers allowed to enter the current job.
+    max_workers: AtomicUsize,
+    /// Current job closure pointer. Written by caller only when `job_state == 0`;
+    /// read by workers only while holding an active-worker count in `job_state`.
+    func_ptr: UnsafeCell<*const (dyn Fn(usize) + Sync)>,
+    num_tasks: AtomicUsize,
+    /// Monotonically incremented on every job dispatch.
+    gen_atomic: AtomicUsize,
 }
 
 // SAFETY: Access to `func_ptr` is strictly synchronized via `job_state` Acquire/Release protocol.
@@ -67,7 +79,7 @@ impl Drop for CallerCloseGuard<'_> {
         self.job_state.fetch_and(!OPEN_BIT, Ordering::AcqRel);
         let mut spins = 0u32;
         while self.job_state.load(Ordering::Acquire) != 0 {
-            if spins < 4096 {
+            if spins < 32_768 {
                 std::hint::spin_loop();
                 spins += 1;
             } else {
@@ -110,12 +122,14 @@ impl ThreadPool {
         let dummy: &(dyn Fn(usize) + Sync) = &|_| {};
         let dummy_ptr: *const (dyn Fn(usize) + Sync) = std::ptr::from_ref(dummy);
         let shared = Arc::new(Shared {
-            job_state: AtomicUsize::new(0),
-            max_workers: AtomicUsize::new(usize::MAX),
-            func_ptr: UnsafeCell::new(dummy_ptr),
-            num_tasks: AtomicUsize::new(0),
-            next_task: AtomicUsize::new(0),
-            gen_atomic: AtomicUsize::new(0),
+            job_state: CachePadded(AtomicUsize::new(0)),
+            next_task: CachePadded(AtomicUsize::new(0)),
+            meta: CachePadded(JobMeta {
+                max_workers: AtomicUsize::new(usize::MAX),
+                func_ptr: UnsafeCell::new(dummy_ptr),
+                num_tasks: AtomicUsize::new(0),
+                gen_atomic: AtomicUsize::new(0),
+            }),
             sleeping_workers: AtomicUsize::new(0),
             shutdown_atomic: AtomicBool::new(false),
             sleep_mutex: Mutex::new(()),
@@ -129,12 +143,12 @@ impl ThreadPool {
             let sh = Arc::clone(&shared);
             let ready_clone = Arc::clone(&ready);
             handles.push(std::thread::spawn(move || {
-                const SPIN_LIMIT: u32 = 8192;
+                const SPIN_LIMIT: u32 = 16_384;
                 ready_clone.fetch_add(1, Ordering::Release);
                 let mut seen_gen = 0usize;
                 loop {
                     let mut spins = 0u32;
-                    let mut cur_gen = sh.gen_atomic.load(Ordering::Acquire);
+                    let mut cur_gen = sh.meta.0.gen_atomic.load(Ordering::Acquire);
                     while cur_gen == seen_gen {
                         if sh.shutdown_atomic.load(Ordering::Acquire) {
                             return;
@@ -142,7 +156,7 @@ impl ThreadPool {
                         if spins < SPIN_LIMIT {
                             std::hint::spin_loop();
                             spins += 1;
-                            cur_gen = sh.gen_atomic.load(Ordering::Acquire);
+                            cur_gen = sh.meta.0.gen_atomic.load(Ordering::Acquire);
                         } else {
                             let mut guard = sh
                                 .sleep_mutex
@@ -150,7 +164,7 @@ impl ThreadPool {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             sh.sleeping_workers.fetch_add(1, Ordering::SeqCst);
                             loop {
-                                cur_gen = sh.gen_atomic.load(Ordering::SeqCst);
+                                cur_gen = sh.meta.0.gen_atomic.load(Ordering::SeqCst);
                                 if cur_gen != seen_gen || sh.shutdown_atomic.load(Ordering::SeqCst)
                                 {
                                     break;
@@ -169,24 +183,24 @@ impl ThreadPool {
                         }
                     }
 
-                    if !try_enter_job(&sh.job_state, &sh.max_workers) {
+                    if !try_enter_job(&sh.job_state.0, &sh.meta.0.max_workers) {
                         seen_gen = cur_gen;
                         continue;
                     }
                     let _exit_guard = WorkerExitGuard {
-                        job_state: &sh.job_state,
+                        job_state: &sh.job_state.0,
                     };
-                    seen_gen = sh.gen_atomic.load(Ordering::Relaxed);
+                    seen_gen = sh.meta.0.gen_atomic.load(Ordering::Relaxed);
 
                     // SAFETY: Holding an active-worker count in `job_state` (acquired after
                     // caller's Release store of `OPEN_BIT`) guarantees `func_ptr` and `num_tasks`
                     // remain valid until `_exit_guard` drops.
-                    let func_ptr = unsafe { *sh.func_ptr.get() };
-                    let num_tasks = sh.num_tasks.load(Ordering::Relaxed);
+                    let func_ptr = unsafe { *sh.meta.0.func_ptr.get() };
+                    let num_tasks = sh.meta.0.num_tasks.load(Ordering::Relaxed);
 
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         loop {
-                            let task_id = sh.next_task.fetch_add(1, Ordering::Relaxed);
+                            let task_id = sh.next_task.0.fetch_add(1, Ordering::Relaxed);
                             if task_id >= num_tasks {
                                 break;
                             }
@@ -257,24 +271,30 @@ impl ThreadPool {
             std::mem::transmute::<&(dyn Fn(usize) + Sync), *const (dyn Fn(usize) + Sync)>(trait_obj)
         };
 
-        debug_assert_eq!(self.shared.job_state.load(Ordering::Acquire), 0);
+        debug_assert_eq!(self.shared.job_state.0.load(Ordering::Acquire), 0);
         unsafe {
-            *self.shared.func_ptr.get() = func_ptr;
+            *self.shared.meta.0.func_ptr.get() = func_ptr;
         }
         self.shared
+            .meta
+            .0
             .max_workers
             .store(effective_threads - 1, Ordering::Relaxed);
-        self.shared.num_tasks.store(num_tasks, Ordering::Relaxed);
-        self.shared.next_task.store(0, Ordering::Relaxed);
+        self.shared
+            .meta
+            .0
+            .num_tasks
+            .store(num_tasks, Ordering::Relaxed);
+        self.shared.next_task.0.store(0, Ordering::Relaxed);
 
         let _close_guard = CallerCloseGuard {
             busy: &self.busy,
-            job_state: &self.shared.job_state,
+            job_state: &self.shared.job_state.0,
         };
 
         // Publish job and open gate to workers
-        self.shared.job_state.store(OPEN_BIT, Ordering::Release);
-        self.shared.gen_atomic.fetch_add(1, Ordering::SeqCst);
+        self.shared.job_state.0.store(OPEN_BIT, Ordering::Release);
+        self.shared.meta.0.gen_atomic.fetch_add(1, Ordering::SeqCst);
 
         if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
             let _guard = self
@@ -287,7 +307,7 @@ impl ThreadPool {
 
         // Caller thread steals tasks concurrently with workers
         loop {
-            let task_id = self.shared.next_task.fetch_add(1, Ordering::Relaxed);
+            let task_id = self.shared.next_task.0.fetch_add(1, Ordering::Relaxed);
             if task_id >= num_tasks {
                 break;
             }

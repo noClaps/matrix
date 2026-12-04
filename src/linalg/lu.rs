@@ -84,6 +84,7 @@ unsafe fn apply_row_swaps<T: Copy + Send + Sync>(
 
 /// Solves `L * X = B` in place (`B <- L^{-1} * B`) where `L` is `k × k` unit lower-triangular
 /// and `B` is `k × n` (both row-major with row stride `ld`, disjoint submatrices).
+#[allow(clippy::too_many_lines)]
 unsafe fn trsm_left_unit_lower<T: PivotNorm>(
     l_ptr: *const T,
     b_ptr: *mut T,
@@ -113,25 +114,65 @@ unsafe fn trsm_left_unit_lower<T: PivotNorm>(
                 let bp: *mut T = b_s.0;
                 for i in 1..k {
                     let dst = unsafe { std::slice::from_raw_parts_mut(bp.add(i * ld + c0), len) };
-                    for p in 0..i {
+                    let mut p = 0;
+                    while p + 4 <= i {
+                        let a = unsafe {
+                            [
+                                -*lp.add(i * ld + p),
+                                -*lp.add(i * ld + p + 1),
+                                -*lp.add(i * ld + p + 2),
+                                -*lp.add(i * ld + p + 3),
+                            ]
+                        };
+                        unsafe {
+                            let s0 = std::slice::from_raw_parts(bp.add(p * ld + c0), len);
+                            let s1 = std::slice::from_raw_parts(bp.add((p + 1) * ld + c0), len);
+                            let s2 = std::slice::from_raw_parts(bp.add((p + 2) * ld + c0), len);
+                            let s3 = std::slice::from_raw_parts(bp.add((p + 3) * ld + c0), len);
+                            T::axpy4_contiguous(a, s0, s1, s2, s3, dst);
+                        }
+                        p += 4;
+                    }
+                    while p < i {
                         let lip = unsafe { *lp.add(i * ld + p) };
                         if !lip.is_zero() {
                             let src =
                                 unsafe { std::slice::from_raw_parts(bp.add(p * ld + c0), len) };
                             T::axpy_contiguous(-lip, src, dst);
                         }
+                        p += 1;
                     }
                 }
             });
         } else {
             for i in 1..k {
                 let dst = unsafe { std::slice::from_raw_parts_mut(b_ptr.add(i * ld), n) };
-                for p in 0..i {
+                let mut p = 0;
+                while p + 4 <= i {
+                    let a = unsafe {
+                        [
+                            -*l_ptr.add(i * ld + p),
+                            -*l_ptr.add(i * ld + p + 1),
+                            -*l_ptr.add(i * ld + p + 2),
+                            -*l_ptr.add(i * ld + p + 3),
+                        ]
+                    };
+                    unsafe {
+                        let s0 = std::slice::from_raw_parts(b_ptr.add(p * ld), n);
+                        let s1 = std::slice::from_raw_parts(b_ptr.add((p + 1) * ld), n);
+                        let s2 = std::slice::from_raw_parts(b_ptr.add((p + 2) * ld), n);
+                        let s3 = std::slice::from_raw_parts(b_ptr.add((p + 3) * ld), n);
+                        T::axpy4_contiguous(a, s0, s1, s2, s3, dst);
+                    }
+                    p += 4;
+                }
+                while p < i {
                     let lip = unsafe { *l_ptr.add(i * ld + p) };
                     if !lip.is_zero() {
                         let src = unsafe { std::slice::from_raw_parts(b_ptr.add(p * ld), n) };
                         T::axpy_contiguous(-lip, src, dst);
                     }
+                    p += 1;
                 }
             }
         }

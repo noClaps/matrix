@@ -221,7 +221,8 @@ impl<T: Ring, const R: usize, const C: usize> SMatrix<T, R, C> {
     /// Stack-allocated matrix multiplication `(R × C) * (C × P) -> (R × P)`.
     /// Dispatches to a pairwise-tree SIMD kernel for 4×4 matrices, IKJ loops for
     /// small sizes, and cache-blocked GEMM for large fixed matrices.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     #[must_use]
     pub fn matmul<const P: usize>(&self, rhs: &SMatrix<T, C, P>) -> SMatrix<T, R, P> {
         if R == 2 && C == 2 && P == 2 {
@@ -566,7 +567,8 @@ impl<T: Ring, const R: usize, const K: usize, const C: usize> Mul<SMatrix<T, K, 
     for SMatrix<T, R, K>
 {
     type Output = SMatrix<T, R, C>;
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn mul(self, rhs: SMatrix<T, K, C>) -> Self::Output {
         self.matmul(&rhs)
     }

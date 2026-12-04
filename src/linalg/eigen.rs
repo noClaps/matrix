@@ -108,16 +108,73 @@ impl<T: Float> SymmetricEigen<T> {
 }
 
 /// Computes `y[0..m] = A_sym_lower * v[0..m]` reading ONLY the lower triangle of row-major `a`
-/// (with row stride `ld`) in one fused SIMD pass per row (`T::symv_lower_row`).
+/// (with row stride `ld`), fusing 4 rows per pass over `v` and `y` (`T::symv_lower_4rows`).
 #[inline]
 unsafe fn symv_lower<T: Float>(a_base: *const T, ld: usize, m: usize, v: &[T], y: &mut [T]) {
     y[..m].fill(T::zero());
-    for r in 0..m {
+    let mut r = 0;
+    while r + 4 <= m {
+        let vr0 = v[r];
+        let vr1 = v[r + 1];
+        let vr2 = v[r + 2];
+        let vr3 = v[r + 3];
+        let [d0, d1, d2, d3] = if r > 0 {
+            let row0 = unsafe { std::slice::from_raw_parts(a_base.add(r * ld), r) };
+            let row1 = unsafe { std::slice::from_raw_parts(a_base.add((r + 1) * ld), r) };
+            let row2 = unsafe { std::slice::from_raw_parts(a_base.add((r + 2) * ld), r) };
+            let row3 = unsafe { std::slice::from_raw_parts(a_base.add((r + 3) * ld), r) };
+            T::symv_lower_4rows(
+                row0,
+                row1,
+                row2,
+                row3,
+                &v[..r],
+                &mut y[..r],
+                [vr0, vr1, vr2, vr3],
+            )
+        } else {
+            [T::zero(); 4]
+        };
+
+        // 4×4 lower-triangular corner block at (r..r+4, r..r+4)
+        unsafe {
+            let a00 = *a_base.add(r * ld + r);
+            let a10 = *a_base.add((r + 1) * ld + r);
+            let a11 = *a_base.add((r + 1) * ld + r + 1);
+            let a20 = *a_base.add((r + 2) * ld + r);
+            let a21 = *a_base.add((r + 2) * ld + r + 1);
+            let a22 = *a_base.add((r + 2) * ld + r + 2);
+            let a30 = *a_base.add((r + 3) * ld + r);
+            let a31 = *a_base.add((r + 3) * ld + r + 1);
+            let a32 = *a_base.add((r + 3) * ld + r + 2);
+            let a33 = *a_base.add((r + 3) * ld + r + 3);
+
+            y[r] = a30.mul_add(
+                vr3,
+                a20.mul_add(vr2, a10.mul_add(vr1, a00.mul_add(vr0, d0))),
+            );
+            y[r + 1] = a31.mul_add(
+                vr3,
+                a21.mul_add(vr2, a11.mul_add(vr1, a10.mul_add(vr0, d1))),
+            );
+            y[r + 2] = a32.mul_add(
+                vr3,
+                a22.mul_add(vr2, a21.mul_add(vr1, a20.mul_add(vr0, d2))),
+            );
+            y[r + 3] = a33.mul_add(
+                vr3,
+                a32.mul_add(vr2, a31.mul_add(vr1, a30.mul_add(vr0, d3))),
+            );
+        }
+        r += 4;
+    }
+    while r < m {
         let row = unsafe { std::slice::from_raw_parts(a_base.add(r * ld), r) };
         let vr = v[r];
         let dot = T::symv_lower_row(row, &v[..r], &mut y[..r], vr);
         let diag = unsafe { *a_base.add(r * ld + r) };
         y[r] = diag.mul_add(vr, dot);
+        r += 1;
     }
 }
 
@@ -236,8 +293,38 @@ fn sytrd_lower_blocked<T: Float>(a: &mut Matrix<T>, d: &mut [T], e: &mut [T], ta
                     );
                 }
 
-                // Subtract pending block updates for p in 0..j
-                for p in 0..j {
+                // Subtract pending block updates for p in 0..j using 4-way fused dot4 & axpy4
+                let mut p = 0;
+                while p + 4 <= j {
+                    let v0 = &v_col[p * m + j + 1..p * m + m];
+                    let v1 = &v_col[(p + 1) * m + j + 1..(p + 1) * m + m];
+                    let v2 = &v_col[(p + 2) * m + j + 1..(p + 2) * m + m];
+                    let v3 = &v_col[(p + 3) * m + j + 1..(p + 3) * m + m];
+                    let w0 = &w_col[p * m + j + 1..p * m + m];
+                    let w1 = &w_col[(p + 1) * m + j + 1..(p + 1) * m + m];
+                    let w2 = &w_col[(p + 2) * m + j + 1..(p + 2) * m + m];
+                    let w3 = &w_col[(p + 3) * m + j + 1..(p + 3) * m + m];
+                    let d_wv = T::dot4_contiguous(w0, w1, w2, w3, vj_tail);
+                    let d_vv = T::dot4_contiguous(v0, v1, v2, v3, vj_tail);
+                    T::axpy4_contiguous(
+                        [-d_wv[0], -d_wv[1], -d_wv[2], -d_wv[3]],
+                        v0,
+                        v1,
+                        v2,
+                        v3,
+                        &mut y_buf[..tail_len],
+                    );
+                    T::axpy4_contiguous(
+                        [-d_vv[0], -d_vv[1], -d_vv[2], -d_vv[3]],
+                        w0,
+                        w1,
+                        w2,
+                        w3,
+                        &mut y_buf[..tail_len],
+                    );
+                    p += 4;
+                }
+                while p < j {
                     let vp_tail = &v_col[p * m + j + 1..p * m + m];
                     let wp_tail = &w_col[p * m + j + 1..p * m + m];
                     let dot_wv = T::dot_contiguous(wp_tail, vj_tail);
@@ -248,6 +335,7 @@ fn sytrd_lower_blocked<T: Float>(a: &mut Matrix<T>, d: &mut [T], e: &mut [T], ta
                     if !dot_vv.is_zero() {
                         T::axpy_contiguous(-dot_vv, wp_tail, &mut y_buf[..tail_len]);
                     }
+                    p += 1;
                 }
 
                 for yv in &mut y_buf[..tail_len] {

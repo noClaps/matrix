@@ -41,6 +41,8 @@
 use std::fmt::Debug;
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
+use crate::complex::Complex;
+
 /// Base trait for any element stored in a [`crate::Matrix`] or [`crate::SMatrix`].
 pub trait Scalar: Copy + Clone + Default + PartialEq + Debug + Send + Sync {}
 
@@ -137,6 +139,27 @@ pub trait Ring:
                 }
             }
             d = unsafe { d.add(mr) };
+        }
+    }
+
+    /// Unpacks a transposed `8 × cols` strip (`src[col * 8 + lane]`) back into 8 row-major
+    /// rows at `dst` (row stride `row_stride`).
+    ///
+    /// # Safety
+    /// `src` must be valid for reads of `cols * 8` elements and `dst` valid for writes up to
+    /// `7 * row_stride + cols` elements.
+    #[inline]
+    unsafe fn unpack_8_panel_row_major(
+        cols: usize,
+        src: *const Self,
+        dst: *mut Self,
+        row_stride: usize,
+    ) {
+        for lane in 0..8 {
+            let row = unsafe { std::slice::from_raw_parts_mut(dst.add(lane * row_stride), cols) };
+            for (c, cell) in row.iter_mut().enumerate() {
+                *cell = unsafe { *src.add(c * 8 + lane) };
+            }
         }
     }
 
@@ -329,6 +352,86 @@ pub trait Ring:
         dot
     }
 
+    /// Four-row fused symmetric lower-triangle matvec step:
+    /// computes `dot(r_k, v)` for `k = 0..4` while updating `y[j] += sum_k vr[k] * r_k[j]`
+    /// in a single pass over `v` and `y` (4x lower `v`/`y` memory traffic).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn symv_lower_4rows(
+        r0: &[Self],
+        r1: &[Self],
+        r2: &[Self],
+        r3: &[Self],
+        v: &[Self],
+        y: &mut [Self],
+        vr: [Self; 4],
+    ) -> [Self; 4] {
+        let len = v.len();
+        debug_assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
+        debug_assert_eq!(y.len(), len);
+        let mut d0 = Self::zero();
+        let mut d1 = Self::zero();
+        let mut d2 = Self::zero();
+        let mut d3 = Self::zero();
+        for j in 0..len {
+            let a0 = r0[j];
+            let a1 = r1[j];
+            let a2 = r2[j];
+            let a3 = r3[j];
+            let vj = v[j];
+            d0 = a0.mul_add(vj, d0);
+            d1 = a1.mul_add(vj, d1);
+            d2 = a2.mul_add(vj, d2);
+            d3 = a3.mul_add(vj, d3);
+            let mut yj = y[j];
+            yj = vr[0].mul_add(a0, yj);
+            yj = vr[1].mul_add(a1, yj);
+            yj = vr[2].mul_add(a2, yj);
+            yj = vr[3].mul_add(a3, yj);
+            y[j] = yj;
+        }
+        [d0, d1, d2, d3]
+    }
+
+    /// Computes 4 dot products `[dot(r0, x), dot(r1, x), dot(r2, x), dot(r3, x)]` in one pass over `x`.
+    #[inline]
+    fn dot4_contiguous(
+        r0: &[Self],
+        r1: &[Self],
+        r2: &[Self],
+        r3: &[Self],
+        x: &[Self],
+    ) -> [Self; 4] {
+        [
+            Self::dot_contiguous(r0, x),
+            Self::dot_contiguous(r1, x),
+            Self::dot_contiguous(r2, x),
+            Self::dot_contiguous(r3, x),
+        ]
+    }
+
+    /// Fused 4-row AXPY: `y[j] += a[0]*r0[j] + a[1]*r1[j] + a[2]*r2[j] + a[3]*r3[j]` in one pass over `y`.
+    #[inline]
+    fn axpy4_contiguous(
+        a: [Self; 4],
+        r0: &[Self],
+        r1: &[Self],
+        r2: &[Self],
+        r3: &[Self],
+        y: &mut [Self],
+    ) {
+        let len = y.len();
+        debug_assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
+        for j in 0..len {
+            let mut yj = y[j];
+            yj = a[0].mul_add(r0[j], yj);
+            yj = a[1].mul_add(r1[j], yj);
+            yj = a[2].mul_add(r2[j], yj);
+            yj = a[3].mul_add(r3[j], yj);
+            y[j] = yj;
+        }
+    }
+
     /// Applies a plane Givens rotation `(c, s)` to two 8-element contiguous strips:
     /// `a_new = c * a + s * b`, `b_new = c * b - s * a`.
     ///
@@ -343,6 +446,21 @@ pub trait Ring:
                 let bk = *b.add(k);
                 *a.add(k) = c * ak + s * bk;
                 *b.add(k) = c * bk - s * ak;
+            }
+        }
+    }
+
+    /// Replays a batch of plane Givens rotations `(i1, i2, c, s)` on a transposed 8-row strip
+    /// `sp` (`sp[col * 8 + lane]`), keeping chained sweep columns (`next.i1 == prev.i2`) live
+    /// in SIMD registers across the entire sweep.
+    ///
+    /// # Safety
+    /// Every column index `i1`, `i2` in `rots` must satisfy `(idx + 1) * 8 <= strip_len` and `i1 != i2`.
+    #[inline]
+    unsafe fn apply_givens_8_batch(sp: *mut Self, rots: &[(u32, u32, Self, Self)]) {
+        for &(i1, i2, c, s) in rots {
+            unsafe {
+                Self::apply_givens_8(sp.add((i1 as usize) * 8), sp.add((i2 as usize) * 8), c, s);
             }
         }
     }
@@ -363,6 +481,83 @@ pub trait Ring:
             }
         }
         out
+    }
+
+    /// GEMM micro-kernel height for `Complex<Self>`.
+    const COMPLEX_GEMM_MR: usize = 4;
+    /// GEMM micro-kernel width for `Complex<Self>`.
+    const COMPLEX_GEMM_NR: usize = 4;
+    /// GEMM L2 block height for `Complex<Self>`.
+    const COMPLEX_GEMM_MC: usize = 64;
+    /// GEMM inner block depth for `Complex<Self>`.
+    const COMPLEX_GEMM_KC: usize = 128;
+    /// GEMM L3 block width for `Complex<Self>`.
+    const COMPLEX_GEMM_NC: usize = 128;
+
+    /// Thread-local A-pack scratch hook for `Complex<Self>`.
+    #[inline]
+    fn complex_with_gemm_a_scratch<R, F: FnOnce(&mut [Complex<Self>]) -> R>(
+        a_len: usize,
+        f: F,
+    ) -> R {
+        let mut a_buf = vec![Complex::new(Self::zero(), Self::zero()); a_len];
+        f(&mut a_buf)
+    }
+
+    /// Thread-local B-pack scratch hook for `Complex<Self>`.
+    #[inline]
+    fn complex_with_gemm_b_scratch<R, F: FnOnce(&mut [Complex<Self>]) -> R>(
+        b_len: usize,
+        f: F,
+    ) -> R {
+        let mut b_buf = vec![Complex::new(Self::zero(), Self::zero()); b_len];
+        f(&mut b_buf)
+    }
+
+    /// Specialized GEMM micro-kernel hook for `Complex<Self>`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn complex_gemm_microkernel(
+        kc: usize,
+        alpha: Complex<Self>,
+        a_packed: &[Complex<Self>],
+        b_packed: &[Complex<Self>],
+        beta: Complex<Self>,
+        c: &mut [Complex<Self>],
+        c_row_stride: usize,
+        c_col_stride: usize,
+        mr_eff: usize,
+        nr_eff: usize,
+    ) {
+        let mr = Self::COMPLEX_GEMM_MR;
+        let nr = Self::COMPLEX_GEMM_NR;
+        debug_assert!(mr_eff <= mr && nr_eff <= nr);
+        debug_assert!(a_packed.len() >= kc * mr);
+        debug_assert!(b_packed.len() >= kc * nr);
+
+        let mut acc = [[Complex::new(Self::zero(), Self::zero()); 4]; 4];
+        for p in 0..kc {
+            let a_row = &a_packed[p * mr..p * mr + mr_eff];
+            let b_row = &b_packed[p * nr..p * nr + nr_eff];
+            for (acc_row, &ai) in acc.iter_mut().take(mr_eff).zip(a_row) {
+                for (acc_cell, &bj) in acc_row.iter_mut().take(nr_eff).zip(b_row) {
+                    *acc_cell = ai * bj + *acc_cell;
+                }
+            }
+        }
+        let beta_zero = beta.is_zero();
+        for (i, acc_row) in acc.iter().take(mr_eff).enumerate() {
+            let row_off = i * c_row_stride;
+            for (j, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
+                let idx = row_off + j * c_col_stride;
+                let prod = alpha * acc_cell;
+                if beta_zero {
+                    c[idx] = prod;
+                } else {
+                    c[idx] = beta * c[idx] + prod;
+                }
+            }
+        }
     }
 }
 

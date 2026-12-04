@@ -253,10 +253,11 @@ fn gebrd_blocked<T: Float>(
     let a_ptr = a.as_mut_slice().as_mut_ptr();
     e[0] = T::zero();
 
-    let mut u_col = vec![T::zero(); NB * m];
-    let mut v_col = vec![T::zero(); NB * n];
-    let mut x_col = vec![T::zero(); NB * m];
-    let mut y_col = vec![T::zero(); NB * n];
+    // Store `[U, X]` contiguously in `ux_col` (`2 * NB` cols of height `m_rem`) and
+    // `[Y, V]` contiguously in `yv_col` (`2 * NB` cols of height `n_rem`) so the trailing
+    // rank-2k update `A22 -= U*Y^T + X*V^T = [U, X] * [Y^T; V^T]` executes in ONE `gemm_raw` call.
+    let mut ux_col = vec![T::zero(); 2 * NB * m];
+    let mut yv_col = vec![T::zero(); 2 * NB * n];
 
     let mut k = 0;
     while k + NB < n {
@@ -264,6 +265,8 @@ fn gebrd_blocked<T: Float>(
         let n_rem = n - k;
         let nb = NB;
         let a_sub = unsafe { a_ptr.add(k * n + k) };
+        let (u_col, x_col) = ux_col.split_at_mut(nb * m_rem);
+        let (y_col, v_col) = yv_col.split_at_mut(nb * n_rem);
 
         // DLABRD: reduce `nb` columns and `nb` rows of `A_sub` (`m_rem × n_rem`)
         for j in 0..nb {
@@ -315,8 +318,28 @@ fn gebrd_blocked<T: Float>(
                 let yj_tail = &mut y_col[yj_off + c_start..yj_off + n_rem];
                 let uj_slice = &u_col[uj_off + j..uj_off + m_rem];
 
-                // A_sub[j..m_rem, j+1..n_rem]^T * u_j[j..m_rem] (100% row-contiguous SIMD AXPY!)
-                for r in j..m_rem {
+                // A_sub[j..m_rem, j+1..n_rem]^T * u_j[j..m_rem] (4-row fused SIMD AXPY!)
+                let mut r = j;
+                while r + 4 <= m_rem {
+                    let a_u = [
+                        u_col[uj_off + r],
+                        u_col[uj_off + r + 1],
+                        u_col[uj_off + r + 2],
+                        u_col[uj_off + r + 3],
+                    ];
+                    unsafe {
+                        let r0 = std::slice::from_raw_parts(a_sub.add(r * n + c_start), c_len);
+                        let r1 =
+                            std::slice::from_raw_parts(a_sub.add((r + 1) * n + c_start), c_len);
+                        let r2 =
+                            std::slice::from_raw_parts(a_sub.add((r + 2) * n + c_start), c_len);
+                        let r3 =
+                            std::slice::from_raw_parts(a_sub.add((r + 3) * n + c_start), c_len);
+                        T::axpy4_contiguous(a_u, r0, r1, r2, r3, yj_tail);
+                    }
+                    r += 4;
+                }
+                while r < m_rem {
                     let ur = u_col[uj_off + r];
                     if !ur.is_zero() {
                         let a_row = unsafe {
@@ -324,10 +347,46 @@ fn gebrd_blocked<T: Float>(
                         };
                         T::axpy_contiguous(ur, a_row, yj_tail);
                     }
+                    r += 1;
                 }
 
-                // Subtract pending block updates for p in 0..j
-                for p in 0..j {
+                // Subtract pending block updates for p in 0..j (4-way fused dot4 & axpy4)
+                let mut p = 0;
+                while p + 4 <= j {
+                    let d_u = T::dot4_contiguous(
+                        &u_col[p * m_rem + j..p * m_rem + m_rem],
+                        &u_col[(p + 1) * m_rem + j..(p + 1) * m_rem + m_rem],
+                        &u_col[(p + 2) * m_rem + j..(p + 2) * m_rem + m_rem],
+                        &u_col[(p + 3) * m_rem + j..(p + 3) * m_rem + m_rem],
+                        uj_slice,
+                    );
+                    let d_x = T::dot4_contiguous(
+                        &x_col[p * m_rem + j..p * m_rem + m_rem],
+                        &x_col[(p + 1) * m_rem + j..(p + 1) * m_rem + m_rem],
+                        &x_col[(p + 2) * m_rem + j..(p + 2) * m_rem + m_rem],
+                        &x_col[(p + 3) * m_rem + j..(p + 3) * m_rem + m_rem],
+                        uj_slice,
+                    );
+                    let (left, right) = y_col.split_at_mut(yj_off);
+                    T::axpy4_contiguous(
+                        [-d_u[0], -d_u[1], -d_u[2], -d_u[3]],
+                        &left[p * n_rem + c_start..p * n_rem + n_rem],
+                        &left[(p + 1) * n_rem + c_start..(p + 1) * n_rem + n_rem],
+                        &left[(p + 2) * n_rem + c_start..(p + 2) * n_rem + n_rem],
+                        &left[(p + 3) * n_rem + c_start..(p + 3) * n_rem + n_rem],
+                        &mut right[c_start..n_rem],
+                    );
+                    T::axpy4_contiguous(
+                        [-d_x[0], -d_x[1], -d_x[2], -d_x[3]],
+                        &v_col[p * n_rem + c_start..p * n_rem + n_rem],
+                        &v_col[(p + 1) * n_rem + c_start..(p + 1) * n_rem + n_rem],
+                        &v_col[(p + 2) * n_rem + c_start..(p + 2) * n_rem + n_rem],
+                        &v_col[(p + 3) * n_rem + c_start..(p + 3) * n_rem + n_rem],
+                        &mut y_col[yj_off + c_start..yj_off + n_rem],
+                    );
+                    p += 4;
+                }
+                while p < j {
                     let dot_u =
                         T::dot_contiguous(&u_col[p * m_rem + j..p * m_rem + m_rem], uj_slice);
                     let dot_x =
@@ -347,6 +406,7 @@ fn gebrd_blocked<T: Float>(
                             &mut y_col[yj_off + c_start..yj_off + n_rem],
                         );
                     }
+                    p += 1;
                 }
 
                 for yv in &mut y_col[yj_off + c_start..yj_off + n_rem] {
@@ -403,16 +463,54 @@ fn gebrd_blocked<T: Float>(
                     let r_start = j + 1;
                     let vj_slice = &v_col[vj_off + c_start..vj_off + n_rem];
 
-                    // A_sub[j+1..m_rem, j+1..n_rem] * v_j (100% row-contiguous SIMD dot!)
-                    for r in r_start..m_rem {
+                    // A_sub[j+1..m_rem, j+1..n_rem] * v_j (4-row fused SIMD dot!)
+                    let mut r = r_start;
+                    while r + 4 <= m_rem {
+                        let [d0, d1, d2, d3] = unsafe {
+                            let r0 = std::slice::from_raw_parts(a_sub.add(r * n + c_start), c_len);
+                            let r1 =
+                                std::slice::from_raw_parts(a_sub.add((r + 1) * n + c_start), c_len);
+                            let r2 =
+                                std::slice::from_raw_parts(a_sub.add((r + 2) * n + c_start), c_len);
+                            let r3 =
+                                std::slice::from_raw_parts(a_sub.add((r + 3) * n + c_start), c_len);
+                            T::dot4_contiguous(r0, r1, r2, r3, vj_slice)
+                        };
+                        x_col[xj_off + r] = d0;
+                        x_col[xj_off + r + 1] = d1;
+                        x_col[xj_off + r + 2] = d2;
+                        x_col[xj_off + r + 3] = d3;
+                        r += 4;
+                    }
+                    while r < m_rem {
                         let row = unsafe {
                             std::slice::from_raw_parts(a_sub.add(r * n + c_start), c_len)
                         };
                         x_col[xj_off + r] = T::dot_contiguous(row, vj_slice);
+                        r += 1;
                     }
 
                     // Subtract pending updates: U_{0..=j} * (Y_{0..=j}^T * v_j) and X_{0..j} * (V_{0..j}^T * v_j)
-                    for p in 0..=j {
+                    let mut p = 0;
+                    while p + 4 <= j + 1 {
+                        let d_y = T::dot4_contiguous(
+                            &y_col[p * n_rem + c_start..p * n_rem + n_rem],
+                            &y_col[(p + 1) * n_rem + c_start..(p + 1) * n_rem + n_rem],
+                            &y_col[(p + 2) * n_rem + c_start..(p + 2) * n_rem + n_rem],
+                            &y_col[(p + 3) * n_rem + c_start..(p + 3) * n_rem + n_rem],
+                            vj_slice,
+                        );
+                        T::axpy4_contiguous(
+                            [-d_y[0], -d_y[1], -d_y[2], -d_y[3]],
+                            &u_col[p * m_rem + r_start..p * m_rem + m_rem],
+                            &u_col[(p + 1) * m_rem + r_start..(p + 1) * m_rem + m_rem],
+                            &u_col[(p + 2) * m_rem + r_start..(p + 2) * m_rem + m_rem],
+                            &u_col[(p + 3) * m_rem + r_start..(p + 3) * m_rem + m_rem],
+                            &mut x_col[xj_off + r_start..xj_off + m_rem],
+                        );
+                        p += 4;
+                    }
+                    while p <= j {
                         let dot_y = T::dot_contiguous(
                             &y_col[p * n_rem + c_start..p * n_rem + n_rem],
                             vj_slice,
@@ -424,8 +522,29 @@ fn gebrd_blocked<T: Float>(
                                 &mut x_col[xj_off + r_start..xj_off + m_rem],
                             );
                         }
+                        p += 1;
                     }
-                    for p in 0..j {
+                    let mut p = 0;
+                    while p + 4 <= j {
+                        let d_v = T::dot4_contiguous(
+                            &v_col[p * n_rem + c_start..p * n_rem + n_rem],
+                            &v_col[(p + 1) * n_rem + c_start..(p + 1) * n_rem + n_rem],
+                            &v_col[(p + 2) * n_rem + c_start..(p + 2) * n_rem + n_rem],
+                            &v_col[(p + 3) * n_rem + c_start..(p + 3) * n_rem + n_rem],
+                            vj_slice,
+                        );
+                        let (left, right) = x_col.split_at_mut(xj_off);
+                        T::axpy4_contiguous(
+                            [-d_v[0], -d_v[1], -d_v[2], -d_v[3]],
+                            &left[p * m_rem + r_start..p * m_rem + m_rem],
+                            &left[(p + 1) * m_rem + r_start..(p + 1) * m_rem + m_rem],
+                            &left[(p + 2) * m_rem + r_start..(p + 2) * m_rem + m_rem],
+                            &left[(p + 3) * m_rem + r_start..(p + 3) * m_rem + m_rem],
+                            &mut right[r_start..m_rem],
+                        );
+                        p += 4;
+                    }
+                    while p < j {
                         let dot_v = T::dot_contiguous(
                             &v_col[p * n_rem + c_start..p * n_rem + n_rem],
                             vj_slice,
@@ -438,6 +557,7 @@ fn gebrd_blocked<T: Float>(
                                 &mut right[r_start..m_rem],
                             );
                         }
+                        p += 1;
                     }
 
                     for xv in &mut x_col[xj_off + r_start..xj_off + m_rem] {
@@ -449,7 +569,8 @@ fn gebrd_blocked<T: Float>(
             }
         }
 
-        // 7. Trailing matrix update: A22 -= U_bot * Y_bot^T + X_bot * V_bot^T
+        // 7. Fused single-pass trailing matrix update:
+        //    A22 -= [U_bot, X_bot] * [Y_bot^T; V_bot^T]  (m2 × n2, inner 2 * nb)
         let m2 = m_rem - nb;
         let n2 = n_rem - nb;
         let a22 = unsafe { a_sub.add(nb * n + nb) };
@@ -457,28 +578,12 @@ fn gebrd_blocked<T: Float>(
             gemm_raw(
                 m2,
                 n2,
-                nb,
+                2 * nb,
                 -T::one(),
-                u_col.as_ptr().add(nb),
+                ux_col.as_ptr().add(nb),
                 1,
                 m_rem,
-                y_col.as_ptr().add(nb),
-                n_rem,
-                1,
-                T::one(),
-                a22,
-                n,
-                1,
-            );
-            gemm_raw(
-                m2,
-                n2,
-                nb,
-                -T::one(),
-                x_col.as_ptr().add(nb),
-                1,
-                m_rem,
-                v_col.as_ptr().add(nb),
+                yv_col.as_ptr().add(nb),
                 n_rem,
                 1,
                 T::one(),

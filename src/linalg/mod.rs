@@ -64,9 +64,25 @@ pub(crate) fn build_wy_t<T: Float>(
         }
         let neg_tau = -tau_j;
         let vj = &v_col[j * m_rem + j..(j + 1) * m_rem];
-        for i in 0..j {
+        let mut i = 0;
+        while i + 4 <= j {
+            let dots = T::dot4_contiguous(
+                &v_col[i * m_rem + j..(i + 1) * m_rem],
+                &v_col[(i + 1) * m_rem + j..(i + 2) * m_rem],
+                &v_col[(i + 2) * m_rem + j..(i + 3) * m_rem],
+                &v_col[(i + 3) * m_rem + j..(i + 4) * m_rem],
+                vj,
+            );
+            z_vec[i] = neg_tau * dots[0];
+            z_vec[i + 1] = neg_tau * dots[1];
+            z_vec[i + 2] = neg_tau * dots[2];
+            z_vec[i + 3] = neg_tau * dots[3];
+            i += 4;
+        }
+        while i < j {
             let vi = &v_col[i * m_rem + j..(i + 1) * m_rem];
             z_vec[i] = neg_tau * T::dot_contiguous(vi, vj);
+            i += 1;
         }
         for i in 0..j {
             let t_row = &t_mat[i * nb + i..i * nb + j];
@@ -78,10 +94,12 @@ pub(crate) fn build_wy_t<T: Float>(
 
 /// Applies a Compact WY block reflector `Q_block = I - V * T * V^T` from the left to
 /// a submatrix `Q_sub` (`m_rem × q_cols`, row stride `q_ld`) whose first `nb` columns
-/// are `[I_nb; 0]` and whose top `nb` rows of the remaining `q_cols - nb` columns are zero.
+/// are zero (implicitly `[I_nb; 0]` added at the end) and whose top `nb` rows of the
+/// remaining `q_cols - nb` columns are zero.
 ///
-/// `v_col` is column-major `m_rem × nb` (unit lower-trapezoidal), `t_mat` is `nb × nb`
-/// upper-triangular row-major.
+/// Fuses the left (`Q_left = I_nb - V * T * V_top^T`) and right (`Q_right -= V * T * V_bot^T * Q22`)
+/// updates into a single `[V_top^T, W]` multiplication and single `Q_sub -= V * W2` GEMM
+/// (3 GEMMs total instead of 5).
 #[allow(clippy::too_many_arguments, clippy::similar_names)]
 pub(crate) unsafe fn apply_wy_block_to_identity_panel<T: Float>(
     v_col: &[T],
@@ -93,18 +111,20 @@ pub(crate) unsafe fn apply_wy_block_to_identity_panel<T: Float>(
     q_cols: usize,
     w_buf: &mut [T],
     w2_buf: &mut [T],
-    tv_buf: &mut [T],
+    _tv_buf: &mut [T],
 ) {
     let n_right = q_cols.saturating_sub(nb);
 
-    // 1. Update right block Q_right = (I - V * T * V^T) * Q_right
-    //    Since Q_right[0..nb, :] == 0, V^T * Q_right = V_bot^T * Q_right[nb..m_rem, :]
+    // 1. Assemble `w_buf` (`nb × q_cols`, row stride `q_cols`) = `[V_top^T, V_bot^T * Q22]`:
+    //    Left `nb` columns: `V_top^T[j, 0..nb] = v_col[j * m_rem .. j * m_rem + nb]` (contiguous copy!)
+    for j in 0..nb {
+        w_buf[j * q_cols..j * q_cols + nb].copy_from_slice(&v_col[j * m_rem..j * m_rem + nb]);
+    }
+
+    //    Right `n_right` columns: `W_right = V_bot^T * Q22` (`nb × n_right`, stride `q_cols`)
     if n_right > 0 && m_rem > nb {
-        let q_right = unsafe { q_sub.add(nb) };
         let q22 = unsafe { q_sub.add(nb * q_ld + nb) };
         let m_bot = m_rem - nb;
-
-        // W = V_bot^T * Q22  (nb × n_right)
         unsafe {
             gemm_raw(
                 nb,
@@ -118,89 +138,57 @@ pub(crate) unsafe fn apply_wy_block_to_identity_panel<T: Float>(
                 q_ld,
                 1,
                 T::zero(),
-                w_buf.as_mut_ptr(),
-                n_right,
+                w_buf.as_mut_ptr().add(nb),
+                q_cols,
                 1,
             );
         }
-
-        // W2 = T * W  (nb × n_right)
-        unsafe {
-            gemm_raw(
-                nb,
-                n_right,
-                nb,
-                T::one(),
-                t_mat.as_ptr(),
-                nb,
-                1,
-                w_buf.as_ptr(),
-                n_right,
-                1,
-                T::zero(),
-                w2_buf.as_mut_ptr(),
-                n_right,
-                1,
-            );
-        }
-
-        // Q_right -= V * W2  (m_rem × n_right)
-        unsafe {
-            gemm_raw(
-                m_rem,
-                n_right,
-                nb,
-                -T::one(),
-                v_col.as_ptr(),
-                1,
-                m_rem,
-                w2_buf.as_ptr(),
-                n_right,
-                1,
-                T::one(),
-                q_right,
-                q_ld,
-                1,
-            );
+    } else if n_right > 0 {
+        for j in 0..nb {
+            w_buf[j * q_cols + nb..(j + 1) * q_cols].fill(T::zero());
         }
     }
 
-    // 2. Compute left block Q_left = [I_nb; 0] - V * (T * V_top^T)
-    //    V_top^T is row-major at `v_col[0..]` with row_stride = m_rem, col_stride = 1.
+    // 2. Single fused `W2 = T * [V_top^T, W_right]` (`nb × q_cols`)
     unsafe {
         gemm_raw(
             nb,
-            nb,
+            q_cols,
             nb,
             T::one(),
             t_mat.as_ptr(),
             nb,
             1,
-            v_col.as_ptr(),
-            m_rem,
+            w_buf.as_ptr(),
+            q_cols,
             1,
             T::zero(),
-            tv_buf.as_mut_ptr(),
-            nb,
+            w2_buf.as_mut_ptr(),
+            q_cols,
             1,
         );
+    }
+
+    // 3. Single fused `Q_sub -= V * W2` (`m_rem × q_cols`, `beta = 1.0` since `Q_sub[:, 0..nb] == 0`)
+    unsafe {
         gemm_raw(
             m_rem,
-            nb,
+            q_cols,
             nb,
             -T::one(),
             v_col.as_ptr(),
             1,
             m_rem,
-            tv_buf.as_ptr(),
-            nb,
+            w2_buf.as_ptr(),
+            q_cols,
             1,
-            T::zero(),
+            T::one(),
             q_sub,
             q_ld,
             1,
         );
     }
+
     for j in 0..nb {
         unsafe {
             *q_sub.add(j * q_ld + j) += T::one();
@@ -241,11 +229,18 @@ pub(crate) fn apply_givens_parallel<T: Float>(mat: &mut Matrix<T>, rots: &[(u32,
 
         // Transpose cnt × cols rows into strip[col * 8 + lane]
         if cnt == 8 {
-            for lane in 0..8 {
-                let row = unsafe { std::slice::from_raw_parts(base.add((r0 + lane) * cols), cols) };
-                for (c, &val) in row.iter().enumerate() {
-                    unsafe {
-                        sp.add(c * 8 + lane).write(val);
+            if T::GEMM_MR == 8 {
+                unsafe {
+                    T::pack_a_panel_row_major(cols, base.add(r0 * cols), cols, sp);
+                }
+            } else {
+                for lane in 0..8 {
+                    let row =
+                        unsafe { std::slice::from_raw_parts(base.add((r0 + lane) * cols), cols) };
+                    for (c, &val) in row.iter().enumerate() {
+                        unsafe {
+                            sp.add(c * 8 + lane).write(val);
+                        }
                     }
                 }
             }
@@ -267,18 +262,23 @@ pub(crate) fn apply_givens_parallel<T: Float>(mat: &mut Matrix<T>, rots: &[(u32,
             }
         }
 
-        // Replay all Givens rotations in L1d using 8-wide SIMD
-        for &(i1, i2, c, s) in rots {
-            unsafe {
-                T::apply_givens_8(sp.add((i1 as usize) * 8), sp.add((i2 as usize) * 8), c, s);
-            }
+        // Replay all Givens rotations in L1d using register-chained 8-wide SIMD sweeps
+        unsafe {
+            T::apply_givens_8_batch(sp, rots);
         }
 
         // Transpose strip back into mat[r0..r0+cnt, 0..cols]
-        for lane in 0..cnt {
-            let row = unsafe { std::slice::from_raw_parts_mut(base.add((r0 + lane) * cols), cols) };
-            for (c, dst) in row.iter_mut().enumerate() {
-                *dst = unsafe { *sp.add(c * 8 + lane) };
+        if cnt == 8 {
+            unsafe {
+                T::unpack_8_panel_row_major(cols, sp.cast_const(), base.add(r0 * cols), cols);
+            }
+        } else {
+            for lane in 0..cnt {
+                let row =
+                    unsafe { std::slice::from_raw_parts_mut(base.add((r0 + lane) * cols), cols) };
+                for (c, dst) in row.iter_mut().enumerate() {
+                    *dst = unsafe { *sp.add(c * 8 + lane) };
+                }
             }
         }
     };
@@ -295,7 +295,11 @@ pub(crate) fn apply_givens_parallel<T: Float>(mat: &mut Matrix<T>, rots: &[(u32,
 
 /// Applies independent Givens rotation batches to two matrices `(u, u_rots)` and `(v, v_rots)`
 /// in a single `parallel_for` barrier (halving thread-sync overhead in SVD).
-#[allow(clippy::many_single_char_names, clippy::similar_names)]
+#[allow(
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
 pub(crate) fn apply_givens_pair_parallel<T: Float>(
     u: &mut Matrix<T>,
     u_rots: &[(u32, u32, T, T)],
@@ -336,11 +340,18 @@ pub(crate) fn apply_givens_pair_parallel<T: Float>(
         };
 
         if cnt == 8 {
-            for lane in 0..8 {
-                let row = unsafe { std::slice::from_raw_parts(base.add((r0 + lane) * cols), cols) };
-                for (c, &val) in row.iter().enumerate() {
-                    unsafe {
-                        sp.add(c * 8 + lane).write(val);
+            if T::GEMM_MR == 8 {
+                unsafe {
+                    T::pack_a_panel_row_major(cols, base.add(r0 * cols), cols, sp);
+                }
+            } else {
+                for lane in 0..8 {
+                    let row =
+                        unsafe { std::slice::from_raw_parts(base.add((r0 + lane) * cols), cols) };
+                    for (c, &val) in row.iter().enumerate() {
+                        unsafe {
+                            sp.add(c * 8 + lane).write(val);
+                        }
                     }
                 }
             }
@@ -362,16 +373,21 @@ pub(crate) fn apply_givens_pair_parallel<T: Float>(
             }
         }
 
-        for &(i1, i2, c, s) in rots {
-            unsafe {
-                T::apply_givens_8(sp.add((i1 as usize) * 8), sp.add((i2 as usize) * 8), c, s);
-            }
+        unsafe {
+            T::apply_givens_8_batch(sp, rots);
         }
 
-        for lane in 0..cnt {
-            let row = unsafe { std::slice::from_raw_parts_mut(base.add((r0 + lane) * cols), cols) };
-            for (c, dst) in row.iter_mut().enumerate() {
-                *dst = unsafe { *sp.add(c * 8 + lane) };
+        if cnt == 8 {
+            unsafe {
+                T::unpack_8_panel_row_major(cols, sp.cast_const(), base.add(r0 * cols), cols);
+            }
+        } else {
+            for lane in 0..cnt {
+                let row =
+                    unsafe { std::slice::from_raw_parts_mut(base.add((r0 + lane) * cols), cols) };
+                for (c, dst) in row.iter_mut().enumerate() {
+                    *dst = unsafe { *sp.add(c * 8 + lane) };
+                }
             }
         }
     };

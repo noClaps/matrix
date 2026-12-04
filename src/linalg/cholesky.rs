@@ -93,10 +93,8 @@ unsafe fn trsm_right_lower_trans<T: Float>(
                 let r3 = unsafe { std::slice::from_raw_parts_mut(b_ptr.add((r + 3) * ld), k) };
                 for j in 0..k {
                     let l_row = unsafe { std::slice::from_raw_parts(l_ptr.add(j * ld), j) };
-                    let d0 = T::dot_contiguous(&r0[..j], l_row);
-                    let d1 = T::dot_contiguous(&r1[..j], l_row);
-                    let d2 = T::dot_contiguous(&r2[..j], l_row);
-                    let d3 = T::dot_contiguous(&r3[..j], l_row);
+                    let [d0, d1, d2, d3] =
+                        T::dot4_contiguous(&r0[..j], &r1[..j], &r2[..j], &r3[..j], l_row);
                     let id = inv_diag[j];
                     r0[j] = (r0[j] - d0) * id;
                     r1[j] = (r1[j] - d1) * id;
@@ -138,10 +136,13 @@ unsafe fn trsm_right_lower_trans<T: Float>(
                     let row3 = unsafe { std::slice::from_raw_parts_mut(bp.add((r + 3) * ld), k) };
                     for j in 0..k {
                         let l_row = unsafe { std::slice::from_raw_parts(lp.add(j * ld), j) };
-                        let d0 = T::dot_contiguous(&row0[..j], l_row);
-                        let d1 = T::dot_contiguous(&row1[..j], l_row);
-                        let d2 = T::dot_contiguous(&row2[..j], l_row);
-                        let d3 = T::dot_contiguous(&row3[..j], l_row);
+                        let [d0, d1, d2, d3] = T::dot4_contiguous(
+                            &row0[..j],
+                            &row1[..j],
+                            &row2[..j],
+                            &row3[..j],
+                            l_row,
+                        );
                         let id = inv_diag[j];
                         row0[j] = (row0[j] - d0) * id;
                         row1[j] = (row1[j] - d1) * id;

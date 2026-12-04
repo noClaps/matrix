@@ -184,6 +184,58 @@ impl<T: Ring> Ring for Complex<T> {
     fn is_zero(&self) -> bool {
         self.re.is_zero() && self.im.is_zero()
     }
+
+    const GEMM_MR: usize = T::COMPLEX_GEMM_MR;
+    const GEMM_NR: usize = T::COMPLEX_GEMM_NR;
+    const GEMM_MC: usize = T::COMPLEX_GEMM_MC;
+    const GEMM_KC: usize = T::COMPLEX_GEMM_KC;
+    const GEMM_NC: usize = T::COMPLEX_GEMM_NC;
+
+    #[inline]
+    fn with_gemm_scratch<R, F: FnOnce(&mut [Self], &mut [Self]) -> R>(
+        a_len: usize,
+        b_len: usize,
+        f: F,
+    ) -> R {
+        Self::with_gemm_a_scratch(a_len, |a| Self::with_gemm_b_scratch(b_len, |b| f(a, b)))
+    }
+
+    #[inline]
+    fn with_gemm_a_scratch<R, F: FnOnce(&mut [Self]) -> R>(a_len: usize, f: F) -> R {
+        T::complex_with_gemm_a_scratch(a_len, f)
+    }
+
+    #[inline]
+    fn with_gemm_b_scratch<R, F: FnOnce(&mut [Self]) -> R>(b_len: usize, f: F) -> R {
+        T::complex_with_gemm_b_scratch(b_len, f)
+    }
+
+    #[inline]
+    fn gemm_microkernel(
+        kc: usize,
+        alpha: Self,
+        a_packed: &[Self],
+        b_packed: &[Self],
+        beta: Self,
+        c: &mut [Self],
+        c_row_stride: usize,
+        c_col_stride: usize,
+        mr_eff: usize,
+        nr_eff: usize,
+    ) {
+        T::complex_gemm_microkernel(
+            kc,
+            alpha,
+            a_packed,
+            b_packed,
+            beta,
+            c,
+            c_row_stride,
+            c_col_stride,
+            mr_eff,
+            nr_eff,
+        );
+    }
 }
 
 impl<T: SignedRing> SignedRing for Complex<T> {}

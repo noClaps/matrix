@@ -355,11 +355,12 @@ impl<T: Scalar> Matrix<T> {
 
     /// Cache-blocked owned transpose.
     ///
-    /// Uses an O(1)-probed diagonal fast path (`clone`), uninitialized output allocation,
-    /// and 4-thread-capped parallel `32×32` cache-blocked tiling for large matrices.
+    /// Uses uninitialized output allocation and parallel `16×16` L1-buffered cache-line
+    /// tiling so both source reads and destination writes are contiguous 16-element streams
+    /// (avoiding power-of-2 L1d set conflicts on large square matrices).
     #[must_use]
     pub fn transpose(&self) -> Self {
-        const BLOCK: usize = 32;
+        const TILE: usize = 16;
         let rows = self.rows;
         let cols = self.cols;
         let total = rows * cols;
@@ -378,32 +379,61 @@ impl<T: Scalar> Matrix<T> {
         let transpose_row_blocks = |ib_start: usize, ib_end: usize| {
             let dp = out_ptr;
             let dst = dp.0;
+            let src_ptr = src.as_ptr();
+            // Padded `16 × 17` L1 stack tile: full 128-byte cache-line contiguous writes to `dst`
+            // with zero power-of-2 L1d set-associativity conflicts.
+            let mut tile = [[std::mem::MaybeUninit::<T>::uninit(); TILE + 1]; TILE];
             for ib in ib_start..ib_end {
-                let i0 = ib * BLOCK;
-                let i_end = (i0 + BLOCK).min(rows);
+                let i0 = ib * TILE;
+                let i_cnt = (rows - i0).min(TILE);
                 let mut j0 = 0;
                 while j0 < cols {
-                    let j_end = (j0 + BLOCK).min(cols);
-                    for i in i0..i_end {
-                        let srow = &src[i * cols..i * cols + cols];
-                        for (j, &val) in srow.iter().enumerate().take(j_end).skip(j0) {
+                    let j_cnt = (cols - j0).min(TILE);
+                    if i_cnt == TILE && j_cnt == TILE {
+                        for r in 0..TILE {
+                            let srow = unsafe { src_ptr.add((i0 + r) * cols + j0) };
+                            for (c, dst_row) in tile.iter_mut().enumerate() {
+                                dst_row[r].write(unsafe { *srow.add(c) });
+                            }
+                        }
+                        for (c, src_row) in tile.iter().enumerate() {
                             unsafe {
-                                dst.add(j * rows + i).write(val);
+                                std::ptr::copy_nonoverlapping(
+                                    src_row.as_ptr().cast::<T>(),
+                                    dst.add((j0 + c) * rows + i0),
+                                    TILE,
+                                );
+                            }
+                        }
+                    } else {
+                        for r in 0..i_cnt {
+                            let srow = unsafe { src_ptr.add((i0 + r) * cols + j0) };
+                            for (c, dst_row) in tile.iter_mut().enumerate().take(j_cnt) {
+                                dst_row[r].write(unsafe { *srow.add(c) });
+                            }
+                        }
+                        for (c, src_row) in tile.iter().enumerate().take(j_cnt) {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    src_row.as_ptr().cast::<T>(),
+                                    dst.add((j0 + c) * rows + i0),
+                                    i_cnt,
+                                );
                             }
                         }
                     }
-                    j0 += BLOCK;
+                    j0 += TILE;
                 }
             }
         };
 
-        let row_blocks = rows.div_ceil(BLOCK);
+        let row_blocks = rows.div_ceil(TILE);
         let pool = crate::thread_pool::global_pool();
         if total >= 65_536 && row_blocks >= 4 && pool.num_threads() > 1 {
-            let max_t = pool.num_threads().min(4);
-            let blocks_per_task = row_blocks.div_ceil(max_t * 4);
-            let num_tasks = row_blocks.div_ceil(blocks_per_task);
-            pool.parallel_for_capped(max_t, num_tasks, |tid| {
+            let num_tasks = (pool.num_threads() * 4).min(row_blocks);
+            let blocks_per_task = row_blocks.div_ceil(num_tasks);
+            let actual_tasks = row_blocks.div_ceil(blocks_per_task);
+            pool.parallel_for(actual_tasks, |tid| {
                 let b0 = tid * blocks_per_task;
                 let b1 = (b0 + blocks_per_task).min(row_blocks);
                 transpose_row_blocks(b0, b1);
@@ -706,6 +736,31 @@ impl<T: Ring> Matrix<T> {
                 expected: self.shape(),
                 actual: rhs.shape(),
             });
+        }
+        let len = self.data.len();
+        let pool = crate::thread_pool::global_pool();
+        if len >= 131_072 && pool.num_threads() > 1 {
+            let n_chunks = pool.num_threads().min(16);
+            let chunk = len.div_ceil(n_chunks);
+            let actual = len.div_ceil(chunk);
+            let mut partials = [T::zero(); 16];
+            let p_ptr = crate::gemm::SyncMutPtr(partials.as_mut_ptr());
+            let a = self.data.as_slice();
+            let b = rhs.data.as_slice();
+            pool.parallel_for(actual, |tid| {
+                let start = tid * chunk;
+                let end = (start + chunk).min(len);
+                let val = T::dot_contiguous(&a[start..end], &b[start..end]);
+                unsafe {
+                    let p = p_ptr;
+                    *p.0.add(tid) = val;
+                }
+            });
+            let mut sum = T::zero();
+            for &v in &partials[..actual] {
+                sum += v;
+            }
+            return Ok(sum);
         }
         Ok(T::dot_contiguous(&self.data, &rhs.data))
     }
