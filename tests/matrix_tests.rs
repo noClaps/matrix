@@ -970,3 +970,53 @@ fn test_safety_and_panic_propagation() {
     assert_eq!(kron.shape(), (256, 256));
     assert!((kron[(3 * 16 + 5, 7 * 16 + 11)] - ka[(3, 7)] * kb[(5, 11)]).abs() < 1e-12);
 }
+
+#[test]
+fn test_ring_stride_and_size_overflow_checks() {
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut c = [0.0f64; 4];
+            f64::gemm_microkernel(0, 1.0, &[], &[], 0.0, &mut c, usize::MAX / 2 + 1, 1, 3, 1);
+        })
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut c = [Complex::new(0.0f64, 0.0); 4];
+            f64::complex_gemm_microkernel(
+                0,
+                Complex::new(1.0, 0.0),
+                &[],
+                &[],
+                Complex::new(0.0, 0.0),
+                &mut c,
+                usize::MAX / 2 + 1,
+                1,
+                3,
+                1,
+            );
+        })
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut strip = [[0.0f32; 8]; 1];
+            f32::pack_8_rows_to_strip(&[], usize::MAX / 8 + 1, &mut strip);
+        })
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut strip = [[0.0f64; 8]; 1];
+            f64::pack_8_rows_to_strip(&[], usize::MAX / 8 + 1, &mut strip);
+        })
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut dst = [0.0f64; 1];
+            f64::unpack_8_rows_from_strip(&[], &mut dst, usize::MAX / 8 + 1);
+        })
+        .is_err()
+    );
+}

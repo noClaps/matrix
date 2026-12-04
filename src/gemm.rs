@@ -836,76 +836,69 @@ fn pack_a<T: Ring>(a: SubMatRef<'_, T>, out: &mut [T]) {
         return;
     }
     let zero = T::zero();
-    // SAFETY: `SubMatRef` guarantees every `(r, p)` in `0..mc × 0..kc` is valid to read,
-    // and the upfront assertion guarantees `out` holds at least `panels * kc * mr` elements.
-    unsafe {
-        let a_ptr = a.as_ptr();
-        let mut dst = out.as_mut_ptr();
-        let mut i = 0;
-        if a_row_stride == 1 {
-            // Fast path when A is transposed / column-major (`a_row_stride == 1`): contiguous copy!
-            while i + mr <= mc {
-                for p in 0..kc {
-                    std::ptr::copy_nonoverlapping(a_ptr.add(i + p * a_col_stride), dst, mr);
-                    dst = dst.add(mr);
-                }
-                i += mr;
+    let mut dst_off = 0;
+    let mut i = 0;
+
+    if a_row_stride == 1 {
+        // Fast path when A is transposed / column-major (`a_row_stride == 1`): contiguous slices!
+        let a_t = a.t();
+        while i + mr <= mc {
+            for p in 0..kc {
+                let col = a_t.row(p);
+                out[dst_off..dst_off + mr].copy_from_slice(&col[i..i + mr]);
+                dst_off += mr;
             }
-            if i < mc {
-                let rem = mc - i;
-                for p in 0..kc {
-                    std::ptr::copy_nonoverlapping(a_ptr.add(i + p * a_col_stride), dst, rem);
-                    for r in rem..mr {
-                        *dst.add(r) = zero;
-                    }
-                    dst = dst.add(mr);
-                }
+            i += mr;
+        }
+        if i < mc {
+            let rem = mc - i;
+            for p in 0..kc {
+                let col = a_t.row(p);
+                out[dst_off..dst_off + rem].copy_from_slice(&col[i..i + rem]);
+                out[dst_off + rem..dst_off + mr].fill(zero);
+                dst_off += mr;
             }
-        } else if a_col_stride == 1 {
-            // Fast SIMD-transposed path when A is row-major (`a_col_stride == 1`)
-            while i + mr <= mc {
-                let base = a_ptr.add(i * a_row_stride);
-                T::pack_a_panel_row_major(kc, base, a_row_stride, dst);
-                dst = dst.add(kc * mr);
-                i += mr;
+        }
+    } else if a_col_stride == 1 {
+        // Fast SIMD-transposed path when A is row-major (`a_col_stride == 1`)
+        while i + mr <= mc {
+            // SAFETY: `SubMatRef` guarantees all `(i..i+mr, 0..kc)` are valid to read,
+            // and the upfront assertion guarantees `out[dst_off..dst_off + kc * mr]` is in bounds.
+            unsafe {
+                let base = a.as_ptr().add(i * a_row_stride);
+                T::pack_a_panel_row_major(kc, base, a_row_stride, out.as_mut_ptr().add(dst_off));
             }
-            if i < mc {
-                let rem = mc - i;
-                let base = a_ptr.add(i * a_row_stride);
-                for p in 0..kc {
-                    let col_ptr = base.add(p);
-                    for r in 0..rem {
-                        *dst.add(r) = *col_ptr.add(r * a_row_stride);
-                    }
-                    for r in rem..mr {
-                        *dst.add(r) = zero;
-                    }
-                    dst = dst.add(mr);
+            dst_off += kc * mr;
+            i += mr;
+        }
+        if i < mc {
+            let rem = mc - i;
+            for p in 0..kc {
+                for r in 0..rem {
+                    out[dst_off + r] = a.row(i + r)[p];
                 }
+                out[dst_off + rem..dst_off + mr].fill(zero);
+                dst_off += mr;
             }
-        } else {
-            while i + mr <= mc {
-                for p in 0..kc {
-                    let col_off = p * a_col_stride;
-                    for r in 0..mr {
-                        *dst.add(r) = *a_ptr.add((i + r) * a_row_stride + col_off);
-                    }
-                    dst = dst.add(mr);
+        }
+    } else {
+        while i + mr <= mc {
+            for p in 0..kc {
+                for r in 0..mr {
+                    out[dst_off + r] = a.get(i + r, p);
                 }
-                i += mr;
+                dst_off += mr;
             }
-            if i < mc {
-                let rem = mc - i;
-                for p in 0..kc {
-                    let col_off = p * a_col_stride;
-                    for r in 0..rem {
-                        *dst.add(r) = *a_ptr.add((i + r) * a_row_stride + col_off);
-                    }
-                    for r in rem..mr {
-                        *dst.add(r) = zero;
-                    }
-                    dst = dst.add(mr);
+            i += mr;
+        }
+        if i < mc {
+            let rem = mc - i;
+            for p in 0..kc {
+                for r in 0..rem {
+                    out[dst_off + r] = a.get(i + r, p);
                 }
+                out[dst_off + rem..dst_off + mr].fill(zero);
+                dst_off += mr;
             }
         }
     }
@@ -926,94 +919,83 @@ fn pack_b<T: Ring>(b: SubMatRef<'_, T>, out: &mut [T]) {
         return;
     }
     let zero = T::zero();
-    // SAFETY: `SubMatRef` guarantees every `(p, c)` in `0..kc × 0..nc` is valid to read,
-    // and the upfront assertion guarantees `out` holds at least `panels * kc * nr` elements.
-    unsafe {
-        let b_ptr = b.as_ptr();
-        let mut dst = out.as_mut_ptr();
+
+    if b_col_stride == 1 {
+        const STRIP: usize = 8;
+        // Fast path when B is row-major (`b_col_stride == 1`):
+        // Stream sequentially across each row `p` in strips of up to 8 panels so every
+        // 64-byte cache line of `B` is consumed contiguously (avoids L1/TLB thrashing
+        // when `b_row_stride` is a large power-of-2 multiple like 16 KiB).
+        let full_panels = nc / nr;
+        let mut p_blk = 0;
+        while p_blk < full_panels {
+            let p_cnt = (full_panels - p_blk).min(STRIP);
+            let j_base = p_blk * nr;
+            let out_strip = &mut out[p_blk * kc * nr..(p_blk + p_cnt) * kc * nr];
+            for p in 0..kc {
+                let src_row = &b.row(p)[j_base..j_base + p_cnt * nr];
+                for q in 0..p_cnt {
+                    let d_off = q * kc * nr + p * nr;
+                    out_strip[d_off..d_off + nr].copy_from_slice(&src_row[q * nr..q * nr + nr]);
+                }
+            }
+            p_blk += p_cnt;
+        }
+        let j = full_panels * nr;
+        if j < nc {
+            let rem = nc - j;
+            let out_rem = &mut out[full_panels * kc * nr..(full_panels + 1) * kc * nr];
+            for p in 0..kc {
+                let dst = &mut out_rem[p * nr..(p + 1) * nr];
+                dst[..rem].copy_from_slice(&b.row(p)[j..j + rem]);
+                dst[rem..].fill(zero);
+            }
+        }
+    } else if b_row_stride == 1 {
+        // Fast SIMD-transposed path when B is transposed / column-major (`b_row_stride == 1`)
+        let mut dst_off = 0;
         let mut j = 0;
-        if b_col_stride == 1 {
-            const STRIP: usize = 8;
-            // Fast path when B is row-major (`b_col_stride == 1`):
-            // Stream sequentially across each row `p` in strips of up to 8 panels so every
-            // 64-byte cache line of `B` is consumed contiguously (avoids L1/TLB thrashing
-            // when `b_row_stride` is a large power-of-2 multiple like 16 KiB).
-            let full_panels = nc / nr;
-            let mut p_blk = 0;
-            while p_blk < full_panels {
-                let p_cnt = (full_panels - p_blk).min(STRIP);
-                let j_base = p_blk * nr;
-                let dst_base = dst.add(p_blk * kc * nr);
-                for p in 0..kc {
-                    let src_row = b_ptr.add(p * b_row_stride + j_base);
-                    let dst_p = dst_base.add(p * nr);
-                    for q in 0..p_cnt {
-                        std::ptr::copy_nonoverlapping(
-                            src_row.add(q * nr),
-                            dst_p.add(q * kc * nr),
-                            nr,
-                        );
-                    }
-                }
-                p_blk += p_cnt;
+        while j + nr <= nc {
+            // SAFETY: `SubMatRef` guarantees all `(0..kc, j..j+nr)` are valid to read,
+            // and the upfront assertion guarantees `out[dst_off..dst_off + kc * nr]` is in bounds.
+            unsafe {
+                let base = b.as_ptr().add(j * b_col_stride);
+                T::pack_b_panel_col_major(kc, base, b_col_stride, out.as_mut_ptr().add(dst_off));
             }
-            j = full_panels * nr;
-            dst = dst.add(full_panels * kc * nr);
-            if j < nc {
-                let rem = nc - j;
-                for p in 0..kc {
-                    std::ptr::copy_nonoverlapping(b_ptr.add(p * b_row_stride + j), dst, rem);
-                    for col in rem..nr {
-                        *dst.add(col) = zero;
-                    }
-                    dst = dst.add(nr);
+            dst_off += kc * nr;
+            j += nr;
+        }
+        if j < nc {
+            let rem = nc - j;
+            let b_t = b.t();
+            for p in 0..kc {
+                for col in 0..rem {
+                    out[dst_off + col] = b_t.row(j + col)[p];
                 }
+                out[dst_off + rem..dst_off + nr].fill(zero);
+                dst_off += nr;
             }
-        } else if b_row_stride == 1 {
-            // Fast SIMD-transposed path when B is transposed / column-major (`b_row_stride == 1`)
-            while j + nr <= nc {
-                let base = b_ptr.add(j * b_col_stride);
-                T::pack_b_panel_col_major(kc, base, b_col_stride, dst);
-                dst = dst.add(kc * nr);
-                j += nr;
-            }
-            if j < nc {
-                let rem = nc - j;
-                let base = b_ptr.add(j * b_col_stride);
-                for p in 0..kc {
-                    let row_ptr = base.add(p);
-                    for col in 0..rem {
-                        *dst.add(col) = *row_ptr.add(col * b_col_stride);
-                    }
-                    for col in rem..nr {
-                        *dst.add(col) = zero;
-                    }
-                    dst = dst.add(nr);
+        }
+    } else {
+        let mut dst_off = 0;
+        let mut j = 0;
+        while j + nr <= nc {
+            for p in 0..kc {
+                for col in 0..nr {
+                    out[dst_off + col] = b.get(p, j + col);
                 }
+                dst_off += nr;
             }
-        } else {
-            while j + nr <= nc {
-                for p in 0..kc {
-                    let row_off = p * b_row_stride;
-                    for col in 0..nr {
-                        *dst.add(col) = *b_ptr.add(row_off + (j + col) * b_col_stride);
-                    }
-                    dst = dst.add(nr);
+            j += nr;
+        }
+        if j < nc {
+            let rem = nc - j;
+            for p in 0..kc {
+                for col in 0..rem {
+                    out[dst_off + col] = b.get(p, j + col);
                 }
-                j += nr;
-            }
-            if j < nc {
-                let rem = nc - j;
-                for p in 0..kc {
-                    let row_off = p * b_row_stride;
-                    for col in 0..rem {
-                        *dst.add(col) = *b_ptr.add(row_off + (j + col) * b_col_stride);
-                    }
-                    for col in rem..nr {
-                        *dst.add(col) = zero;
-                    }
-                    dst = dst.add(nr);
-                }
+                out[dst_off + rem..dst_off + nr].fill(zero);
+                dst_off += nr;
             }
         }
     }

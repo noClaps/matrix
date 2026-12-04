@@ -122,6 +122,7 @@ pub trait Ring:
     /// # Safety
     /// Caller must ensure `src` is valid for reads up to `(GEMM_MR - 1) * row_stride + kc`
     /// elements and `dst` is valid for writes of `kc * GEMM_MR` elements.
+    #[doc(hidden)]
     #[inline]
     unsafe fn pack_a_panel_row_major(
         kc: usize,
@@ -146,12 +147,45 @@ pub trait Ring:
     /// 8-lane column strips `strip[col][lane] = src[lane * cols + col]`.
     #[inline]
     fn pack_8_rows_to_strip(src: &[Self], cols: usize, strip: &mut [[Self; 8]]) {
-        assert!(src.len() >= 8 * cols && strip.len() >= cols);
-        for lane in 0..8 {
-            let row = &src[lane * cols..(lane + 1) * cols];
-            for (c, &val) in row.iter().enumerate() {
-                strip[c][lane] = val;
-            }
+        let total = cols
+            .checked_mul(8)
+            .expect("pack_8_rows_to_strip size overflow");
+        assert!(src.len() >= total && strip.len() >= cols);
+        let r0 = &src[0..cols];
+        let r1 = &src[cols..2 * cols];
+        let r2 = &src[2 * cols..3 * cols];
+        let r3 = &src[3 * cols..4 * cols];
+        let r4 = &src[4 * cols..5 * cols];
+        let r5 = &src[5 * cols..6 * cols];
+        let r6 = &src[6 * cols..7 * cols];
+        let r7 = &src[7 * cols..8 * cols];
+        let (s2, srem) = strip[..cols].as_chunks_mut::<2>();
+        let n = s2.len();
+        let c0 = &r0.as_chunks::<2>().0[..n];
+        let c1 = &r1.as_chunks::<2>().0[..n];
+        let c2 = &r2.as_chunks::<2>().0[..n];
+        let c3 = &r3.as_chunks::<2>().0[..n];
+        let c4 = &r4.as_chunks::<2>().0[..n];
+        let c5 = &r5.as_chunks::<2>().0[..n];
+        let c6 = &r6.as_chunks::<2>().0[..n];
+        let c7 = &r7.as_chunks::<2>().0[..n];
+        for i in 0..n {
+            let a0 = c0[i];
+            let a1 = c1[i];
+            let a2 = c2[i];
+            let a3 = c3[i];
+            let a4 = c4[i];
+            let a5 = c5[i];
+            let a6 = c6[i];
+            let a7 = c7[i];
+            s2[i][0] = [a0[0], a1[0], a2[0], a3[0], a4[0], a5[0], a6[0], a7[0]];
+            s2[i][1] = [a0[1], a1[1], a2[1], a3[1], a4[1], a5[1], a6[1], a7[1]];
+        }
+        if let Some(last) = srem.first_mut() {
+            let col = n * 2;
+            *last = [
+                r0[col], r1[col], r2[col], r3[col], r4[col], r5[col], r6[col], r7[col],
+            ];
         }
     }
 
@@ -159,7 +193,10 @@ pub trait Ring:
     /// row-major rows (`dst` of length `>= 8 * cols`).
     #[inline]
     fn unpack_8_rows_from_strip(strip: &[[Self; 8]], dst: &mut [Self], cols: usize) {
-        assert!(strip.len() >= cols && dst.len() >= 8 * cols);
+        let total = cols
+            .checked_mul(8)
+            .expect("unpack_8_rows_from_strip size overflow");
+        assert!(strip.len() >= cols && dst.len() >= total);
         for lane in 0..8 {
             let row = &mut dst[lane * cols..(lane + 1) * cols];
             for (c, cell) in row.iter_mut().enumerate() {
@@ -174,6 +211,7 @@ pub trait Ring:
     /// # Safety
     /// Caller must ensure `src` is valid for reads up to `(GEMM_NR - 1) * col_stride + kc`
     /// elements and `dst` is valid for writes of `kc * GEMM_NR` elements.
+    #[doc(hidden)]
     #[inline]
     unsafe fn pack_b_panel_col_major(
         kc: usize,
@@ -215,7 +253,11 @@ pub trait Ring:
         nr_eff: usize,
     ) {
         if mr_eff > 0 && nr_eff > 0 {
-            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < c.len());
+            let max_idx = (mr_eff - 1)
+                .checked_mul(c_row_stride)
+                .and_then(|r| r.checked_add((nr_eff - 1).checked_mul(c_col_stride)?))
+                .expect("gemm_microkernel stride overflow");
+            assert!(max_idx < c.len(), "gemm_microkernel output out of bounds");
         }
         // SAFETY: Upfront assertion verifies every `(i, j)` in `0..mr_eff × 0..nr_eff`
         // lies within `c`, which is exclusively borrowed.
@@ -295,20 +337,16 @@ pub trait Ring:
     /// Dot product of two equal-length contiguous slices.
     #[inline]
     fn dot_contiguous(a: &[Self], b: &[Self]) -> Self {
-        debug_assert_eq!(a.len(), b.len());
-        let mut s0 = Self::zero();
-        let mut s1 = Self::zero();
-        let mut s2 = Self::zero();
-        let mut s3 = Self::zero();
-        let (chunks_a, rem_a) = a.as_chunks::<4>();
-        let (chunks_b, rem_b) = b.as_chunks::<4>();
+        assert_eq!(a.len(), b.len());
+        let mut s = [Self::zero(); 8];
+        let (chunks_a, rem_a) = a.as_chunks::<8>();
+        let (chunks_b, rem_b) = b.as_chunks::<8>();
         for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
-            s0 = ca[0].mul_add(cb[0], s0);
-            s1 = ca[1].mul_add(cb[1], s1);
-            s2 = ca[2].mul_add(cb[2], s2);
-            s3 = ca[3].mul_add(cb[3], s3);
+            for i in 0..8 {
+                s[i] = ca[i].mul_add(cb[i], s[i]);
+            }
         }
-        let mut sum = (s0 + s1) + (s2 + s3);
+        let mut sum = ((s[0] + s[2]) + (s[4] + s[6])) + ((s[1] + s[3]) + (s[5] + s[7]));
         for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
             sum = x.mul_add(y, sum);
         }
@@ -367,10 +405,22 @@ pub trait Ring:
     /// computes `dot(row, v)` while updating `y[j] += vr * row[j]` in one read of `row`.
     #[inline]
     fn symv_lower_row(row: &[Self], v: &[Self], y: &mut [Self], vr: Self) -> Self {
-        debug_assert_eq!(row.len(), v.len());
-        debug_assert_eq!(row.len(), y.len());
-        let mut dot = Self::zero();
-        for ((&a, &vj), yj) in row.iter().zip(v.iter()).zip(y.iter_mut()) {
+        let len = row.len();
+        assert_eq!(len, v.len());
+        assert_eq!(len, y.len());
+        let mut d = [Self::zero(); 8];
+        let (cr, tr) = row.as_chunks::<8>();
+        let (cv, tv) = v.as_chunks::<8>();
+        let (cy, ty) = y.as_chunks_mut::<8>();
+        for ((rc, vc), yc) in cr.iter().zip(cv).zip(cy) {
+            for k in 0..8 {
+                let a = rc[k];
+                d[k] = a.mul_add(vc[k], d[k]);
+                yc[k] = vr.mul_add(a, yc[k]);
+            }
+        }
+        let mut dot = ((d[0] + d[2]) + (d[4] + d[6])) + ((d[1] + d[3]) + (d[5] + d[7]));
+        for ((&a, &vj), yj) in tr.iter().zip(tv).zip(ty) {
             dot = a.mul_add(vj, dot);
             *yj = vr.mul_add(a, *yj);
         }
@@ -446,14 +496,29 @@ pub trait Ring:
         y: &mut [Self],
     ) {
         let len = y.len();
-        debug_assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
-        for j in 0..len {
-            let mut yj = y[j];
-            yj = a[0].mul_add(r0[j], yj);
-            yj = a[1].mul_add(r1[j], yj);
-            yj = a[2].mul_add(r2[j], yj);
-            yj = a[3].mul_add(r3[j], yj);
-            y[j] = yj;
+        assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
+        let (cy, ry) = y.as_chunks_mut::<4>();
+        let (c0, t0) = r0.as_chunks::<4>();
+        let (c1, t1) = r1.as_chunks::<4>();
+        let (c2, t2) = r2.as_chunks::<4>();
+        let (c3, t3) = r3.as_chunks::<4>();
+        for ((((yc, x0), x1), x2), x3) in cy.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
+            for k in 0..4 {
+                let mut yk = yc[k];
+                yk = a[0].mul_add(x0[k], yk);
+                yk = a[1].mul_add(x1[k], yk);
+                yk = a[2].mul_add(x2[k], yk);
+                yk = a[3].mul_add(x3[k], yk);
+                yc[k] = yk;
+            }
+        }
+        for ((((yk, &x0), &x1), &x2), &x3) in ry.iter_mut().zip(t0).zip(t1).zip(t2).zip(t3) {
+            let mut v = *yk;
+            v = a[0].mul_add(x0, v);
+            v = a[1].mul_add(x1, v);
+            v = a[2].mul_add(x2, v);
+            v = a[3].mul_add(x3, v);
+            *yk = v;
         }
     }
 
@@ -465,32 +530,64 @@ pub trait Ring:
     /// Panics if any `(i1, i2)` in `rots` is out of bounds for `strip` or if `i1 == i2`.
     #[inline]
     fn apply_givens_8_batch(strip: &mut [[Self; 8]], rots: &[(u32, u32, Self, Self)]) {
-        for &(i1, i2, c, s) in rots {
-            let idx1 = i1 as usize;
-            let idx2 = i2 as usize;
-            assert!(idx1 < strip.len() && idx2 < strip.len() && idx1 != idx2);
-            let a = strip[idx1];
-            let b = strip[idx2];
-            for k in 0..8 {
-                strip[idx1][k] = c * a[k] + s * b[k];
-                strip[idx2][k] = c * b[k] - s * a[k];
+        let len = rots.len();
+        let mut t = 0;
+        while t < len {
+            let (mut i1, mut i2, mut c, mut s) = rots[t];
+            assert!(
+                i1 != i2,
+                "Givens rotation indices ({i1}, {i2}) must be distinct"
+            );
+            let mut a = strip[i1 as usize];
+            loop {
+                let b = strip[i2 as usize];
+                let neg_s = Self::zero() - s;
+                let mut out1 = [Self::zero(); 8];
+                let mut next_a = [Self::zero(); 8];
+                for k in 0..8 {
+                    out1[k] = s.mul_add(b[k], c * a[k]);
+                    next_a[k] = neg_s.mul_add(a[k], c * b[k]);
+                }
+                strip[i1 as usize] = out1;
+                a = next_a;
+                t += 1;
+                if t < len {
+                    let next = rots[t];
+                    if next.0 == i2 && next.1 != i2 {
+                        i1 = i2;
+                        i2 = next.1;
+                        c = next.2;
+                        s = next.3;
+                        continue;
+                    }
+                }
+                strip[i2 as usize] = a;
+                break;
             }
         }
     }
 
-    /// Specialized 4×4 row-major matrix multiplication `lhs * rhs` (length-16 arrays).
-    /// Primitive floating-point types override this with pairwise-tree SIMD kernels.
+    /// Specialized 4×4 row-major matrix multiplication `lhs * rhs` (length-16 arrays)
+    /// using a pairwise tree `(a0*b0 + a1*b1) + (a2*b2 + a3*b3)` that auto-vectorizes
+    /// cleanly across architectures.
     #[inline(always)]
     #[allow(clippy::inline_always)]
     #[must_use]
     fn matmul_4x4_flat(lhs: &[Self; 16], rhs: &[Self; 16]) -> [Self; 16] {
         let mut out = [Self::zero(); 16];
+        let b0 = [rhs[0], rhs[1], rhs[2], rhs[3]];
+        let b1 = [rhs[4], rhs[5], rhs[6], rhs[7]];
+        let b2 = [rhs[8], rhs[9], rhs[10], rhs[11]];
+        let b3 = [rhs[12], rhs[13], rhs[14], rhs[15]];
         for i in 0..4 {
-            for k in 0..4 {
-                let aik = lhs[i * 4 + k];
-                for j in 0..4 {
-                    out[i * 4 + j] = aik.mul_add(rhs[k * 4 + j], out[i * 4 + j]);
-                }
+            let a0 = lhs[i * 4];
+            let a1 = lhs[i * 4 + 1];
+            let a2 = lhs[i * 4 + 2];
+            let a3 = lhs[i * 4 + 3];
+            for j in 0..4 {
+                let lo = a1.mul_add(b1[j], a0 * b0[j]);
+                let hi = a3.mul_add(b3[j], a2 * b2[j]);
+                out[i * 4 + j] = lo + hi;
             }
         }
         out
@@ -543,7 +640,14 @@ pub trait Ring:
         nr_eff: usize,
     ) {
         if mr_eff > 0 && nr_eff > 0 {
-            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < c.len());
+            let max_idx = (mr_eff - 1)
+                .checked_mul(c_row_stride)
+                .and_then(|r| r.checked_add((nr_eff - 1).checked_mul(c_col_stride)?))
+                .expect("complex_gemm_microkernel stride overflow");
+            assert!(
+                max_idx < c.len(),
+                "complex_gemm_microkernel output out of bounds"
+            );
         }
         unsafe {
             Self::complex_gemm_microkernel_ptr(

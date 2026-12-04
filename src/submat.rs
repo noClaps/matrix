@@ -71,8 +71,7 @@ impl<'a, T> SubMatRef<'a, T> {
                 _marker: PhantomData,
             };
         }
-        // SAFETY: `MatrixView` guarantees `offset` and all `(r, c)` elements lie within `view.data`.
-        let ptr = unsafe { NonNull::new_unchecked(view.data.as_ptr().add(view.offset).cast_mut()) };
+        let ptr = NonNull::from_ref(view.data_from_offset()).cast::<T>();
         Self {
             ptr,
             rows,
@@ -107,8 +106,7 @@ impl<'a, T> SubMatRef<'a, T> {
             .and_then(|v| v.checked_add((cols - 1).checked_mul(cs)?))
             .expect("SubMatRef stride overflow");
         assert!(max_idx < data.len(), "SubMatRef out of slice bounds");
-        // SAFETY: `data` is non-empty (since `max_idx < data.len()`), so `as_ptr()` is non-null.
-        let ptr = unsafe { NonNull::new_unchecked(data.as_ptr().cast_mut()) };
+        let ptr = NonNull::from_ref(data).cast::<T>();
         Self {
             ptr,
             rows,
@@ -166,7 +164,10 @@ impl<'a, T> SubMatRef<'a, T> {
     /// Zero-copy submatrix view at `(r0..r0+rows, c0..c0+cols)`.
     #[inline]
     pub(crate) fn submatrix(&self, r0: usize, c0: usize, rows: usize, cols: usize) -> Self {
-        assert!(r0 + rows <= self.rows && c0 + cols <= self.cols);
+        assert!(
+            r0.checked_add(rows).is_some_and(|e| e <= self.rows)
+                && c0.checked_add(cols).is_some_and(|e| e <= self.cols)
+        );
         if rows == 0 || cols == 0 {
             return Self {
                 ptr: NonNull::dangling(),
@@ -178,8 +179,7 @@ impl<'a, T> SubMatRef<'a, T> {
             };
         }
         // SAFETY: `r0 < self.rows` and `c0 < self.cols`, so `(r0, c0)` is within the parent view.
-        let ptr =
-            unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(r0 * self.rs + c0 * self.cs)) };
+        let ptr = unsafe { self.ptr.add(r0 * self.rs + c0 * self.cs) };
         Self {
             ptr,
             rows,
@@ -282,8 +282,7 @@ impl<'a, T> SubMatMut<'a, T> {
             .and_then(|v| v.checked_add(cols - 1))
             .expect("SubMatMut stride overflow");
         assert!(max_idx < data.len(), "SubMatMut out of slice bounds");
-        // SAFETY: `data` is non-empty and exclusively borrowed for `'a`.
-        let ptr = unsafe { NonNull::new_unchecked(data.as_mut_ptr()) };
+        let ptr = NonNull::from_mut(data).cast::<T>();
         Self {
             ptr,
             rows,
@@ -313,9 +312,7 @@ impl<'a, T> SubMatMut<'a, T> {
                 _marker: PhantomData,
             });
         }
-        // SAFETY: `MatrixViewMut` validated all `(r, c)` lie within `view.data`, and
-        // `is_non_aliasing_strides` verified every `(r, c)` maps to a distinct element.
-        let ptr = unsafe { NonNull::new_unchecked(view.data.as_mut_ptr().add(view.offset)) };
+        let ptr = NonNull::from_mut(view.data_from_offset_mut()).cast::<T>();
         Some(Self {
             ptr,
             rows,
@@ -380,7 +377,10 @@ impl<'a, T> SubMatMut<'a, T> {
     /// Consumes and returns a submatrix at `(r0..r0+rows, c0..c0+cols)`.
     #[inline]
     pub(crate) fn submatrix_mut(self, r0: usize, c0: usize, rows: usize, cols: usize) -> Self {
-        assert!(r0 + rows <= self.rows && c0 + cols <= self.cols);
+        assert!(
+            r0.checked_add(rows).is_some_and(|e| e <= self.rows)
+                && c0.checked_add(cols).is_some_and(|e| e <= self.cols)
+        );
         if rows == 0 || cols == 0 {
             return Self {
                 ptr: NonNull::dangling(),
@@ -392,8 +392,7 @@ impl<'a, T> SubMatMut<'a, T> {
             };
         }
         // SAFETY: Subrectangle lies within the exclusively owned parent view.
-        let ptr =
-            unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(r0 * self.rs + c0 * self.cs)) };
+        let ptr = unsafe { self.ptr.add(r0 * self.rs + c0 * self.cs) };
         Self {
             ptr,
             rows,
@@ -439,7 +438,7 @@ impl<'a, T> SubMatMut<'a, T> {
             }
         } else {
             // SAFETY: Non-aliasing parent view ensures rows `0..mid` and `mid..rows` are disjoint.
-            let ptr = unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(mid * self.rs)) };
+            let ptr = unsafe { self.ptr.add(mid * self.rs) };
             Self {
                 ptr,
                 rows: bot_rows,
@@ -487,7 +486,7 @@ impl<'a, T> SubMatMut<'a, T> {
             }
         } else {
             // SAFETY: Non-aliasing parent view ensures cols `0..mid` and `mid..cols` are disjoint.
-            let ptr = unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(mid * self.cs)) };
+            let ptr = unsafe { self.ptr.add(mid * self.cs) };
             Self {
                 ptr,
                 rows: self.rows,
@@ -563,7 +562,7 @@ impl<'a, T> SubMatMut<'a, T> {
     /// Returns mutable slices for 4 consecutive rows `r..r+4` (requires `cs == 1`).
     #[inline]
     pub(crate) fn rows4_mut(&mut self, r: usize) -> (&mut [T], &mut [T], &mut [T], &mut [T]) {
-        assert!(r + 4 <= self.rows && self.cs == 1);
+        assert!(r.checked_add(4).is_some_and(|e| e <= self.rows) && self.cs == 1);
         if self.cols == 0 {
             return (&mut [], &mut [], &mut [], &mut []);
         }
@@ -588,13 +587,9 @@ impl<'a, T> SubMatMut<'a, T> {
         if r1 == r2 || self.cols == 0 {
             return;
         }
-        let p = self.ptr.as_ptr();
-        // SAFETY: `r1 != r2` and non-aliasing view guarantees the two row slices are disjoint.
-        unsafe {
-            let s1 = std::slice::from_raw_parts_mut(p.add(r1 * self.rs), self.cols);
-            let s2 = std::slice::from_raw_parts_mut(p.add(r2 * self.rs), self.cols);
-            s1.swap_with_slice(s2);
-        }
+        let (lo, hi) = if r1 < r2 { (r1, r2) } else { (r2, r1) };
+        let (mut top, mut bot) = self.rb_mut().split_at_row_mut(hi);
+        top.row_mut(lo).swap_with_slice(bot.row_mut(0));
     }
 
     /// Dispatches disjoint row chunks of height `chunk_rows` in parallel across the global pool.
@@ -619,7 +614,7 @@ impl<'a, T> SubMatMut<'a, T> {
             let b = base;
             // SAFETY: Each `tid` is unique; row ranges `[r0..r0+r_cnt)` are pairwise disjoint
             // within the exclusively borrowed non-aliasing `SubMatMut`.
-            let ptr = unsafe { NonNull::new_unchecked(b.0.as_ptr().add(r0 * rs)) };
+            let ptr = unsafe { b.0.add(r0 * rs) };
             let sub = SubMatMut {
                 ptr,
                 rows: r_cnt,
@@ -654,7 +649,7 @@ impl<'a, T> SubMatMut<'a, T> {
             let b = base;
             // SAFETY: Each `tid` is unique; column ranges `[c0..c0+c_cnt)` are pairwise disjoint
             // within the exclusively borrowed non-aliasing `SubMatMut`.
-            let ptr = unsafe { NonNull::new_unchecked(b.0.as_ptr().add(c0 * cs)) };
+            let ptr = unsafe { b.0.add(c0 * cs) };
             let sub = SubMatMut {
                 ptr,
                 rows,

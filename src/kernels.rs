@@ -1,12 +1,36 @@
-//! Architecture-specialized SIMD micro-kernels and dot products for primitive types.
+//! Architecture-specialized SIMD micro-kernels and fused multi-row primitives for primitive types.
 //!
 //! Only kernels empirically verified to outperform safe Rust are implemented with
-//! `unsafe` SIMD intrinsics (GEMM micro-kernels for `f32`, `f64`, `i32`, and `dot`
-//! products for `f32`, `f64`). Elementwise ops (`add`, `sub`, `mul`, `scale`, `axpy`)
-//! use safe Rust defaults where LLVM auto-vectorization matches or beats intrinsics.
+//! `unsafe` SIMD intrinsics (GEMM micro-kernels for `f32`, `f64`, `i32`, `Complex<f64>`,
+//! fused 4-row `dot4_f64` / `symv_lower_4rows_f64`, and 4×4 NEON packing / `f64` unpacking).
+//! Elementwise ops (`add`, `sub`, `mul`, `scale`, `axpy`, `axpy4`), `dot`, `symv_lower_row`,
+//! `matmul_4x4_flat`, `apply_givens_8_batch`, and `f64::pack_8_rows_to_strip` use safe Rust
+//! where LLVM auto-vectorization matches or beats hand-written intrinsics.
 
 use crate::complex::Complex;
 use crate::traits::Ring;
+
+/// 16-accumulator safe `f32` dot product (matches 4 × 4-lane SIMD FMA throughput).
+#[inline]
+fn dot_f32_safe_16(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let mut s = [0.0f32; 16];
+    let (ca, ra) = a.as_chunks::<16>();
+    let (cb, rb) = b.as_chunks::<16>();
+    for (x, y) in ca.iter().zip(cb.iter()) {
+        for i in 0..16 {
+            s[i] = x[i].mul_add(y[i], s[i]);
+        }
+    }
+    let mut sum = ((s[0] + s[4]) + (s[8] + s[12]))
+        + ((s[1] + s[5]) + (s[9] + s[13]))
+        + ((s[2] + s[6]) + (s[10] + s[14]))
+        + ((s[3] + s[7]) + (s[11] + s[15]));
+    for (&x, &y) in ra.iter().zip(rb.iter()) {
+        sum = x.mul_add(y, sum);
+    }
+    sum
+}
 
 // ============================================================================
 // Portable Safe Micro-Kernel Fallbacks (used on non-NEON / non-AVX2 targets)
@@ -151,106 +175,15 @@ unsafe fn micro_i32_scalar_8x8(
 #[allow(clippy::inline_always)]
 mod neon {
     use std::arch::aarch64::{
-        float64x2x2_t, vaddq_f32, vaddq_f64, vaddq_s32, vaddvq_f32, vaddvq_f64, vcombine_f32,
-        vcombine_s32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vfmaq_f32, vfmaq_f64, vfmaq_laneq_f32,
+        float64x2x2_t, vaddq_f32, vaddq_f64, vaddq_s32, vaddvq_f64, vcombine_f32, vcombine_s32,
+        vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vfmaq_f32, vfmaq_f64, vfmaq_laneq_f32,
         vfmaq_laneq_f64, vfmsq_f64, vfmsq_laneq_f64, vget_high_f32, vget_high_s32, vget_low_f32,
         vget_low_s32, vld1q_f32, vld1q_f64, vld1q_s32, vld2q_f64, vmlaq_laneq_s32, vmlaq_s32,
-        vmulq_f32, vmulq_f64, vmulq_laneq_f32, vmulq_laneq_f64, vmulq_s32, vst1q_f32, vst1q_f64,
-        vst1q_s32, vst2q_f64, vtrn1q_f32, vtrn1q_f64, vtrn1q_s32, vtrn2q_f32, vtrn2q_f64,
-        vtrn2q_s32,
+        vmulq_f32, vmulq_f64, vmulq_s32, vst1q_f32, vst1q_f64, vst1q_s32, vst2q_f64, vtrn1q_f32,
+        vtrn1q_f64, vtrn1q_s32, vtrn2q_f32, vtrn2q_f64, vtrn2q_s32,
     };
 
     use crate::complex::Complex;
-
-    /// Pairwise-tree NEON 4×4 `f32` matmul: `(a0*b0 + a1*b1) + (a2*b2 + a3*b3)` reduces
-    /// critical-path latency from 15-16 cycles down to 10 cycles (mul + fma + add).
-    #[inline(always)]
-    pub fn matmul_4x4_f32(lhs: &[f32; 16], rhs: &[f32; 16]) -> [f32; 16] {
-        unsafe {
-            let lp = lhs.as_ptr();
-            let rp = rhs.as_ptr();
-
-            let b0 = vld1q_f32(rp);
-            let b1 = vld1q_f32(rp.add(4));
-            let b2 = vld1q_f32(rp.add(8));
-            let b3 = vld1q_f32(rp.add(12));
-
-            let a0 = vld1q_f32(lp);
-            let a1 = vld1q_f32(lp.add(4));
-            let a2 = vld1q_f32(lp.add(8));
-            let a3 = vld1q_f32(lp.add(12));
-
-            let r0 = vaddq_f32(
-                vfmaq_laneq_f32::<1>(vmulq_laneq_f32::<0>(b0, a0), b1, a0),
-                vfmaq_laneq_f32::<3>(vmulq_laneq_f32::<2>(b2, a0), b3, a0),
-            );
-            let r1 = vaddq_f32(
-                vfmaq_laneq_f32::<1>(vmulq_laneq_f32::<0>(b0, a1), b1, a1),
-                vfmaq_laneq_f32::<3>(vmulq_laneq_f32::<2>(b2, a1), b3, a1),
-            );
-            let r2 = vaddq_f32(
-                vfmaq_laneq_f32::<1>(vmulq_laneq_f32::<0>(b0, a2), b1, a2),
-                vfmaq_laneq_f32::<3>(vmulq_laneq_f32::<2>(b2, a2), b3, a2),
-            );
-            let r3 = vaddq_f32(
-                vfmaq_laneq_f32::<1>(vmulq_laneq_f32::<0>(b0, a3), b1, a3),
-                vfmaq_laneq_f32::<3>(vmulq_laneq_f32::<2>(b2, a3), b3, a3),
-            );
-
-            let mut out = std::mem::MaybeUninit::<[f32; 16]>::uninit();
-            let op = out.as_mut_ptr().cast::<f32>();
-            vst1q_f32(op, r0);
-            vst1q_f32(op.add(4), r1);
-            vst1q_f32(op.add(8), r2);
-            vst1q_f32(op.add(12), r3);
-            out.assume_init()
-        }
-    }
-
-    /// Pairwise-tree NEON 4×4 `f64` matmul: `(a0*b0 + a1*b1) + (a2*b2 + a3*b3)`,
-    /// unrolled row-by-row to stay within caller-saved NEON registers (<= 14 regs).
-    #[inline(always)]
-    pub fn matmul_4x4_f64(lhs: &[f64; 16], rhs: &[f64; 16]) -> [f64; 16] {
-        unsafe {
-            let lp = lhs.as_ptr();
-            let rp = rhs.as_ptr();
-
-            let b00 = vld1q_f64(rp);
-            let b01 = vld1q_f64(rp.add(2));
-            let b10 = vld1q_f64(rp.add(4));
-            let b11 = vld1q_f64(rp.add(6));
-            let b20 = vld1q_f64(rp.add(8));
-            let b21 = vld1q_f64(rp.add(10));
-            let b30 = vld1q_f64(rp.add(12));
-            let b31 = vld1q_f64(rp.add(14));
-
-            let mut out = std::mem::MaybeUninit::<[f64; 16]>::uninit();
-            let op = out.as_mut_ptr().cast::<f64>();
-
-            macro_rules! row4x4_f64 {
-                ($off:expr) => {{
-                    let a_lo = vld1q_f64(lp.add($off));
-                    let a_hi = vld1q_f64(lp.add($off + 2));
-                    let c0 = vaddq_f64(
-                        vfmaq_laneq_f64::<1>(vmulq_laneq_f64::<0>(b00, a_lo), b10, a_lo),
-                        vfmaq_laneq_f64::<1>(vmulq_laneq_f64::<0>(b20, a_hi), b30, a_hi),
-                    );
-                    let c1 = vaddq_f64(
-                        vfmaq_laneq_f64::<1>(vmulq_laneq_f64::<0>(b01, a_lo), b11, a_lo),
-                        vfmaq_laneq_f64::<1>(vmulq_laneq_f64::<0>(b21, a_hi), b31, a_hi),
-                    );
-                    vst1q_f64(op.add($off), c0);
-                    vst1q_f64(op.add($off + 2), c1);
-                }};
-            }
-
-            row4x4_f64!(0);
-            row4x4_f64!(4);
-            row4x4_f64!(8);
-            row4x4_f64!(12);
-            out.assume_init()
-        }
-    }
 
     /// NEON 4×4 f32 matrix transpose storing into `dst` with row stride `dst_stride`.
     #[inline(always)]
@@ -1312,123 +1245,6 @@ mod neon {
         }
     }
 
-    #[inline]
-    pub fn dot_f32(lhs: &[f32], rhs: &[f32]) -> f32 {
-        assert_eq!(lhs.len(), rhs.len());
-        let len = lhs.len();
-        unsafe {
-            let mut s0 = vdupq_n_f32(0.0);
-            let mut s1 = vdupq_n_f32(0.0);
-            let mut s2 = vdupq_n_f32(0.0);
-            let mut s3 = vdupq_n_f32(0.0);
-            let mut idx = 0;
-            let ap = lhs.as_ptr();
-            let bp = rhs.as_ptr();
-            while idx + 16 <= len {
-                s0 = vfmaq_f32(s0, vld1q_f32(ap.add(idx)), vld1q_f32(bp.add(idx)));
-                s1 = vfmaq_f32(s1, vld1q_f32(ap.add(idx + 4)), vld1q_f32(bp.add(idx + 4)));
-                s2 = vfmaq_f32(s2, vld1q_f32(ap.add(idx + 8)), vld1q_f32(bp.add(idx + 8)));
-                s3 = vfmaq_f32(s3, vld1q_f32(ap.add(idx + 12)), vld1q_f32(bp.add(idx + 12)));
-                idx += 16;
-            }
-            let total_vec = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
-            let mut sum = vaddvq_f32(total_vec);
-            while idx < len {
-                sum = (*ap.add(idx)).mul_add(*bp.add(idx), sum);
-                idx += 1;
-            }
-            sum
-        }
-    }
-
-    #[inline]
-    pub fn dot_f64(lhs: &[f64], rhs: &[f64]) -> f64 {
-        assert_eq!(lhs.len(), rhs.len());
-        let len = lhs.len();
-        unsafe {
-            let mut s0 = vdupq_n_f64(0.0);
-            let mut s1 = vdupq_n_f64(0.0);
-            let mut s2 = vdupq_n_f64(0.0);
-            let mut s3 = vdupq_n_f64(0.0);
-            let mut idx = 0;
-            let ap = lhs.as_ptr();
-            let bp = rhs.as_ptr();
-            while idx + 8 <= len {
-                s0 = vfmaq_f64(s0, vld1q_f64(ap.add(idx)), vld1q_f64(bp.add(idx)));
-                s1 = vfmaq_f64(s1, vld1q_f64(ap.add(idx + 2)), vld1q_f64(bp.add(idx + 2)));
-                s2 = vfmaq_f64(s2, vld1q_f64(ap.add(idx + 4)), vld1q_f64(bp.add(idx + 4)));
-                s3 = vfmaq_f64(s3, vld1q_f64(ap.add(idx + 6)), vld1q_f64(bp.add(idx + 6)));
-                idx += 8;
-            }
-            let total_vec = vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3));
-            let mut sum = vaddvq_f64(total_vec);
-            while idx < len {
-                sum = (*ap.add(idx)).mul_add(*bp.add(idx), sum);
-                idx += 1;
-            }
-            sum
-        }
-    }
-
-    #[inline]
-    pub fn symv_lower_row_f64(row: &[f64], v: &[f64], y: &mut [f64], vr: f64) -> f64 {
-        let len = row.len();
-        assert_eq!(len, v.len());
-        assert_eq!(len, y.len());
-        unsafe {
-            let vvr = vdupq_n_f64(vr);
-            let mut d0 = vdupq_n_f64(0.0);
-            let mut d1 = vdupq_n_f64(0.0);
-            let mut d2 = vdupq_n_f64(0.0);
-            let mut d3 = vdupq_n_f64(0.0);
-            let rp = row.as_ptr();
-            let vp = v.as_ptr();
-            let yp = y.as_mut_ptr();
-            let mut idx = 0;
-            while idx + 8 <= len {
-                let a0 = vld1q_f64(rp.add(idx));
-                let a1 = vld1q_f64(rp.add(idx + 2));
-                let a2 = vld1q_f64(rp.add(idx + 4));
-                let a3 = vld1q_f64(rp.add(idx + 6));
-
-                d0 = vfmaq_f64(d0, a0, vld1q_f64(vp.add(idx)));
-                d1 = vfmaq_f64(d1, a1, vld1q_f64(vp.add(idx + 2)));
-                d2 = vfmaq_f64(d2, a2, vld1q_f64(vp.add(idx + 4)));
-                d3 = vfmaq_f64(d3, a3, vld1q_f64(vp.add(idx + 6)));
-
-                vst1q_f64(yp.add(idx), vfmaq_f64(vld1q_f64(yp.add(idx)), vvr, a0));
-                vst1q_f64(
-                    yp.add(idx + 2),
-                    vfmaq_f64(vld1q_f64(yp.add(idx + 2)), vvr, a1),
-                );
-                vst1q_f64(
-                    yp.add(idx + 4),
-                    vfmaq_f64(vld1q_f64(yp.add(idx + 4)), vvr, a2),
-                );
-                vst1q_f64(
-                    yp.add(idx + 6),
-                    vfmaq_f64(vld1q_f64(yp.add(idx + 6)), vvr, a3),
-                );
-                idx += 8;
-            }
-            while idx + 2 <= len {
-                let a0 = vld1q_f64(rp.add(idx));
-                d0 = vfmaq_f64(d0, a0, vld1q_f64(vp.add(idx)));
-                vst1q_f64(yp.add(idx), vfmaq_f64(vld1q_f64(yp.add(idx)), vvr, a0));
-                idx += 2;
-            }
-            let mut sum = vaddvq_f64(vaddq_f64(vaddq_f64(d0, d1), vaddq_f64(d2, d3)));
-            while idx < len {
-                let a = *rp.add(idx);
-                sum = a.mul_add(*vp.add(idx), sum);
-                let yptr = yp.add(idx);
-                *yptr = vr.mul_add(a, *yptr);
-                idx += 1;
-            }
-            sum
-        }
-    }
-
     /// NEON 4×6 `Complex<f64>` micro-kernel using `vld2q_f64`/`vst2q_f64` de-interleaving
     /// loads/stores and 24 accumulator registers (`4 rows × 3 col-pairs × {re, im}`).
     #[inline(never)]
@@ -1677,128 +1493,6 @@ mod neon {
         }
     }
 
-    /// Register-chained NEON Givens replay for `f64` 8-row strips:
-    /// keeps consecutive sweep columns (`next.i1 == cur.i2`) live in `v0..v3`,
-    /// halving L1d loads/stores and eliminating store-to-load forwarding stalls.
-    #[inline]
-    pub fn apply_givens_8_batch_f64(strip: &mut [[f64; 8]], rots: &[(u32, u32, f64, f64)]) {
-        let cols = strip.len();
-        for &(i1, i2, _, _) in rots {
-            assert!(
-                (i1 as usize) < cols && (i2 as usize) < cols && i1 != i2,
-                "Givens rotation indices ({i1}, {i2}) out of bounds for {cols} columns"
-            );
-        }
-        let sp = strip.as_flattened_mut().as_mut_ptr();
-        let len = rots.len();
-        let mut t = 0;
-        // SAFETY: All `(i1, i2)` in `rots` are verified `< cols` and `i1 != i2` above,
-        // and `strip.as_flattened_mut()` has `cols * 8` contiguous `f64` elements.
-        unsafe {
-            while t < len {
-                let (i1_init, mut i2, mut c, mut s) = rots[t];
-                let mut p1 = sp.add((i1_init as usize) * 8);
-                let mut a0 = vld1q_f64(p1);
-                let mut a1 = vld1q_f64(p1.add(2));
-                let mut a2 = vld1q_f64(p1.add(4));
-                let mut a3 = vld1q_f64(p1.add(6));
-
-                loop {
-                    let vc = vdupq_n_f64(c);
-                    let vs = vdupq_n_f64(s);
-                    let p2 = sp.add((i2 as usize) * 8);
-                    let b0 = vld1q_f64(p2);
-                    let b1 = vld1q_f64(p2.add(2));
-                    let b2 = vld1q_f64(p2.add(4));
-                    let b3 = vld1q_f64(p2.add(6));
-
-                    vst1q_f64(p1, vfmaq_f64(vmulq_f64(vc, a0), vs, b0));
-                    vst1q_f64(p1.add(2), vfmaq_f64(vmulq_f64(vc, a1), vs, b1));
-                    vst1q_f64(p1.add(4), vfmaq_f64(vmulq_f64(vc, a2), vs, b2));
-                    vst1q_f64(p1.add(6), vfmaq_f64(vmulq_f64(vc, a3), vs, b3));
-
-                    a0 = vfmsq_f64(vmulq_f64(vc, b0), vs, a0);
-                    a1 = vfmsq_f64(vmulq_f64(vc, b1), vs, a1);
-                    a2 = vfmsq_f64(vmulq_f64(vc, b2), vs, a2);
-                    a3 = vfmsq_f64(vmulq_f64(vc, b3), vs, a3);
-
-                    t += 1;
-                    if t < len {
-                        let next = rots[t];
-                        if next.0 == i2 && next.1 != i2 {
-                            p1 = p2;
-                            i2 = next.1;
-                            c = next.2;
-                            s = next.3;
-                            continue;
-                        }
-                    }
-                    vst1q_f64(p2, a0);
-                    vst1q_f64(p2.add(2), a1);
-                    vst1q_f64(p2.add(4), a2);
-                    vst1q_f64(p2.add(6), a3);
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Register-chained NEON Givens replay for `f32` 8-row strips.
-    #[inline]
-    pub fn apply_givens_8_batch_f32(strip: &mut [[f32; 8]], rots: &[(u32, u32, f32, f32)]) {
-        let cols = strip.len();
-        for &(i1, i2, _, _) in rots {
-            assert!(
-                (i1 as usize) < cols && (i2 as usize) < cols && i1 != i2,
-                "Givens rotation indices ({i1}, {i2}) out of bounds for {cols} columns"
-            );
-        }
-        let sp = strip.as_flattened_mut().as_mut_ptr();
-        let len = rots.len();
-        let mut t = 0;
-        // SAFETY: All `(i1, i2)` in `rots` are verified `< cols` and `i1 != i2` above,
-        // and `strip.as_flattened_mut()` has `cols * 8` contiguous `f32` elements.
-        unsafe {
-            while t < len {
-                let (mut i1, mut i2, mut c, mut s) = rots[t];
-                let p1 = sp.add((i1 as usize) * 8);
-                let mut a0 = vld1q_f32(p1);
-                let mut a1 = vld1q_f32(p1.add(4));
-
-                loop {
-                    let vc = vdupq_n_f32(c);
-                    let vs = vdupq_n_f32(s);
-                    let vns = vdupq_n_f32(-s);
-                    let p2 = sp.add((i2 as usize) * 8);
-                    let b0 = vld1q_f32(p2);
-                    let b1 = vld1q_f32(p2.add(4));
-
-                    let dst1 = sp.add((i1 as usize) * 8);
-                    vst1q_f32(dst1, vfmaq_f32(vmulq_f32(vc, a0), vs, b0));
-                    vst1q_f32(dst1.add(4), vfmaq_f32(vmulq_f32(vc, a1), vs, b1));
-
-                    a0 = vfmaq_f32(vmulq_f32(vc, b0), vns, a0);
-                    a1 = vfmaq_f32(vmulq_f32(vc, b1), vns, a1);
-
-                    t += 1;
-                    if t < len {
-                        let next = rots[t];
-                        if next.0 == i2 && next.1 != i2 {
-                            i1 = i2;
-                            i2 = next.1;
-                            c = next.2;
-                            s = next.3;
-                            continue;
-                        }
-                    }
-                    vst1q_f32(p2, a0);
-                    vst1q_f32(p2.add(4), a1);
-                    break;
-                }
-            }
-        }
-    }
-
     /// Four-row fused NEON symmetric lower-triangle matvec step for `f64`:
     /// loads `v` and loads/stores `y` once per 4 rows of `A`.
     #[inline]
@@ -1972,60 +1666,6 @@ mod neon {
             [s0, s1, s2, s3]
         }
     }
-
-    /// Four-row fused NEON AXPY for `f64`: `y += a0*r0 + a1*r1 + a2*r2 + a3*r3` (loads/stores `y` once).
-    #[inline]
-    pub fn axpy4_f64(a: [f64; 4], r0: &[f64], r1: &[f64], r2: &[f64], r3: &[f64], y: &mut [f64]) {
-        let len = y.len();
-        assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
-        unsafe {
-            let p0 = r0.as_ptr();
-            let p1 = r1.as_ptr();
-            let p2 = r2.as_ptr();
-            let p3 = r3.as_ptr();
-            let yp = y.as_mut_ptr();
-            let va0 = vdupq_n_f64(a[0]);
-            let va1 = vdupq_n_f64(a[1]);
-            let va2 = vdupq_n_f64(a[2]);
-            let va3 = vdupq_n_f64(a[3]);
-
-            let mut j = 0;
-            while j + 4 <= len {
-                let mut ya = vld1q_f64(yp.add(j));
-                let mut yb = vld1q_f64(yp.add(j + 2));
-                ya = vfmaq_f64(ya, va0, vld1q_f64(p0.add(j)));
-                yb = vfmaq_f64(yb, va0, vld1q_f64(p0.add(j + 2)));
-                ya = vfmaq_f64(ya, va1, vld1q_f64(p1.add(j)));
-                yb = vfmaq_f64(yb, va1, vld1q_f64(p1.add(j + 2)));
-                ya = vfmaq_f64(ya, va2, vld1q_f64(p2.add(j)));
-                yb = vfmaq_f64(yb, va2, vld1q_f64(p2.add(j + 2)));
-                ya = vfmaq_f64(ya, va3, vld1q_f64(p3.add(j)));
-                yb = vfmaq_f64(yb, va3, vld1q_f64(p3.add(j + 2)));
-                vst1q_f64(yp.add(j), ya);
-                vst1q_f64(yp.add(j + 2), yb);
-                j += 4;
-            }
-            while j + 2 <= len {
-                let mut ya = vld1q_f64(yp.add(j));
-                ya = vfmaq_f64(ya, va0, vld1q_f64(p0.add(j)));
-                ya = vfmaq_f64(ya, va1, vld1q_f64(p1.add(j)));
-                ya = vfmaq_f64(ya, va2, vld1q_f64(p2.add(j)));
-                ya = vfmaq_f64(ya, va3, vld1q_f64(p3.add(j)));
-                vst1q_f64(yp.add(j), ya);
-                j += 2;
-            }
-            while j < len {
-                let yptr = yp.add(j);
-                let mut yj = *yptr;
-                yj = a[0].mul_add(*p0.add(j), yj);
-                yj = a[1].mul_add(*p1.add(j), yj);
-                yj = a[2].mul_add(*p2.add(j), yj);
-                yj = a[3].mul_add(*p3.add(j), yj);
-                *yptr = yj;
-                j += 1;
-            }
-        }
-    }
 }
 
 // ============================================================================
@@ -2035,10 +1675,9 @@ mod neon {
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use std::arch::x86_64::{
-        _mm256_add_pd, _mm256_add_ps, _mm256_broadcast_sd, _mm256_broadcast_ss, _mm256_fmadd_pd,
-        _mm256_fmadd_ps, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_mul_pd, _mm256_mul_ps,
-        _mm256_set1_pd, _mm256_set1_ps, _mm256_setzero_pd, _mm256_setzero_ps, _mm256_storeu_pd,
-        _mm256_storeu_ps,
+        _mm256_broadcast_sd, _mm256_broadcast_ss, _mm256_fmadd_pd, _mm256_fmadd_ps,
+        _mm256_loadu_pd, _mm256_loadu_ps, _mm256_mul_pd, _mm256_mul_ps, _mm256_set1_pd,
+        _mm256_set1_ps, _mm256_setzero_pd, _mm256_setzero_ps, _mm256_storeu_pd, _mm256_storeu_ps,
     };
 
     #[target_feature(enable = "avx2,fma")]
@@ -2254,73 +1893,26 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn dot_f32(lhs: &[f32], rhs: &[f32]) -> f32 {
-        assert_eq!(lhs.len(), rhs.len());
-        let len = lhs.len();
-        unsafe {
-            let mut s0 = _mm256_setzero_ps();
-            let mut s1 = _mm256_setzero_ps();
-            let mut idx = 0;
-            let ap = lhs.as_ptr();
-            let bp = rhs.as_ptr();
-            while idx + 16 <= len {
-                s0 = _mm256_fmadd_ps(
-                    _mm256_loadu_ps(ap.add(idx)),
-                    _mm256_loadu_ps(bp.add(idx)),
-                    s0,
-                );
-                s1 = _mm256_fmadd_ps(
-                    _mm256_loadu_ps(ap.add(idx + 8)),
-                    _mm256_loadu_ps(bp.add(idx + 8)),
-                    s1,
-                );
-                idx += 16;
-            }
-            let total = _mm256_add_ps(s0, s1);
-            let mut buf = [0.0f32; 8];
-            _mm256_storeu_ps(buf.as_mut_ptr(), total);
-            let mut sum: f32 = buf.iter().sum();
-            while idx < len {
-                sum = (*ap.add(idx)).mul_add(*bp.add(idx), sum);
-                idx += 1;
-            }
-            sum
-        }
+    pub fn dot_f32(lhs: &[f32], rhs: &[f32]) -> f32 {
+        super::dot_f32_safe_16(lhs, rhs)
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn dot_f64(lhs: &[f64], rhs: &[f64]) -> f64 {
+    pub fn dot_f64(lhs: &[f64], rhs: &[f64]) -> f64 {
         assert_eq!(lhs.len(), rhs.len());
-        let len = lhs.len();
-        unsafe {
-            let mut s0 = _mm256_setzero_pd();
-            let mut s1 = _mm256_setzero_pd();
-            let mut idx = 0;
-            let ap = lhs.as_ptr();
-            let bp = rhs.as_ptr();
-            while idx + 8 <= len {
-                s0 = _mm256_fmadd_pd(
-                    _mm256_loadu_pd(ap.add(idx)),
-                    _mm256_loadu_pd(bp.add(idx)),
-                    s0,
-                );
-                s1 = _mm256_fmadd_pd(
-                    _mm256_loadu_pd(ap.add(idx + 4)),
-                    _mm256_loadu_pd(bp.add(idx + 4)),
-                    s1,
-                );
-                idx += 8;
+        let mut s = [0.0f64; 8];
+        let (ca, ra) = lhs.as_chunks::<8>();
+        let (cb, rb) = rhs.as_chunks::<8>();
+        for (x, y) in ca.iter().zip(cb.iter()) {
+            for i in 0..8 {
+                s[i] = x[i].mul_add(y[i], s[i]);
             }
-            let total = _mm256_add_pd(s0, s1);
-            let mut buf = [0.0f64; 4];
-            _mm256_storeu_pd(buf.as_mut_ptr(), total);
-            let mut sum: f64 = buf.iter().sum();
-            while idx < len {
-                sum = (*ap.add(idx)).mul_add(*bp.add(idx), sum);
-                idx += 1;
-            }
-            sum
         }
+        let mut sum = ((s[0] + s[2]) + (s[4] + s[6])) + ((s[1] + s[3]) + (s[5] + s[7]));
+        for (&x, &y) in ra.iter().zip(rb.iter()) {
+            sum = x.mul_add(y, sum);
+        }
+        sum
     }
 }
 
@@ -2439,7 +2031,10 @@ impl Ring for f32 {
     #[cfg(target_arch = "aarch64")]
     #[inline]
     fn pack_8_rows_to_strip(src: &[Self], cols: usize, strip: &mut [[Self; 8]]) {
-        assert!(src.len() >= 8 * cols && strip.len() >= cols);
+        let total = cols
+            .checked_mul(8)
+            .expect("pack_8_rows_to_strip size overflow");
+        assert!(src.len() >= total && strip.len() >= cols);
         unsafe {
             neon::pack_a_8_row_major_f32(
                 cols,
@@ -2542,38 +2137,11 @@ impl Ring for f32 {
 
     #[inline]
     fn dot_contiguous(a: &[Self], b: &[Self]) -> Self {
-        #[cfg(target_arch = "aarch64")]
-        {
-            neon::dot_f32(a, b)
-        }
         #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                return unsafe { avx2::dot_f32(a, b) };
-            }
-            a.iter()
-                .zip(b.iter())
-                .fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return unsafe { avx2::dot_f32(a, b) };
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            a.iter()
-                .zip(b.iter())
-                .fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn matmul_4x4_flat(lhs: &[Self; 16], rhs: &[Self; 16]) -> [Self; 16] {
-        neon::matmul_4x4_f32(lhs, rhs)
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn apply_givens_8_batch(strip: &mut [[Self; 8]], rots: &[(u32, u32, Self, Self)]) {
-        neon::apply_givens_8_batch_f32(strip, rots);
+        dot_f32_safe_16(a, b)
     }
 }
 
@@ -2667,22 +2235,11 @@ impl Ring for f64 {
 
     #[cfg(target_arch = "aarch64")]
     #[inline]
-    fn pack_8_rows_to_strip(src: &[Self], cols: usize, strip: &mut [[Self; 8]]) {
-        assert!(src.len() >= 8 * cols && strip.len() >= cols);
-        unsafe {
-            neon::pack_a_8_row_major_f64(
-                cols,
-                src.as_ptr(),
-                cols,
-                strip.as_flattened_mut().as_mut_ptr(),
-            );
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
     fn unpack_8_rows_from_strip(strip: &[[Self; 8]], dst: &mut [Self], cols: usize) {
-        assert!(strip.len() >= cols && dst.len() >= 8 * cols);
+        let total = cols
+            .checked_mul(8)
+            .expect("unpack_8_rows_from_strip size overflow");
+        assert!(strip.len() >= cols && dst.len() >= total);
         unsafe {
             neon::unpack_8_row_major_f64(
                 cols,
@@ -2796,40 +2353,26 @@ impl Ring for f64 {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[inline]
     fn dot_contiguous(a: &[Self], b: &[Self]) -> Self {
-        #[cfg(target_arch = "aarch64")]
-        {
-            neon::dot_f64(a, b)
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return unsafe { avx2::dot_f64(a, b) };
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                return unsafe { avx2::dot_f64(a, b) };
+        assert_eq!(a.len(), b.len());
+        let mut s = [0.0f64; 8];
+        let (chunks_a, rem_a) = a.as_chunks::<8>();
+        let (chunks_b, rem_b) = b.as_chunks::<8>();
+        for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
+            for i in 0..8 {
+                s[i] = ca[i].mul_add(cb[i], s[i]);
             }
-            a.iter()
-                .zip(b.iter())
-                .fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            a.iter()
-                .zip(b.iter())
-                .fold(0.0, |acc, (&x, &y)| x.mul_add(y, acc))
+        let mut sum = ((s[0] + s[2]) + (s[4] + s[6])) + ((s[1] + s[3]) + (s[5] + s[7]));
+        for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
+            sum = x.mul_add(y, sum);
         }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn matmul_4x4_flat(lhs: &[Self; 16], rhs: &[Self; 16]) -> [Self; 16] {
-        neon::matmul_4x4_f64(lhs, rhs)
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn symv_lower_row(row: &[Self], v: &[Self], y: &mut [Self], vr: Self) -> Self {
-        neon::symv_lower_row_f64(row, v, y, vr)
+        sum
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -2856,25 +2399,6 @@ impl Ring for f64 {
         x: &[Self],
     ) -> [Self; 4] {
         neon::dot4_f64(r0, r1, r2, r3, x)
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn axpy4_contiguous(
-        a: [Self; 4],
-        r0: &[Self],
-        r1: &[Self],
-        r2: &[Self],
-        r3: &[Self],
-        y: &mut [Self],
-    ) {
-        neon::axpy4_f64(a, r0, r1, r2, r3, y);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn apply_givens_8_batch(strip: &mut [[Self; 8]], rots: &[(u32, u32, Self, Self)]) {
-        neon::apply_givens_8_batch_f64(strip, rots);
     }
 
     #[cfg(target_arch = "aarch64")]
