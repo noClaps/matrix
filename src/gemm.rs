@@ -316,22 +316,17 @@ pub(crate) fn syrk_lower_sub<T: Ring>(
                                 let nr_eff = (nc - jr).min(nr);
                                 let b_off = bp_idx * kc * nr;
                                 let b_panel = &b_pack_ro[b_off..b_off + kc * nr];
-                                let c_off = r0 * c_rs + (jc + jr);
-                                // SAFETY: Exclusive access to `c` and `(r0..r0+mr_eff, jc+jr..jc+jr+nr_eff)` in bounds.
-                                unsafe {
-                                    T::gemm_microkernel_ptr(
-                                        kc,
-                                        alpha,
-                                        a_panel,
-                                        b_panel,
-                                        beta_eff,
-                                        c.as_mut_ptr().add(c_off),
-                                        c_rs,
-                                        1,
-                                        mr_eff,
-                                        nr_eff,
-                                    );
-                                }
+                                c.gemm_microkernel_at(
+                                    r0,
+                                    jc + jr,
+                                    kc,
+                                    alpha,
+                                    a_panel,
+                                    b_panel,
+                                    beta_eff,
+                                    mr_eff,
+                                    nr_eff,
+                                );
                             }
                         }
                     });
@@ -485,22 +480,17 @@ pub(crate) fn syr2k_lower_sub<T: Ring>(
                                 let nr_eff = (nc - jr).min(nr);
                                 let b_off = bp_idx * b_panel_stride;
                                 let b_panel = &b_pack_ro[b_off..b_off + b_panel_stride];
-                                let c_off = r0 * c_rs + (jc + jr);
-                                // SAFETY: Exclusive access to `c` and tile within bounds.
-                                unsafe {
-                                    T::gemm_microkernel_ptr(
-                                        kc2,
-                                        alpha,
-                                        a_panel,
-                                        b_panel,
-                                        T::one(),
-                                        c.as_mut_ptr().add(c_off),
-                                        c_rs,
-                                        1,
-                                        mr_eff,
-                                        nr_eff,
-                                    );
-                                }
+                                c.gemm_microkernel_at(
+                                    r0,
+                                    jc + jr,
+                                    kc2,
+                                    alpha,
+                                    a_panel,
+                                    b_panel,
+                                    T::one(),
+                                    mr_eff,
+                                    nr_eff,
+                                );
                             }
                         }
                     });
@@ -1021,9 +1011,6 @@ fn gemm_blis_block<T: Ring>(
     let rows = a.rows();
     let inner = a.cols();
     let cols = b.cols();
-    let c_row_stride = c.row_stride();
-    let c_col_stride = c.col_stride();
-    let c_ptr = c.as_mut_ptr();
 
     let mr = T::GEMM_MR;
     let nr = T::GEMM_NR;
@@ -1057,22 +1044,17 @@ fn gemm_blis_block<T: Ring>(
                     while ir < mc {
                         let mr_eff = (mc - ir).min(mr);
                         let a_panel = &a_pack[a_off..a_off + kc * mr];
-                        let c_off = (ic + ir) * c_row_stride + (jc + jr) * c_col_stride;
-                        // SAFETY: `c` is exclusively borrowed and tile `(ic+ir..+mr_eff, jc+jr..+nr_eff)` is in bounds.
-                        unsafe {
-                            T::gemm_microkernel_ptr(
-                                kc,
-                                alpha,
-                                a_panel,
-                                b_panel,
-                                beta_eff,
-                                c_ptr.add(c_off),
-                                c_row_stride,
-                                c_col_stride,
-                                mr_eff,
-                                nr_eff,
-                            );
-                        }
+                        c.gemm_microkernel_at(
+                            ic + ir,
+                            jc + jr,
+                            kc,
+                            alpha,
+                            a_panel,
+                            b_panel,
+                            beta_eff,
+                            mr_eff,
+                            nr_eff,
+                        );
                         ir += mr;
                         a_off += kc * mr;
                     }

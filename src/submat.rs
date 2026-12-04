@@ -588,6 +588,49 @@ impl<'a, T> SubMatMut<'a, T> {
         top.row_mut(lo).swap_with_slice(bot.row_mut(0));
     }
 
+    /// Executes `T::gemm_microkernel_ptr` on the in-bounds `(r0..r0+mr_eff, c0..c0+nr_eff)` tile.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_microkernel_at(
+        &mut self,
+        r0: usize,
+        c0: usize,
+        kc: usize,
+        alpha: T,
+        a_panel: &[T],
+        b_panel: &[T],
+        beta: T,
+        mr_eff: usize,
+        nr_eff: usize,
+    ) where
+        T: crate::traits::Ring,
+    {
+        assert!(
+            r0.checked_add(mr_eff).is_some_and(|e| e <= self.rows)
+                && c0.checked_add(nr_eff).is_some_and(|e| e <= self.cols)
+        );
+        if mr_eff == 0 || nr_eff == 0 {
+            return;
+        }
+        // SAFETY: `self` holds exclusive non-aliasing access to `0..rows × 0..cols`,
+        // and the assertion above guarantees `(r0..r0+mr_eff, c0..c0+nr_eff)` is in bounds.
+        unsafe {
+            let tile_ptr = self.ptr.as_ptr().add(r0 * self.rs + c0 * self.cs);
+            T::gemm_microkernel_ptr(
+                kc,
+                alpha,
+                a_panel,
+                b_panel,
+                beta,
+                tile_ptr,
+                self.rs,
+                self.cs,
+                mr_eff,
+                nr_eff,
+            );
+        }
+    }
+
     /// Dispatches disjoint row chunks of height `chunk_rows` in parallel across the global pool.
     pub(crate) fn par_for_row_chunks_mut<F>(&mut self, chunk_rows: usize, f: F)
     where

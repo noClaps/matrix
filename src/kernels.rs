@@ -229,6 +229,7 @@ mod neon {
             assert!(row.len() >= kc);
         }
         assert_packed_len(dst.len(), kc, 8);
+        let vec_kc = kc & !3;
         // SAFETY: Upfront assertions verify every row has `>= kc` elements and `dst` has
         // `>= kc * 8` elements.
         unsafe {
@@ -243,23 +244,17 @@ mod neon {
 
             let mut p = 0;
             let mut d = dst.as_mut_ptr();
-            while p + 4 <= kc {
+            while p < vec_kc {
                 transpose_4x4_f32(r0.add(p), r1.add(p), r2.add(p), r3.add(p), d, 8);
                 transpose_4x4_f32(r4.add(p), r5.add(p), r6.add(p), r7.add(p), d.add(4), 8);
                 d = d.add(32);
                 p += 4;
             }
-            while p < kc {
-                *d = *r0.add(p);
-                *d.add(1) = *r1.add(p);
-                *d.add(2) = *r2.add(p);
-                *d.add(3) = *r3.add(p);
-                *d.add(4) = *r4.add(p);
-                *d.add(5) = *r5.add(p);
-                *d.add(6) = *r6.add(p);
-                *d.add(7) = *r7.add(p);
-                d = d.add(8);
-                p += 1;
+        }
+        for p in vec_kc..kc {
+            let d = &mut dst[p * 8..(p + 1) * 8];
+            for (slot, row) in d.iter_mut().zip(rows) {
+                *slot = row[p];
             }
         }
     }
@@ -271,13 +266,14 @@ mod neon {
             assert!(col.len() >= kc);
         }
         assert_packed_len(dst.len(), kc, 12);
+        let vec_kc = kc & !3;
         // SAFETY: Upfront assertions verify every column has `>= kc` elements and `dst` has
         // `>= kc * 12` elements.
         unsafe {
             let c: [*const f32; 12] = std::array::from_fn(|i| cols[i].as_ptr());
             let mut p = 0;
             let mut d = dst.as_mut_ptr();
-            while p + 4 <= kc {
+            while p < vec_kc {
                 transpose_4x4_f32(
                     c[0].add(p),
                     c[1].add(p),
@@ -305,12 +301,11 @@ mod neon {
                 d = d.add(48);
                 p += 4;
             }
-            while p < kc {
-                for (col_idx, &col_ptr) in c.iter().enumerate() {
-                    *d.add(col_idx) = *col_ptr.add(p);
-                }
-                d = d.add(12);
-                p += 1;
+        }
+        for p in vec_kc..kc {
+            let d = &mut dst[p * 12..(p + 1) * 12];
+            for (slot, col) in d.iter_mut().zip(cols) {
+                *slot = col[p];
             }
         }
     }
@@ -802,6 +797,7 @@ mod neon {
             assert!(row.len() >= kc);
         }
         assert_packed_len(dst.len(), kc, 8);
+        let vec_kc = kc & !3;
         // SAFETY: Upfront assertions verify every row has `>= kc` elements and `dst` has
         // `>= kc * 8` elements.
         unsafe {
@@ -816,23 +812,17 @@ mod neon {
 
             let mut p = 0;
             let mut d = dst.as_mut_ptr();
-            while p + 4 <= kc {
+            while p < vec_kc {
                 transpose_4x4_s32(r0.add(p), r1.add(p), r2.add(p), r3.add(p), d, 8);
                 transpose_4x4_s32(r4.add(p), r5.add(p), r6.add(p), r7.add(p), d.add(4), 8);
                 d = d.add(32);
                 p += 4;
             }
-            while p < kc {
-                *d = *r0.add(p);
-                *d.add(1) = *r1.add(p);
-                *d.add(2) = *r2.add(p);
-                *d.add(3) = *r3.add(p);
-                *d.add(4) = *r4.add(p);
-                *d.add(5) = *r5.add(p);
-                *d.add(6) = *r6.add(p);
-                *d.add(7) = *r7.add(p);
-                d = d.add(8);
-                p += 1;
+        }
+        for p in vec_kc..kc {
+            let d = &mut dst[p * 8..(p + 1) * 8];
+            for (slot, row) in d.iter_mut().zip(rows) {
+                *slot = row[p];
             }
         }
     }
@@ -844,13 +834,14 @@ mod neon {
             assert!(col.len() >= kc);
         }
         assert_packed_len(dst.len(), kc, 12);
+        let vec_kc = kc & !3;
         // SAFETY: Upfront assertions verify every column has `>= kc` elements and `dst` has
         // `>= kc * 12` elements.
         unsafe {
             let c: [*const i32; 12] = std::array::from_fn(|i| cols[i].as_ptr());
             let mut p = 0;
             let mut d = dst.as_mut_ptr();
-            while p + 4 <= kc {
+            while p < vec_kc {
                 transpose_4x4_s32(
                     c[0].add(p),
                     c[1].add(p),
@@ -878,12 +869,11 @@ mod neon {
                 d = d.add(48);
                 p += 4;
             }
-            while p < kc {
-                for (col_idx, &col_ptr) in c.iter().enumerate() {
-                    *d.add(col_idx) = *col_ptr.add(p);
-                }
-                d = d.add(12);
-                p += 1;
+        }
+        for p in vec_kc..kc {
+            let d = &mut dst[p * 12..(p + 1) * 12];
+            for (slot, col) in d.iter_mut().zip(cols) {
+                *slot = col[p];
             }
         }
     }
