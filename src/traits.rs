@@ -458,9 +458,7 @@ pub trait Ring:
         let (c1, t1) = r1.as_chunks::<8>();
         let (c2, t2) = r2.as_chunks::<8>();
         let (c3, t3) = r3.as_chunks::<8>();
-        for (((((vc, yc), a0), a1), a2), a3) in
-            cv.iter().zip(cy).zip(c0).zip(c1).zip(c2).zip(c3)
-        {
+        for (((((vc, yc), a0), a1), a2), a3) in cv.iter().zip(cy).zip(c0).zip(c1).zip(c2).zip(c3) {
             let mut yv = *yc;
             for k in 0..8 {
                 d0[k] = a0[k].mul_add(vc[k], d0[k]);

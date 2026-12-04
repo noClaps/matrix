@@ -390,7 +390,13 @@ impl ThreadPool {
             }
             return;
         }
-        dispatch_slice_chunks(self, max_threads, num_chunks, slice.chunks_mut(chunk_size), f);
+        dispatch_slice_chunks(
+            self,
+            max_threads,
+            num_chunks,
+            slice.chunks_mut(chunk_size),
+            f,
+        );
     }
 
     /// Executes `f_a` over disjoint `chunk_a`-element slices of `slice_a` and `f_b` over

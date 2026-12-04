@@ -179,11 +179,11 @@ unsafe fn micro_i32_scalar_8x8(
 mod neon {
     use std::arch::aarch64::{
         float64x2_t, float64x2x2_t, vaddq_f32, vaddq_f64, vaddq_s32, vaddvq_f64, vcombine_f32,
-        vcombine_s32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vfmaq_f32, vfmaq_f64,
-        vfmaq_laneq_f32, vfmaq_laneq_f64, vfmsq_f64, vfmsq_laneq_f64, vget_high_f32, vget_high_s32,
-        vget_low_f32, vget_low_s32, vgetq_lane_f64, vld1q_f32, vld1q_f64, vld1q_s32, vld2q_f64,
-        vmlaq_laneq_s32, vmlaq_s32, vmulq_f32, vmulq_f64, vmulq_s32, vsetq_lane_f64, vst1q_f32,
-        vst1q_f64, vst1q_s32, vst2q_f64, vtrn1q_f32, vtrn1q_s32, vtrn2q_f32, vtrn2q_s32,
+        vcombine_s32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vfmaq_f32, vfmaq_f64, vfmaq_laneq_f32,
+        vfmaq_laneq_f64, vfmsq_f64, vfmsq_laneq_f64, vget_high_f32, vget_high_s32, vget_low_f32,
+        vget_low_s32, vgetq_lane_f64, vld1q_f32, vld1q_f64, vld1q_s32, vld2q_f64, vmlaq_laneq_s32,
+        vmlaq_s32, vmulq_f32, vmulq_f64, vmulq_s32, vsetq_lane_f64, vst1q_f32, vst1q_f64,
+        vst1q_s32, vst2q_f64, vtrn1q_f32, vtrn1q_s32, vtrn2q_f32, vtrn2q_s32,
     };
 
     use crate::complex::Complex;
@@ -274,14 +274,7 @@ mod neon {
             let mut p = 0;
             let mut d = dst.as_mut_ptr();
             while p < vec_kc {
-                transpose_4x4_f32(
-                    c[0].add(p),
-                    c[1].add(p),
-                    c[2].add(p),
-                    c[3].add(p),
-                    d,
-                    12,
-                );
+                transpose_4x4_f32(c[0].add(p), c[1].add(p), c[2].add(p), c[3].add(p), d, 12);
                 transpose_4x4_f32(
                     c[4].add(p),
                     c[5].add(p),
@@ -842,14 +835,7 @@ mod neon {
             let mut p = 0;
             let mut d = dst.as_mut_ptr();
             while p < vec_kc {
-                transpose_4x4_s32(
-                    c[0].add(p),
-                    c[1].add(p),
-                    c[2].add(p),
-                    c[3].add(p),
-                    d,
-                    12,
-                );
+                transpose_4x4_s32(c[0].add(p), c[1].add(p), c[2].add(p), c[3].add(p), d, 12);
                 transpose_4x4_s32(
                     c[4].add(p),
                     c[5].add(p),

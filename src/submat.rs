@@ -617,16 +617,7 @@ impl<'a, T> SubMatMut<'a, T> {
         unsafe {
             let tile_ptr = self.ptr.as_ptr().add(r0 * self.rs + c0 * self.cs);
             T::gemm_microkernel_ptr(
-                kc,
-                alpha,
-                a_panel,
-                b_panel,
-                beta,
-                tile_ptr,
-                self.rs,
-                self.cs,
-                mr_eff,
-                nr_eff,
+                kc, alpha, a_panel, b_panel, beta, tile_ptr, self.rs, self.cs, mr_eff, nr_eff,
             );
         }
     }
@@ -716,9 +707,8 @@ where
     } else if num_chunks <= 64 {
         run_stack!(64);
     } else {
-        let slots: Vec<Mutex<Option<SubMatMut<'a, T>>>> = (0..num_chunks)
-            .map(|_| Mutex::new(next_chunk()))
-            .collect();
+        let slots: Vec<Mutex<Option<SubMatMut<'a, T>>>> =
+            (0..num_chunks).map(|_| Mutex::new(next_chunk())).collect();
         global_pool().parallel_for(num_chunks, |tid| {
             let sub = slots[tid]
                 .lock()
