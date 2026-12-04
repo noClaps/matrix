@@ -174,7 +174,7 @@ unsafe fn micro_i32_scalar_8x8(
 // AArch64 NEON Micro-Kernels & Dot Products
 // ============================================================================
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[allow(clippy::inline_always)]
 mod neon {
     use std::arch::aarch64::{
@@ -1775,9 +1775,9 @@ impl Ring for f32 {
     #[cfg(not(target_arch = "x86_64"))]
     const GEMM_MC: usize = 128;
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     const GEMM_KC: usize = 512;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     const GEMM_KC: usize = 256;
 
     #[cfg(target_arch = "x86_64")]
@@ -1824,19 +1824,19 @@ impl Ring for f32 {
         })
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline]
     fn pack_a_panel(rows: &[&[Self]], kc: usize, dst: &mut [Self]) {
         neon::pack_a_8_f32(rows, kc, dst);
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline]
     fn pack_b_panel(cols: &[&[Self]], kc: usize, dst: &mut [Self]) {
         neon::pack_b_12_f32(cols, kc, dst);
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline]
     fn pack_8_rows_to_strip(src: &[Self], cols: usize, strip: &mut [[Self; 8]]) {
         let total = cols
@@ -1860,7 +1860,7 @@ impl Ring for f32 {
         mr_eff: usize,
         nr_eff: usize,
     ) {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         unsafe {
             neon::micro_f32_8x12(
                 kc,
@@ -1921,7 +1921,10 @@ impl Ring for f32 {
                 }
             }
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )))]
         unsafe {
             micro_f32_scalar_8x12(
                 kc,
@@ -2036,7 +2039,7 @@ impl Ring for f64 {
         mr_eff: usize,
         nr_eff: usize,
     ) {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         unsafe {
             neon::micro_f64_8x6(
                 kc,
@@ -2097,7 +2100,10 @@ impl Ring for f64 {
                 }
             }
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )))]
         unsafe {
             micro_f64_scalar_8x6(
                 kc,
@@ -2136,7 +2142,7 @@ impl Ring for f64 {
         sum
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline]
     fn symv_lower_4rows(
         r0: &[Self],
@@ -2147,11 +2153,11 @@ impl Ring for f64 {
         y: &mut [Self],
         vr: [Self; 4],
     ) -> [Self; 4] {
-        // SAFETY: NEON is mandatory on `aarch64`.
+        // SAFETY: `target_feature = "neon"` is enabled at compile time.
         unsafe { neon::symv_lower_4rows_f64(r0, r1, r2, r3, v, y, vr) }
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline]
     fn dot4_contiguous(
         r0: &[Self],
@@ -2160,19 +2166,19 @@ impl Ring for f64 {
         r3: &[Self],
         x: &[Self],
     ) -> [Self; 4] {
-        // SAFETY: NEON is mandatory on `aarch64`.
+        // SAFETY: `target_feature = "neon"` is enabled at compile time.
         unsafe { neon::dot4_f64(r0, r1, r2, r3, x) }
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     const COMPLEX_GEMM_MR: usize = 4;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     const COMPLEX_GEMM_NR: usize = 6;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     const COMPLEX_GEMM_MC: usize = 64;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     const COMPLEX_GEMM_KC: usize = 256;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     const COMPLEX_GEMM_NC: usize = 192;
 
     #[inline]
@@ -2211,7 +2217,7 @@ impl Ring for f64 {
         })
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline]
     unsafe fn complex_gemm_microkernel_ptr(
         kc: usize,
@@ -2257,18 +2263,18 @@ impl Ring for i32 {
     }
 
     const GEMM_MR: usize = 8;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     const GEMM_NR: usize = 12;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     const GEMM_NR: usize = 8;
     const GEMM_MC: usize = 128;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     const GEMM_KC: usize = 512;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     const GEMM_KC: usize = 256;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     const GEMM_NC: usize = 240;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     const GEMM_NC: usize = 256;
 
     #[inline]
@@ -2310,13 +2316,13 @@ impl Ring for i32 {
         })
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline]
     fn pack_a_panel(rows: &[&[Self]], kc: usize, dst: &mut [Self]) {
         neon::pack_a_8_i32(rows, kc, dst);
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline]
     fn pack_b_panel(cols: &[&[Self]], kc: usize, dst: &mut [Self]) {
         neon::pack_b_12_i32(cols, kc, dst);
@@ -2335,7 +2341,7 @@ impl Ring for i32 {
         mr_eff: usize,
         nr_eff: usize,
     ) {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         unsafe {
             neon::micro_i32_8x12(
                 kc,
@@ -2350,7 +2356,7 @@ impl Ring for i32 {
                 nr_eff,
             );
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         unsafe {
             micro_i32_scalar_8x8(
                 kc,

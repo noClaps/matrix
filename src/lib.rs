@@ -124,15 +124,15 @@
 //!
 //! Every `unsafe` block in this crate is isolated and justified by empirical A/B ablation
 //! benchmarks (`examples/unsafe_ablation.rs`). Matrix storage (`Vec<T>`), stack matrices
-//! ([`SMatrix`]), elementwise ops, cache-blocked transposes, GEMM panel packing (`pack_a` /
-//! `pack_b`), and **all** numerical linear algebra algorithms ([`linalg`]) are implemented in
-//! **100% safe Rust**. `unsafe` is confined exclusively to four audited internal layers:
+//! ([`SMatrix`]), elementwise ops, cache-blocked transposes, GEMM/SYRK/SYR2K macro-kernels
+//! and panel packing ([`gemm`]), and **all** numerical linear algebra algorithms ([`linalg`])
+//! are implemented in **100% safe Rust**. `unsafe` is confined exclusively to three audited
+//! internal layers:
 //!
 //! 1. Architecture-specific SIMD micro-kernels, 32-bit NEON 4×4 pack helpers, and Level-1/2
 //!    primitives ([`kernels`]).
-//! 2. Parallel disjoint raw-pointer micro-kernel tile dispatch ([`gemm`]).
-//! 3. Non-aliasing 2D strided submatrix splitting and micro-tile dispatch (`submat`, internal).
-//! 4. Scoped reusable thread-pool dispatch and uninitialized parallel `Vec` initialization
+//! 2. Non-aliasing 2D strided submatrix splitting and micro-tile dispatch (`submat`, internal).
+//! 3. Scoped reusable thread-pool dispatch and uninitialized parallel `Vec` initialization
 //!    ([`thread_pool`], used by [`ops::kronecker_views`]).
 
 pub mod complex;

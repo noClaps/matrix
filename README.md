@@ -82,13 +82,13 @@ Highlights on **Apple M2 (`aarch64`, 8 threads, `--release`)** — fastest acros
 
 Every `unsafe` block in this crate is empirically justified via head-to-head benchmarks against best-effort safe Rust (`examples/unsafe_ablation.rs`):
 
-- **Kept `unsafe` (confined to 4 audited internal layers)**:
-  - SIMD GEMM micro-kernels and Level-1/2 intrinsics (`+37%` for `f32`, `2.8×` for `f64`, `+55%` for `i32` in `kernels.rs`).
-  - Bounds-checked-upfront GEMM panel packing and disjoint tile dispatch (`gemm.rs`).
-  - Non-aliasing 2D strided submatrix splitting (`submat.rs`, internal).
-  - Reusable scoped `ThreadPool` with panic propagation and disjoint `parallel_for_chunks_mut` (`thread_pool.rs`).
+- **Kept `unsafe` (confined to 3 audited internal layers)**:
+  - SIMD GEMM micro-kernels, 32-bit NEON 4×4 pack helpers, and Level-1/2 intrinsics (`+37%` for `f32`, `2.8×` for `f64`, `+55%` for `i32` in `kernels.rs`).
+  - Non-aliasing 2D strided submatrix splitting and micro-tile dispatch (`submat.rs`, internal).
+  - Reusable scoped `ThreadPool` with panic propagation and uninitialized parallel `Vec` init (`thread_pool.rs`).
 - **100% safe Rust (0 `unsafe` blocks)**:
   - `Matrix<T>` storage, `transpose`, `transpose_in_place`, and parallel `dot` (`matrix.rs`).
+  - BLIS GEMM, SYRK, and SYR2K macro-kernels, panel packing, and parallel tile scheduling (`gemm.rs`).
   - Stack-allocated `SMatrix<T, R, C>` including 4×4 SIMD dispatch (`static_matrix.rs`).
   - Kronecker product, broadcasting, and reductions (`ops.rs`).
   - All numerical linear algebra decompositions: `Lu`, `Cholesky`, `Qr`, `SymmetricEigen`, `Svd`, and Compact WY / parallel Givens drivers (`linalg/*`).

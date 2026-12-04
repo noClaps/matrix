@@ -339,11 +339,6 @@ impl<'a, T> SubMatMut<'a, T> {
         self.cs
     }
 
-    #[inline]
-    pub(crate) const fn as_mut_ptr(&mut self) -> *mut T {
-        self.ptr.as_ptr()
-    }
-
     /// Reborrows as a read-only [`SubMatRef`].
     #[inline]
     pub(crate) const fn as_ref(&self) -> SubMatRef<'_, T> {
@@ -510,19 +505,13 @@ impl<'a, T> SubMatMut<'a, T> {
     where
         T: Copy,
     {
-        assert!(r < self.rows && c < self.cols);
-        // SAFETY: `(r, c)` is within bounds of this view.
-        unsafe { *self.ptr.as_ptr().add(r * self.rs + c * self.cs) }
+        self.as_ref().get(r, c)
     }
 
     /// Writes element `(r, c)`.
     #[inline]
     pub(crate) fn set(&mut self, r: usize, c: usize, val: T) {
-        assert!(r < self.rows && c < self.cols);
-        // SAFETY: `(r, c)` is within bounds of this exclusively owned view.
-        unsafe {
-            *self.ptr.as_ptr().add(r * self.rs + c * self.cs) = val;
-        }
+        *self.get_mut(r, c) = val;
     }
 
     /// Returns a mutable reference to element `(r, c)`.
@@ -536,12 +525,7 @@ impl<'a, T> SubMatMut<'a, T> {
     /// Returns row `r` as an immutable contiguous slice of length `cols` (requires `cs == 1`).
     #[inline]
     pub(crate) fn row(&self, r: usize) -> &[T] {
-        assert!(r < self.rows && self.cs == 1);
-        if self.cols == 0 {
-            return &[];
-        }
-        // SAFETY: `cs == 1` and `r < self.rows`.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(r * self.rs), self.cols) }
+        self.as_ref().row(r)
     }
 
     /// Returns row `r` as a mutable contiguous slice of length `cols` (requires `cs == 1`).
@@ -647,6 +631,92 @@ impl<'a, T> SubMatMut<'a, T> {
         dispatch_submat_chunks(num_chunks, &mut next_chunk, f);
     }
 
+    /// Dispatches disjoint row chunks of height `chunk_rows` in reverse order
+    /// (bottom-most rows first for longest-processing-time-first triangular load balancing).
+    pub(crate) fn par_for_row_chunks_rev_mut<F>(&mut self, chunk_rows: usize, f: F)
+    where
+        T: Send,
+        F: Fn(usize, SubMatMut<'_, T>) + Sync,
+    {
+        assert!(chunk_rows > 0);
+        if self.rows == 0 || self.cols == 0 {
+            return;
+        }
+        let num_chunks = self.rows.div_ceil(chunk_rows);
+        let mut rem = Some(self.rb_mut());
+        let mut next_chunk = || {
+            let cur = rem.take()?;
+            if cur.rows > chunk_rows {
+                let (head, tail) = cur.split_at_row_mut(chunk_rows);
+                rem = Some(tail);
+                Some(head)
+            } else {
+                Some(cur)
+            }
+        };
+        dispatch_submat_chunks_rev(num_chunks, &mut next_chunk, f);
+    }
+
+    /// Dispatches disjoint 2D tiles for guided BLIS parallel GEMM:
+    /// `big_tasks` full-width slabs of `big_rows` rows, followed by `tail_panels` row slabs
+    /// of `tail_rows` rows each split into `tail_col_tiles` columns of width `tail_cols`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn par_for_guided_tiles_mut<F>(
+        &mut self,
+        big_tasks: usize,
+        big_rows: usize,
+        tail_panels: usize,
+        tail_rows: usize,
+        tail_col_tiles: usize,
+        tail_cols: usize,
+        f: F,
+    ) where
+        T: Send,
+        F: Fn(usize, SubMatMut<'_, T>) + Sync,
+    {
+        let total_tiles = big_tasks + tail_panels * tail_col_tiles;
+        if total_tiles == 0 || self.rows == 0 || self.cols == 0 {
+            return;
+        }
+        let mut rem_rows = Some(self.rb_mut());
+        let mut cur_tail_row: Option<SubMatMut<'_, T>> = None;
+        let mut produced_big = 0usize;
+        let mut cur_col_idx = 0usize;
+        let mut next_chunk = || -> Option<SubMatMut<'_, T>> {
+            if produced_big < big_tasks {
+                produced_big += 1;
+                let cur = rem_rows.take()?;
+                if cur.rows > big_rows {
+                    let (head, tail) = cur.split_at_row_mut(big_rows);
+                    rem_rows = Some(tail);
+                    return Some(head);
+                }
+                return Some(cur);
+            }
+            if cur_tail_row.is_none() {
+                let cur = rem_rows.take()?;
+                if cur.rows > tail_rows {
+                    let (head, tail) = cur.split_at_row_mut(tail_rows);
+                    rem_rows = Some(tail);
+                    cur_tail_row = Some(head);
+                } else {
+                    cur_tail_row = Some(cur);
+                }
+                cur_col_idx = 0;
+            }
+            let row_slab = cur_tail_row.take()?;
+            cur_col_idx += 1;
+            if cur_col_idx < tail_col_tiles && row_slab.cols > tail_cols {
+                let (head, tail) = row_slab.split_at_col_mut(tail_cols);
+                cur_tail_row = Some(tail);
+                Some(head)
+            } else {
+                Some(row_slab)
+            }
+        };
+        dispatch_submat_chunks(total_tiles, &mut next_chunk, f);
+    }
+
     /// Dispatches disjoint column chunks of width `chunk_cols` in parallel across the global pool.
     pub(crate) fn par_for_col_chunks_mut<F>(&mut self, chunk_cols: usize, f: F)
     where
@@ -706,6 +776,8 @@ where
         run_stack!(16);
     } else if num_chunks <= 64 {
         run_stack!(64);
+    } else if num_chunks <= 128 {
+        run_stack!(128);
     } else {
         let slots: Vec<Mutex<Option<SubMatMut<'a, T>>>> =
             (0..num_chunks).map(|_| Mutex::new(next_chunk())).collect();
@@ -716,6 +788,63 @@ where
                 .take();
             if let Some(sub) = sub {
                 f(tid, sub);
+            }
+        });
+    }
+}
+
+/// Same as [`dispatch_submat_chunks`], but schedules chunk `num_chunks - 1` as task 0
+/// down to chunk `0` as task `num_chunks - 1`, passing the logical chunk index `rp` to `f`.
+fn dispatch_submat_chunks_rev<'a, T, N, F>(num_chunks: usize, next_chunk: &mut N, f: F)
+where
+    T: Send + 'a,
+    N: FnMut() -> Option<SubMatMut<'a, T>>,
+    F: Fn(usize, SubMatMut<'_, T>) + Sync,
+{
+    macro_rules! run_stack_rev {
+        ($n:expr) => {{
+            let mut slots: [Mutex<Option<SubMatMut<'a, T>>>; $n] = [const { Mutex::new(None) }; $n];
+            for rp in 0..num_chunks {
+                *slots[num_chunks - 1 - rp]
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = next_chunk();
+            }
+            global_pool().parallel_for(num_chunks, |tid| {
+                let rp = num_chunks - 1 - tid;
+                let sub = slots[tid]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(sub) = sub {
+                    f(rp, sub);
+                }
+            });
+        }};
+    }
+    if num_chunks <= 8 {
+        run_stack_rev!(8);
+    } else if num_chunks <= 16 {
+        run_stack_rev!(16);
+    } else if num_chunks <= 64 {
+        run_stack_rev!(64);
+    } else if num_chunks <= 128 {
+        run_stack_rev!(128);
+    } else {
+        let mut slots: Vec<Mutex<Option<SubMatMut<'a, T>>>> =
+            (0..num_chunks).map(|_| Mutex::new(None)).collect();
+        for rp in 0..num_chunks {
+            *slots[num_chunks - 1 - rp]
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = next_chunk();
+        }
+        global_pool().parallel_for(num_chunks, |tid| {
+            let rp = num_chunks - 1 - tid;
+            let sub = slots[tid]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(sub) = sub {
+                f(rp, sub);
             }
         });
     }

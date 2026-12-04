@@ -210,8 +210,6 @@ pub(crate) fn syrk_lower_sub<T: Ring>(
 
     let kc_alloc = k.min(kc_max);
     let nc_alloc = n.min(nc_max).div_ceil(nr) * nr;
-    let c_rs = c.row_stride();
-    let c_base = SyncMutPtr(c.as_mut_ptr());
 
     T::with_gemm_b_scratch(kc_alloc * nc_alloc, |b_pack| {
         let mut jc = 0;
@@ -256,11 +254,12 @@ pub(crate) fn syrk_lower_sub<T: Ring>(
                     // Fine-grained 1-panel (`MR` rows) tasks dynamically stolen across all cores:
                     // automatically load-balances triangular row widths across P and E cores!
                     let a_alloc = mr * kc;
-                    pool.parallel_for(row_panels, |task_id| {
-                        // Longest-processing-time-first (widest bottom rows first) eliminates tail stalls
-                        let rp = row_panels - 1 - task_id;
+                    let mut c_slab =
+                        c.rb_mut()
+                            .submatrix_mut(row_start_global, jc, active_rows, nc);
+                    c_slab.par_for_row_chunks_rev_mut(mr, |rp, mut c_row| {
                         let r0 = row_start_global + rp * mr;
-                        let mr_eff = (n - r0).min(mr);
+                        let mr_eff = c_row.rows();
                         let max_col_in_tile = r0 + mr_eff - 1;
                         let max_jr_end = (max_col_in_tile + 1).saturating_sub(jc).min(nc);
                         let active_b_panels = max_jr_end.div_ceil(nr);
@@ -276,24 +275,9 @@ pub(crate) fn syrk_lower_sub<T: Ring>(
                                 let nr_eff = (nc - jr).min(nr);
                                 let b_off = bp_idx * kc * nr;
                                 let b_panel = &b_pack_ro[b_off..b_off + kc * nr];
-                                let c_off = r0 * c_rs + (jc + jr);
-                                // SAFETY: Distinct `rp` tasks write strictly disjoint rows `[r0..r0+mr_eff)`,
-                                // and `gemm_microkernel_ptr` accesses only `(0..mr_eff, 0..nr_eff)` via raw pointer.
-                                unsafe {
-                                    let p = c_base;
-                                    T::gemm_microkernel_ptr(
-                                        kc,
-                                        alpha,
-                                        a_panel,
-                                        b_panel,
-                                        beta_eff,
-                                        p.0.add(c_off),
-                                        c_rs,
-                                        1,
-                                        mr_eff,
-                                        nr_eff,
-                                    );
-                                }
+                                c_row.gemm_microkernel_at(
+                                    0, jr, kc, alpha, a_panel, b_panel, beta_eff, mr_eff, nr_eff,
+                                );
                             }
                         });
                     });
@@ -378,8 +362,6 @@ pub(crate) fn syr2k_lower_sub<T: Ring>(
 
     let kc_alloc = k.min(kc_max);
     let nc_alloc = n.min(nc_max).div_ceil(nr) * nr;
-    let c_rs = c.row_stride();
-    let c_base = SyncMutPtr(c.as_mut_ptr());
 
     T::with_gemm_b_scratch(2 * kc_alloc * nc_alloc, |b_pack| {
         let mut jc = 0;
@@ -416,10 +398,12 @@ pub(crate) fn syr2k_lower_sub<T: Ring>(
                 let a_alloc = mr * kc2;
 
                 if use_parallel && row_panels >= 2 {
-                    pool.parallel_for(row_panels, |task_id| {
-                        let rp = row_panels - 1 - task_id;
+                    let mut c_slab =
+                        c.rb_mut()
+                            .submatrix_mut(row_start_global, jc, active_rows, nc);
+                    c_slab.par_for_row_chunks_rev_mut(mr, |rp, mut c_row| {
                         let r0 = row_start_global + rp * mr;
-                        let mr_eff = (n - r0).min(mr);
+                        let mr_eff = c_row.rows();
                         let max_col = r0 + mr_eff - 1;
                         let max_jr_end = (max_col + 1).saturating_sub(jc).min(nc);
                         let active_b_panels = max_jr_end.div_ceil(nr);
@@ -438,23 +422,17 @@ pub(crate) fn syr2k_lower_sub<T: Ring>(
                                 let nr_eff = (nc - jr).min(nr);
                                 let b_off = bp_idx * b_panel_stride;
                                 let b_panel = &b_pack_ro[b_off..b_off + b_panel_stride];
-                                let c_off = r0 * c_rs + (jc + jr);
-                                // SAFETY: Distinct `rp` tasks own strictly disjoint rows `[r0..r0+mr_eff)`.
-                                unsafe {
-                                    let p = c_base;
-                                    T::gemm_microkernel_ptr(
-                                        kc2,
-                                        alpha,
-                                        a_panel,
-                                        b_panel,
-                                        T::one(),
-                                        p.0.add(c_off),
-                                        c_rs,
-                                        1,
-                                        mr_eff,
-                                        nr_eff,
-                                    );
-                                }
+                                c_row.gemm_microkernel_at(
+                                    0,
+                                    jr,
+                                    kc2,
+                                    alpha,
+                                    a_panel,
+                                    b_panel,
+                                    T::one(),
+                                    mr_eff,
+                                    nr_eff,
+                                );
                             }
                         });
                     });
@@ -1098,14 +1076,6 @@ fn gemm_blis_single_sub<T: Ring>(
 // Multi-Threaded BLIS Macro-Kernel (Shared L2 B-Pack + Dynamic M/N Tile Stealing)
 // ============================================================================
 
-#[derive(Copy, Clone)]
-struct SyncMutPtr<T>(*mut T);
-// SAFETY: Used exclusively inside `gemm_blis_parallel_shared_b`, `syrk_lower_sub`, and
-// `syr2k_lower_sub` where distinct worker tasks write strictly disjoint 2D micro-tiles
-// of a non-aliasing `SubMatMut` via `gemm_microkernel_ptr` (never creating overlapping `&mut [T]`).
-unsafe impl<T: Send> Send for SyncMutPtr<T> {}
-unsafe impl<T: Send> Sync for SyncMutPtr<T> {}
-
 #[allow(clippy::too_many_lines)]
 fn gemm_blis_parallel_shared_b<T: Ring>(
     alpha: T,
@@ -1117,8 +1087,6 @@ fn gemm_blis_parallel_shared_b<T: Ring>(
     let rows = a.rows();
     let inner = a.cols();
     let cols = b.cols();
-    let c_row_stride = c.row_stride();
-    let c_col_stride = c.col_stride();
 
     let pool = global_pool();
     let n_threads = pool.num_threads();
@@ -1133,8 +1101,6 @@ fn gemm_blis_parallel_shared_b<T: Ring>(
     let raw_nc_max = l2_budget_cols.clamp(T::GEMM_NC, 516).div_ceil(nr) * nr;
     let num_slabs = cols.div_ceil(raw_nc_max).max(1);
     let nc_max = cols.div_ceil(num_slabs).div_ceil(nr) * nr;
-
-    let c_base = SyncMutPtr(c.as_mut_ptr());
 
     let kc_alloc = inner.min(kc_max);
     let nc_alloc = cols.min(nc_max).div_ceil(nr) * nr;
@@ -1178,7 +1144,6 @@ fn gemm_blis_parallel_shared_b<T: Ring>(
 
             let tail_bp_per_tile = b_panels.div_ceil(tail_col_splits).max(1);
             let tail_col_tiles = b_panels.div_ceil(tail_bp_per_tile);
-            let total_tiles = big_tasks + tail_panels * tail_col_tiles;
             let bulk_row_panels = big_tasks * big_p;
 
             let mut pc = 0;
@@ -1213,61 +1178,55 @@ fn gemm_blis_parallel_shared_b<T: Ring>(
                 let a_alloc = big_p * mr * kc;
 
                 // Step 2: Guided self-scheduling over bulk multi-panel tasks + fine-grained tail
-                pool.parallel_for(total_tiles, |tile_id| {
-                    let (r0, sub_rows, p0, p1) = if tile_id < big_tasks {
-                        let r0 = tile_id * big_p * mr;
-                        let sub_rows = (rows - r0).min(big_p * mr);
-                        (r0, sub_rows, 0, b_panels)
-                    } else {
-                        let rem = tile_id - big_tasks;
-                        let rp = bulk_row_panels + rem / tail_col_tiles;
-                        let ct = rem % tail_col_tiles;
-                        let r0 = rp * mr;
-                        let sub_rows = (rows - r0).min(mr);
-                        let p0 = ct * tail_bp_per_tile;
-                        let p1 = (p0 + tail_bp_per_tile).min(b_panels);
-                        (r0, sub_rows, p0, p1)
-                    };
+                let mut c_slab = c.rb_mut().submatrix_mut(0, jc, rows, nc);
+                c_slab.par_for_guided_tiles_mut(
+                    big_tasks,
+                    big_p * mr,
+                    tail_panels,
+                    mr,
+                    tail_col_tiles,
+                    tail_bp_per_tile * nr,
+                    |tile_id, mut c_tile| {
+                        let (r0, sub_rows, p0, p1) = if tile_id < big_tasks {
+                            let r0 = tile_id * big_p * mr;
+                            let sub_rows = c_tile.rows();
+                            (r0, sub_rows, 0, b_panels)
+                        } else {
+                            let rem = tile_id - big_tasks;
+                            let rp = bulk_row_panels + rem / tail_col_tiles;
+                            let ct = rem % tail_col_tiles;
+                            let r0 = rp * mr;
+                            let sub_rows = c_tile.rows();
+                            let p0 = ct * tail_bp_per_tile;
+                            let p1 = (p0 + tail_bp_per_tile).min(b_panels);
+                            (r0, sub_rows, p0, p1)
+                        };
 
-                    T::with_gemm_a_scratch(a_alloc, |a_pack| {
-                        pack_a(a.submatrix(r0, pc, sub_rows, kc), a_pack);
+                        T::with_gemm_a_scratch(a_alloc, |a_pack| {
+                            pack_a(a.submatrix(r0, pc, sub_rows, kc), a_pack);
 
-                        for bp_idx in p0..p1 {
-                            let jr = bp_idx * nr;
-                            let nr_eff = (nc - jr).min(nr);
-                            let b_off = bp_idx * kc * nr;
-                            let b_panel = &b_pack_ro[b_off..b_off + kc * nr];
+                            for bp_idx in p0..p1 {
+                                let jr_local = (bp_idx - p0) * nr;
+                                let nr_eff = (c_tile.cols() - jr_local).min(nr);
+                                let b_off = bp_idx * kc * nr;
+                                let b_panel = &b_pack_ro[b_off..b_off + kc * nr];
 
-                            let mut ir = 0;
-                            let mut a_off = 0;
-                            while ir < sub_rows {
-                                let mr_eff = (sub_rows - ir).min(mr);
-                                let a_panel = &a_pack[a_off..a_off + kc * mr];
-                                let c_off = (r0 + ir) * c_row_stride + (jc + jr) * c_col_stride;
-                                // SAFETY: Distinct tiles map to strictly disjoint 2D elements of
-                                // non-aliasing `c`, and `gemm_microkernel_ptr` accesses only
-                                // `(0..mr_eff, 0..nr_eff)` via raw pointer (no overlapping `&mut [T]`).
-                                unsafe {
-                                    let p = c_base;
-                                    T::gemm_microkernel_ptr(
-                                        kc,
-                                        alpha,
-                                        a_panel,
-                                        b_panel,
-                                        beta_eff,
-                                        p.0.add(c_off),
-                                        c_row_stride,
-                                        c_col_stride,
-                                        mr_eff,
-                                        nr_eff,
+                                let mut ir = 0;
+                                let mut a_off = 0;
+                                while ir < sub_rows {
+                                    let mr_eff = (sub_rows - ir).min(mr);
+                                    let a_panel = &a_pack[a_off..a_off + kc * mr];
+                                    c_tile.gemm_microkernel_at(
+                                        ir, jr_local, kc, alpha, a_panel, b_panel, beta_eff,
+                                        mr_eff, nr_eff,
                                     );
+                                    ir += mr;
+                                    a_off += kc * mr;
                                 }
-                                ir += mr;
-                                a_off += kc * mr;
                             }
-                        }
-                    });
-                });
+                        });
+                    },
+                );
 
                 pc += kc_max;
             }
