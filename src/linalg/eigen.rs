@@ -1,9 +1,10 @@
 use crate::error::{MatrixError, Result};
-use crate::gemm::syr2k_lower_raw;
+use crate::gemm::syr2k_lower_sub;
 use crate::linalg::{
     apply_givens_parallel, apply_wy_block_to_identity_panel, build_wy_t, fast_hypot,
 };
 use crate::matrix::Matrix;
+use crate::submat::{SubMatMut, SubMatRef};
 use crate::traits::Float;
 
 /// Symmetric eigendecomposition `A = V * diag(eigenvalues) * V^T`.
@@ -108,9 +109,12 @@ impl<T: Float> SymmetricEigen<T> {
 }
 
 /// Computes `y[0..m] = A_sym_lower * v[0..m]` reading ONLY the lower triangle of row-major `a`
-/// (with row stride `ld`), fusing 4 rows per pass over `v` and `y` (`T::symv_lower_4rows`).
+/// (`m × m`), fusing 4 rows per pass over `v` and `y` (`T::symv_lower_4rows`).
 #[inline]
-unsafe fn symv_lower<T: Float>(a_base: *const T, ld: usize, m: usize, v: &[T], y: &mut [T]) {
+#[allow(clippy::many_single_char_names)]
+fn symv_lower<T: Float>(a: SubMatRef<'_, T>, v: &[T], y: &mut [T]) {
+    let m = a.rows();
+    debug_assert_eq!(m, a.cols());
     y[..m].fill(T::zero());
     let mut r = 0;
     while r + 4 <= m {
@@ -118,16 +122,16 @@ unsafe fn symv_lower<T: Float>(a_base: *const T, ld: usize, m: usize, v: &[T], y
         let vr1 = v[r + 1];
         let vr2 = v[r + 2];
         let vr3 = v[r + 3];
+        let row0 = a.row(r);
+        let row1 = a.row(r + 1);
+        let row2 = a.row(r + 2);
+        let row3 = a.row(r + 3);
         let [d0, d1, d2, d3] = if r > 0 {
-            let row0 = unsafe { std::slice::from_raw_parts(a_base.add(r * ld), r) };
-            let row1 = unsafe { std::slice::from_raw_parts(a_base.add((r + 1) * ld), r) };
-            let row2 = unsafe { std::slice::from_raw_parts(a_base.add((r + 2) * ld), r) };
-            let row3 = unsafe { std::slice::from_raw_parts(a_base.add((r + 3) * ld), r) };
             T::symv_lower_4rows(
-                row0,
-                row1,
-                row2,
-                row3,
+                &row0[..r],
+                &row1[..r],
+                &row2[..r],
+                &row3[..r],
                 &v[..r],
                 &mut y[..r],
                 [vr0, vr1, vr2, vr3],
@@ -137,43 +141,40 @@ unsafe fn symv_lower<T: Float>(a_base: *const T, ld: usize, m: usize, v: &[T], y
         };
 
         // 4×4 lower-triangular corner block at (r..r+4, r..r+4)
-        unsafe {
-            let a00 = *a_base.add(r * ld + r);
-            let a10 = *a_base.add((r + 1) * ld + r);
-            let a11 = *a_base.add((r + 1) * ld + r + 1);
-            let a20 = *a_base.add((r + 2) * ld + r);
-            let a21 = *a_base.add((r + 2) * ld + r + 1);
-            let a22 = *a_base.add((r + 2) * ld + r + 2);
-            let a30 = *a_base.add((r + 3) * ld + r);
-            let a31 = *a_base.add((r + 3) * ld + r + 1);
-            let a32 = *a_base.add((r + 3) * ld + r + 2);
-            let a33 = *a_base.add((r + 3) * ld + r + 3);
+        let a00 = row0[r];
+        let a10 = row1[r];
+        let a11 = row1[r + 1];
+        let a20 = row2[r];
+        let a21 = row2[r + 1];
+        let a22 = row2[r + 2];
+        let a30 = row3[r];
+        let a31 = row3[r + 1];
+        let a32 = row3[r + 2];
+        let a33 = row3[r + 3];
 
-            y[r] = a30.mul_add(
-                vr3,
-                a20.mul_add(vr2, a10.mul_add(vr1, a00.mul_add(vr0, d0))),
-            );
-            y[r + 1] = a31.mul_add(
-                vr3,
-                a21.mul_add(vr2, a11.mul_add(vr1, a10.mul_add(vr0, d1))),
-            );
-            y[r + 2] = a32.mul_add(
-                vr3,
-                a22.mul_add(vr2, a21.mul_add(vr1, a20.mul_add(vr0, d2))),
-            );
-            y[r + 3] = a33.mul_add(
-                vr3,
-                a32.mul_add(vr2, a31.mul_add(vr1, a30.mul_add(vr0, d3))),
-            );
-        }
+        y[r] = a30.mul_add(
+            vr3,
+            a20.mul_add(vr2, a10.mul_add(vr1, a00.mul_add(vr0, d0))),
+        );
+        y[r + 1] = a31.mul_add(
+            vr3,
+            a21.mul_add(vr2, a11.mul_add(vr1, a10.mul_add(vr0, d1))),
+        );
+        y[r + 2] = a32.mul_add(
+            vr3,
+            a22.mul_add(vr2, a21.mul_add(vr1, a20.mul_add(vr0, d2))),
+        );
+        y[r + 3] = a33.mul_add(
+            vr3,
+            a32.mul_add(vr2, a31.mul_add(vr1, a30.mul_add(vr0, d3))),
+        );
         r += 4;
     }
     while r < m {
-        let row = unsafe { std::slice::from_raw_parts(a_base.add(r * ld), r) };
+        let row = a.row(r);
         let vr = v[r];
-        let dot = T::symv_lower_row(row, &v[..r], &mut y[..r], vr);
-        let diag = unsafe { *a_base.add(r * ld + r) };
-        y[r] = diag.mul_add(vr, dot);
+        let dot = T::symv_lower_row(&row[..r], &v[..r], &mut y[..r], vr);
+        y[r] = row[r].mul_add(vr, dot);
         r += 1;
     }
 }
@@ -219,7 +220,6 @@ fn householder_vec<T: Float>(x: &mut [T]) -> (T, T) {
 fn sytrd_lower_blocked<T: Float>(a: &mut Matrix<T>, d: &mut [T], e: &mut [T], taus: &mut [T]) {
     const NB: usize = 32;
     let n = a.rows();
-    let a_ptr = a.as_mut_slice().as_mut_ptr();
     let half = T::from_f64(0.5);
 
     let mut v_col = vec![T::zero(); NB * n];
@@ -230,14 +230,13 @@ fn sytrd_lower_blocked<T: Float>(a: &mut Matrix<T>, d: &mut [T], e: &mut [T], ta
     while k + NB < n {
         let m = n - k;
         let nb = NB.min(m - 1);
-        let a_sub = unsafe { a_ptr.add(k * n + k) };
 
-        // DLATRD: factor `nb` columns of `A_sub` (`m × m`), accumulating V and W (`m × nb`, col-major)
+        // DLATRD: factor `nb` columns of `A[k..n, k..n]` (`m × m`), accumulating V and W (`m × nb`, col-major)
         for j in 0..nb {
             let vj_off = j * m;
             // 1. Copy column `j` (rows `j..m`) of `A_sub` into `v_col[vj_off + j .. vj_off + m]`
             for r in j..m {
-                v_col[vj_off + r] = unsafe { *a_sub.add(r * n + j) };
+                v_col[vj_off + r] = a[(k + r, k + j)];
             }
             // Apply pending updates from previous `0..j` reflectors in this block:
             // col_j[j..m] -= sum_{p=0..j} (W[j, p] * V[j..m, p] + V[j, p] * W[j..m, p])
@@ -267,9 +266,7 @@ fn sytrd_lower_blocked<T: Float>(a: &mut Matrix<T>, d: &mut [T], e: &mut [T], ta
 
             // Write Householder vector tail back to `A_sub[j+2..m, j]`
             for r in (j + 2)..m {
-                unsafe {
-                    *a_sub.add(r * n + j) = v_col[vj_off + r];
-                }
+                a[(k + r, k + j)] = v_col[vj_off + r];
             }
 
             // Compute w_j = tau * (A_cur * v_j) - 0.5 * tau * (v_j^T * (tau * A_cur * v_j)) * v_j
@@ -280,18 +277,15 @@ fn sytrd_lower_blocked<T: Float>(a: &mut Matrix<T>, d: &mut [T], e: &mut [T], ta
             } else {
                 let tail_len = m - (j + 1);
                 let vj_tail = &v_col[vj_off + j + 1..vj_off + m];
-                let a_tail = unsafe { a_sub.add((j + 1) * n + (j + 1)) };
+                let a_tail = SubMatRef::from_view(&a.as_view()).submatrix(
+                    k + j + 1,
+                    k + j + 1,
+                    tail_len,
+                    tail_len,
+                );
 
                 // y[0..tail_len] = A_sub_lower[j+1..m, j+1..m] * vj_tail
-                unsafe {
-                    symv_lower(
-                        a_tail.cast_const(),
-                        n,
-                        tail_len,
-                        vj_tail,
-                        &mut y_buf[..tail_len],
-                    );
-                }
+                symv_lower(a_tail, vj_tail, &mut y_buf[..tail_len]);
 
                 // Subtract pending block updates for p in 0..j using 4-way fused dot4 & axpy4
                 let mut p = 0;
@@ -350,20 +344,10 @@ fn sytrd_lower_blocked<T: Float>(a: &mut Matrix<T>, d: &mut [T], e: &mut [T], ta
         // Trailing symmetric lower-triangle-only rank-2k update on `A_sub[nb..m, nb..m]`:
         // A22_lower -= V_bot * W_bot^T + W_bot * V_bot^T
         let m2 = m - nb;
-        let a22 = unsafe { a_sub.add(nb * n + nb) };
-        unsafe {
-            syr2k_lower_raw(
-                m2,
-                nb,
-                -T::one(),
-                v_col.as_ptr().add(nb),
-                w_col.as_ptr().add(nb),
-                1,
-                m,
-                a22,
-                n,
-            );
-        }
+        let v_bot = SubMatRef::from_slice(&v_col[nb..], m2, nb, 1, m);
+        let w_bot = SubMatRef::from_slice(&w_col[nb..], m2, nb, 1, m);
+        let a22 = SubMatMut::from_matrix(a).submatrix_mut(k + nb, k + nb, m2, m2);
+        syr2k_lower_sub(-T::one(), v_bot, w_bot, a22);
 
         k += nb;
     }
@@ -372,29 +356,20 @@ fn sytrd_lower_blocked<T: Float>(a: &mut Matrix<T>, d: &mut [T], e: &mut [T], ta
     let mut v_rem = vec![T::zero(); n - k];
     for j in k..(n - 1) {
         let tail_len = n - (j + 1);
-        d[j] = unsafe { *a_ptr.add(j * n + j) };
+        d[j] = a[(j, j)];
         for (r, slot) in v_rem.iter_mut().enumerate().take(tail_len) {
-            *slot = unsafe { *a_ptr.add((j + 1 + r) * n + j) };
+            *slot = a[(j + 1 + r, j)];
         }
         let (alpha, tau) = householder_vec(&mut v_rem[..tail_len]);
         e[j] = alpha;
         taus[j] = tau;
         for (r, &val) in v_rem.iter().enumerate().take(tail_len).skip(1) {
-            unsafe {
-                *a_ptr.add((j + 1 + r) * n + j) = val;
-            }
+            a[(j + 1 + r, j)] = val;
         }
         if !tau.is_zero() {
-            let a_tail = unsafe { a_ptr.add((j + 1) * n + (j + 1)) };
-            unsafe {
-                symv_lower(
-                    a_tail.cast_const(),
-                    n,
-                    tail_len,
-                    &v_rem[..tail_len],
-                    &mut y_buf[..tail_len],
-                );
-            }
+            let a_tail =
+                SubMatRef::from_view(&a.as_view()).submatrix(j + 1, j + 1, tail_len, tail_len);
+            symv_lower(a_tail, &v_rem[..tail_len], &mut y_buf[..tail_len]);
             for yv in &mut y_buf[..tail_len] {
                 *yv *= tau;
             }
@@ -405,7 +380,7 @@ fn sytrd_lower_blocked<T: Float>(a: &mut Matrix<T>, d: &mut [T], e: &mut [T], ta
             for r in 0..tail_len {
                 let vr = v_rem[r];
                 let wr = y_buf[r];
-                let row = unsafe { std::slice::from_raw_parts_mut(a_tail.add(r * n), r + 1) };
+                let row = &mut a.row_mut(j + 1 + r)[j + 1..=j + 1 + r];
                 if !vr.is_zero() {
                     T::axpy_contiguous(-vr, &y_buf[..=r], row);
                 }
@@ -415,7 +390,7 @@ fn sytrd_lower_blocked<T: Float>(a: &mut Matrix<T>, d: &mut [T], e: &mut [T], ta
             }
         }
     }
-    d[n - 1] = unsafe { *a_ptr.add((n - 1) * n + (n - 1)) };
+    d[n - 1] = a[(n - 1, n - 1)];
     e[n - 1] = T::zero();
 }
 
@@ -432,15 +407,12 @@ fn orgtr_lower_blocked<T: Float>(a: &Matrix<T>, taus: &[T]) -> Matrix<T> {
     }
 
     let n_ref = n - 1; // Reflectors 0..n_ref act on rows/cols 1..n
-    let a_ptr = a.as_slice().as_ptr();
-    let q_ptr = q.as_mut_slice().as_mut_ptr();
 
     let mut v_col = vec![T::zero(); NB * n_ref];
     let mut t_mat = [T::zero(); NB * NB];
     let mut z_vec = [T::zero(); NB];
     let mut w_buf = vec![T::zero(); NB * n_ref];
     let mut w2_buf = vec![T::zero(); NB * n_ref];
-    let mut tv_buf = [T::zero(); NB * NB];
 
     // Process blocks in reverse from the bottom-right corner back to (1, 1)
     let mut end = n_ref;
@@ -457,27 +429,15 @@ fn orgtr_lower_blocked<T: Float>(a: &Matrix<T>, taus: &[T]) -> Matrix<T> {
             v_col[col_off + j] = T::one();
             let a_col = start + j;
             for r in (j + 1)..m_rem {
-                v_col[col_off + r] = unsafe { *a_ptr.add((start + 1 + r) * n + a_col) };
+                v_col[col_off + r] = a[(start + 1 + r, a_col)];
             }
         }
 
         build_wy_t(&v_col, m_rem, nb, &taus[start..end], &mut t_mat, &mut z_vec);
 
-        let q_sub = unsafe { q_ptr.add((start + 1) * n + (start + 1)) };
-        unsafe {
-            apply_wy_block_to_identity_panel(
-                &v_col,
-                &t_mat,
-                m_rem,
-                nb,
-                q_sub,
-                n,
-                m_rem,
-                &mut w_buf,
-                &mut w2_buf,
-                &mut tv_buf,
-            );
-        }
+        let q_sub =
+            SubMatMut::from_matrix(&mut q).submatrix_mut(start + 1, start + 1, m_rem, m_rem);
+        apply_wy_block_to_identity_panel(&v_col, &t_mat, m_rem, nb, q_sub, &mut w_buf, &mut w2_buf);
 
         end = start;
     }

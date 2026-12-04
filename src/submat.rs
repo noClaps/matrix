@@ -1,0 +1,682 @@
+//! Internal non-aliasing 2D strided submatrix views (`SubMatRef` / `SubMatMut`).
+//!
+//! Unlike 1D slice-backed views (`&mut [T]`), `SubMatRef` and `SubMatMut` track raw
+//! provenance via `NonNull<T>` and never materialize flat 1D slices spanning across
+//! non-contiguous rows. This enables 100% sound 2D row splits, column splits, 4-quadrant
+//! splits, and disjoint parallel row/column chunking without overlapping `&[T]`/`&mut [T]`
+//! aliasing UB.
+
+use std::marker::PhantomData;
+use std::ptr::NonNull;
+
+use crate::matrix::Matrix;
+use crate::thread_pool::global_pool;
+use crate::view::{MatrixView, MatrixViewMut};
+
+/// Verifies that every `(r, c)` in `0..rows × 0..cols` maps to a strictly distinct
+/// element offset `r * rs + c * cs`.
+#[inline]
+pub(crate) fn is_non_aliasing_strides(rows: usize, cols: usize, rs: usize, cs: usize) -> bool {
+    if rows <= 1 && cols <= 1 {
+        return true;
+    }
+    if rows == 0 || cols == 0 {
+        return true;
+    }
+    if (rows > 1 && rs == 0) || (cols > 1 && cs == 0) {
+        return false;
+    }
+    let row_major_ok =
+        (cols <= 1 || cs >= 1) && (rows <= 1 || rs >= cols.saturating_mul(cs.max(1)));
+    let col_major_ok =
+        (rows <= 1 || rs >= 1) && (cols <= 1 || cs >= rows.saturating_mul(rs.max(1)));
+    row_major_ok || col_major_ok
+}
+
+/// Read-only 2D strided submatrix view backed by `NonNull<T>`.
+pub(crate) struct SubMatRef<'a, T> {
+    ptr: NonNull<T>,
+    rows: usize,
+    cols: usize,
+    rs: usize,
+    cs: usize,
+    _marker: PhantomData<&'a T>,
+}
+
+impl<T> Copy for SubMatRef<'_, T> {}
+impl<T> Clone for SubMatRef<'_, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+// SAFETY: `SubMatRef<'a, T>` provides read-only access to `T` elements valid for `'a`,
+// mirroring `&'a [T]`'s `Send`/`Sync` bounds.
+unsafe impl<T: Sync> Send for SubMatRef<'_, T> {}
+unsafe impl<T: Sync> Sync for SubMatRef<'_, T> {}
+
+impl<'a, T> SubMatRef<'a, T> {
+    /// Constructs a `SubMatRef` from a validated [`MatrixView`].
+    #[inline]
+    pub(crate) fn from_view(view: &MatrixView<'a, T>) -> Self {
+        let (rows, cols) = view.shape();
+        if rows == 0 || cols == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                rows,
+                cols,
+                rs: view.row_stride(),
+                cs: view.col_stride(),
+                _marker: PhantomData,
+            };
+        }
+        // SAFETY: `MatrixView` guarantees `offset` and all `(r, c)` elements lie within `view.data`.
+        let ptr = unsafe { NonNull::new_unchecked(view.data.as_ptr().add(view.offset).cast_mut()) };
+        Self {
+            ptr,
+            rows,
+            cols,
+            rs: view.row_stride(),
+            cs: view.col_stride(),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Constructs a `SubMatRef` from a slice after verifying bounds.
+    #[inline]
+    pub(crate) fn from_slice(
+        data: &'a [T],
+        rows: usize,
+        cols: usize,
+        rs: usize,
+        cs: usize,
+    ) -> Self {
+        if rows == 0 || cols == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                rows,
+                cols,
+                rs,
+                cs,
+                _marker: PhantomData,
+            };
+        }
+        let max_idx = (rows - 1)
+            .checked_mul(rs)
+            .and_then(|v| v.checked_add((cols - 1).checked_mul(cs)?))
+            .expect("SubMatRef stride overflow");
+        assert!(max_idx < data.len(), "SubMatRef out of slice bounds");
+        // SAFETY: `data` is non-empty (since `max_idx < data.len()`), so `as_ptr()` is non-null.
+        let ptr = unsafe { NonNull::new_unchecked(data.as_ptr().cast_mut()) };
+        Self {
+            ptr,
+            rows,
+            cols,
+            rs,
+            cs,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Constructs a row-major `SubMatRef` (`cs == 1`) from a slice with leading dimension `ld`.
+    #[inline]
+    pub(crate) fn from_row_major(data: &'a [T], rows: usize, cols: usize, ld: usize) -> Self {
+        Self::from_slice(data, rows, cols, ld, 1)
+    }
+
+    #[inline]
+    pub(crate) const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[inline]
+    pub(crate) const fn cols(&self) -> usize {
+        self.cols
+    }
+
+    #[inline]
+    pub(crate) const fn row_stride(&self) -> usize {
+        self.rs
+    }
+
+    #[inline]
+    pub(crate) const fn col_stride(&self) -> usize {
+        self.cs
+    }
+
+    #[inline]
+    pub(crate) const fn as_ptr(&self) -> *const T {
+        self.ptr.as_ptr().cast_const()
+    }
+
+    /// Zero-copy transpose view.
+    #[inline]
+    pub(crate) const fn t(&self) -> Self {
+        Self {
+            ptr: self.ptr,
+            rows: self.cols,
+            cols: self.rows,
+            rs: self.cs,
+            cs: self.rs,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Zero-copy submatrix view at `(r0..r0+rows, c0..c0+cols)`.
+    #[inline]
+    pub(crate) fn submatrix(&self, r0: usize, c0: usize, rows: usize, cols: usize) -> Self {
+        assert!(r0 + rows <= self.rows && c0 + cols <= self.cols);
+        if rows == 0 || cols == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                rows,
+                cols,
+                rs: self.rs,
+                cs: self.cs,
+                _marker: PhantomData,
+            };
+        }
+        // SAFETY: `r0 < self.rows` and `c0 < self.cols`, so `(r0, c0)` is within the parent view.
+        let ptr =
+            unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(r0 * self.rs + c0 * self.cs)) };
+        Self {
+            ptr,
+            rows,
+            cols,
+            rs: self.rs,
+            cs: self.cs,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Splits vertically at row `mid` into `(top, bottom)`.
+    #[inline]
+    pub(crate) fn split_at_row(&self, mid: usize) -> (Self, Self) {
+        assert!(mid <= self.rows);
+        (
+            self.submatrix(0, 0, mid, self.cols),
+            self.submatrix(mid, 0, self.rows - mid, self.cols),
+        )
+    }
+
+    /// Splits horizontally at column `mid` into `(left, right)`.
+    #[inline]
+    pub(crate) fn split_at_col(&self, mid: usize) -> (Self, Self) {
+        assert!(mid <= self.cols);
+        (
+            self.submatrix(0, 0, self.rows, mid),
+            self.submatrix(0, mid, self.rows, self.cols - mid),
+        )
+    }
+
+    /// Reads element `(r, c)`.
+    #[inline]
+    pub(crate) fn get(&self, r: usize, c: usize) -> T
+    where
+        T: Copy,
+    {
+        assert!(r < self.rows && c < self.cols);
+        // SAFETY: `(r, c)` is within bounds of this view.
+        unsafe { *self.ptr.as_ptr().add(r * self.rs + c * self.cs) }
+    }
+
+    /// Returns row `r` as a contiguous slice of length `cols` (requires `col_stride == 1`).
+    #[inline]
+    pub(crate) fn row(&self, r: usize) -> &'a [T] {
+        assert!(r < self.rows && self.cs == 1);
+        if self.cols == 0 {
+            return &[];
+        }
+        // SAFETY: `cs == 1` and `r < self.rows`, so `cols` contiguous elements starting at
+        // `ptr + r * rs` are valid and readable for `'a`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(r * self.rs), self.cols) }
+    }
+}
+
+/// Exclusive mutable 2D strided submatrix view backed by `NonNull<T>`.
+///
+/// Guarantees every addressable `(r, c)` in `0..rows × 0..cols` maps to a strictly distinct
+/// memory location with exclusive mutable access for `'a`.
+pub(crate) struct SubMatMut<'a, T> {
+    ptr: NonNull<T>,
+    rows: usize,
+    cols: usize,
+    rs: usize,
+    cs: usize,
+    _marker: PhantomData<&'a mut T>,
+}
+
+// SAFETY: `SubMatMut<'a, T>` holds exclusive mutable access to its disjoint 2D elements
+// for `'a`, mirroring `&'a mut [T]`'s `Send`/`Sync` bounds.
+unsafe impl<T: Send> Send for SubMatMut<'_, T> {}
+unsafe impl<T: Sync> Sync for SubMatMut<'_, T> {}
+
+impl<'a, T> SubMatMut<'a, T> {
+    /// Constructs a `SubMatMut` covering an entire owned [`Matrix`].
+    #[inline]
+    pub(crate) fn from_matrix(m: &'a mut Matrix<T>) -> Self {
+        let (rows, cols) = m.shape();
+        Self::from_row_major(m.as_mut_slice(), rows, cols, cols)
+    }
+
+    /// Constructs a row-major `SubMatMut` (`cs == 1`) from a mutable slice with stride `ld`.
+    #[inline]
+    pub(crate) fn from_row_major(data: &'a mut [T], rows: usize, cols: usize, ld: usize) -> Self {
+        if rows == 0 || cols == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                rows,
+                cols,
+                rs: ld,
+                cs: 1,
+                _marker: PhantomData,
+            };
+        }
+        assert!(
+            rows <= 1 || ld >= cols,
+            "SubMatMut row stride aliases columns"
+        );
+        let max_idx = (rows - 1)
+            .checked_mul(ld)
+            .and_then(|v| v.checked_add(cols - 1))
+            .expect("SubMatMut stride overflow");
+        assert!(max_idx < data.len(), "SubMatMut out of slice bounds");
+        // SAFETY: `data` is non-empty and exclusively borrowed for `'a`.
+        let ptr = unsafe { NonNull::new_unchecked(data.as_mut_ptr()) };
+        Self {
+            ptr,
+            rows,
+            cols,
+            rs: ld,
+            cs: 1,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Constructs a `SubMatMut` from a [`MatrixViewMut`] if its strides are non-aliasing.
+    #[inline]
+    pub(crate) fn try_from_view_mut(view: &'a mut MatrixViewMut<'_, T>) -> Option<Self> {
+        let (rows, cols) = view.shape();
+        let rs = view.row_stride();
+        let cs = view.col_stride();
+        if !is_non_aliasing_strides(rows, cols, rs, cs) {
+            return None;
+        }
+        if rows == 0 || cols == 0 {
+            return Some(Self {
+                ptr: NonNull::dangling(),
+                rows,
+                cols,
+                rs,
+                cs,
+                _marker: PhantomData,
+            });
+        }
+        // SAFETY: `MatrixViewMut` validated all `(r, c)` lie within `view.data`, and
+        // `is_non_aliasing_strides` verified every `(r, c)` maps to a distinct element.
+        let ptr = unsafe { NonNull::new_unchecked(view.data.as_mut_ptr().add(view.offset)) };
+        Some(Self {
+            ptr,
+            rows,
+            cols,
+            rs,
+            cs,
+            _marker: PhantomData,
+        })
+    }
+
+    #[inline]
+    pub(crate) const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[inline]
+    pub(crate) const fn cols(&self) -> usize {
+        self.cols
+    }
+
+    #[inline]
+    pub(crate) const fn row_stride(&self) -> usize {
+        self.rs
+    }
+
+    #[inline]
+    pub(crate) const fn col_stride(&self) -> usize {
+        self.cs
+    }
+
+    #[inline]
+    pub(crate) const fn as_mut_ptr(&mut self) -> *mut T {
+        self.ptr.as_ptr()
+    }
+
+    /// Reborrows as a read-only [`SubMatRef`].
+    #[inline]
+    pub(crate) const fn as_ref(&self) -> SubMatRef<'_, T> {
+        SubMatRef {
+            ptr: self.ptr,
+            rows: self.rows,
+            cols: self.cols,
+            rs: self.rs,
+            cs: self.cs,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Reborrows with a shorter mutable lifetime.
+    #[inline]
+    pub(crate) const fn rb_mut(&mut self) -> SubMatMut<'_, T> {
+        SubMatMut {
+            ptr: self.ptr,
+            rows: self.rows,
+            cols: self.cols,
+            rs: self.rs,
+            cs: self.cs,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Consumes and returns a submatrix at `(r0..r0+rows, c0..c0+cols)`.
+    #[inline]
+    pub(crate) fn submatrix_mut(self, r0: usize, c0: usize, rows: usize, cols: usize) -> Self {
+        assert!(r0 + rows <= self.rows && c0 + cols <= self.cols);
+        if rows == 0 || cols == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                rows,
+                cols,
+                rs: self.rs,
+                cs: self.cs,
+                _marker: PhantomData,
+            };
+        }
+        // SAFETY: Subrectangle lies within the exclusively owned parent view.
+        let ptr =
+            unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(r0 * self.rs + c0 * self.cs)) };
+        Self {
+            ptr,
+            rows,
+            cols,
+            rs: self.rs,
+            cs: self.cs,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Splits vertically at row `mid` into disjoint `(top, bottom)`.
+    #[inline]
+    pub(crate) fn split_at_row_mut(self, mid: usize) -> (Self, Self) {
+        assert!(mid <= self.rows);
+        let top = if mid == 0 || self.cols == 0 {
+            Self {
+                ptr: NonNull::dangling(),
+                rows: mid,
+                cols: self.cols,
+                rs: self.rs,
+                cs: self.cs,
+                _marker: PhantomData,
+            }
+        } else {
+            Self {
+                ptr: self.ptr,
+                rows: mid,
+                cols: self.cols,
+                rs: self.rs,
+                cs: self.cs,
+                _marker: PhantomData,
+            }
+        };
+        let bot_rows = self.rows - mid;
+        let bot = if bot_rows == 0 || self.cols == 0 {
+            Self {
+                ptr: NonNull::dangling(),
+                rows: bot_rows,
+                cols: self.cols,
+                rs: self.rs,
+                cs: self.cs,
+                _marker: PhantomData,
+            }
+        } else {
+            // SAFETY: Non-aliasing parent view ensures rows `0..mid` and `mid..rows` are disjoint.
+            let ptr = unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(mid * self.rs)) };
+            Self {
+                ptr,
+                rows: bot_rows,
+                cols: self.cols,
+                rs: self.rs,
+                cs: self.cs,
+                _marker: PhantomData,
+            }
+        };
+        (top, bot)
+    }
+
+    /// Splits horizontally at column `mid` into disjoint `(left, right)`.
+    #[inline]
+    pub(crate) fn split_at_col_mut(self, mid: usize) -> (Self, Self) {
+        assert!(mid <= self.cols);
+        let left = if self.rows == 0 || mid == 0 {
+            Self {
+                ptr: NonNull::dangling(),
+                rows: self.rows,
+                cols: mid,
+                rs: self.rs,
+                cs: self.cs,
+                _marker: PhantomData,
+            }
+        } else {
+            Self {
+                ptr: self.ptr,
+                rows: self.rows,
+                cols: mid,
+                rs: self.rs,
+                cs: self.cs,
+                _marker: PhantomData,
+            }
+        };
+        let right_cols = self.cols - mid;
+        let right = if self.rows == 0 || right_cols == 0 {
+            Self {
+                ptr: NonNull::dangling(),
+                rows: self.rows,
+                cols: right_cols,
+                rs: self.rs,
+                cs: self.cs,
+                _marker: PhantomData,
+            }
+        } else {
+            // SAFETY: Non-aliasing parent view ensures cols `0..mid` and `mid..cols` are disjoint.
+            let ptr = unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(mid * self.cs)) };
+            Self {
+                ptr,
+                rows: self.rows,
+                cols: right_cols,
+                rs: self.rs,
+                cs: self.cs,
+                _marker: PhantomData,
+            }
+        };
+        (left, right)
+    }
+
+    /// Splits into 4 disjoint quadrants `(top_left, top_right, bot_left, bot_right)`.
+    #[inline]
+    pub(crate) fn split_at_mut(self, r: usize, c: usize) -> (Self, Self, Self, Self) {
+        let (top, bot) = self.split_at_row_mut(r);
+        let (tl, tr) = top.split_at_col_mut(c);
+        let (bl, br) = bot.split_at_col_mut(c);
+        (tl, tr, bl, br)
+    }
+
+    /// Reads element `(r, c)`.
+    #[inline]
+    pub(crate) fn get(&self, r: usize, c: usize) -> T
+    where
+        T: Copy,
+    {
+        assert!(r < self.rows && c < self.cols);
+        // SAFETY: `(r, c)` is within bounds of this view.
+        unsafe { *self.ptr.as_ptr().add(r * self.rs + c * self.cs) }
+    }
+
+    /// Writes element `(r, c)`.
+    #[inline]
+    pub(crate) fn set(&mut self, r: usize, c: usize, val: T) {
+        assert!(r < self.rows && c < self.cols);
+        // SAFETY: `(r, c)` is within bounds of this exclusively owned view.
+        unsafe {
+            *self.ptr.as_ptr().add(r * self.rs + c * self.cs) = val;
+        }
+    }
+
+    /// Returns a mutable reference to element `(r, c)`.
+    #[inline]
+    pub(crate) fn get_mut(&mut self, r: usize, c: usize) -> &mut T {
+        assert!(r < self.rows && c < self.cols);
+        // SAFETY: `(r, c)` is within bounds of this exclusively owned view.
+        unsafe { &mut *self.ptr.as_ptr().add(r * self.rs + c * self.cs) }
+    }
+
+    /// Returns row `r` as an immutable contiguous slice of length `cols` (requires `cs == 1`).
+    #[inline]
+    pub(crate) fn row(&self, r: usize) -> &[T] {
+        assert!(r < self.rows && self.cs == 1);
+        if self.cols == 0 {
+            return &[];
+        }
+        // SAFETY: `cs == 1` and `r < self.rows`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(r * self.rs), self.cols) }
+    }
+
+    /// Returns row `r` as a mutable contiguous slice of length `cols` (requires `cs == 1`).
+    #[inline]
+    pub(crate) fn row_mut(&mut self, r: usize) -> &mut [T] {
+        assert!(r < self.rows && self.cs == 1);
+        if self.cols == 0 {
+            return &mut [];
+        }
+        // SAFETY: `cs == 1` and `r < self.rows`; exclusive access guaranteed by `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(r * self.rs), self.cols) }
+    }
+
+    /// Returns mutable slices for 4 consecutive rows `r..r+4` (requires `cs == 1`).
+    #[inline]
+    pub(crate) fn rows4_mut(&mut self, r: usize) -> (&mut [T], &mut [T], &mut [T], &mut [T]) {
+        assert!(r + 4 <= self.rows && self.cs == 1);
+        if self.cols == 0 {
+            return (&mut [], &mut [], &mut [], &mut []);
+        }
+        let p = self.ptr.as_ptr();
+        let rs = self.rs;
+        let cols = self.cols;
+        // SAFETY: Non-aliasing view guarantees distinct rows `r..r+4` do not overlap.
+        unsafe {
+            (
+                std::slice::from_raw_parts_mut(p.add(r * rs), cols),
+                std::slice::from_raw_parts_mut(p.add((r + 1) * rs), cols),
+                std::slice::from_raw_parts_mut(p.add((r + 2) * rs), cols),
+                std::slice::from_raw_parts_mut(p.add((r + 3) * rs), cols),
+            )
+        }
+    }
+
+    /// Swaps rows `r1` and `r2` in place (requires `cs == 1`).
+    #[inline]
+    pub(crate) fn swap_rows(&mut self, r1: usize, r2: usize) {
+        assert!(r1 < self.rows && r2 < self.rows && self.cs == 1);
+        if r1 == r2 || self.cols == 0 {
+            return;
+        }
+        let p = self.ptr.as_ptr();
+        // SAFETY: `r1 != r2` and non-aliasing view guarantees the two row slices are disjoint.
+        unsafe {
+            let s1 = std::slice::from_raw_parts_mut(p.add(r1 * self.rs), self.cols);
+            let s2 = std::slice::from_raw_parts_mut(p.add(r2 * self.rs), self.cols);
+            s1.swap_with_slice(s2);
+        }
+    }
+
+    /// Dispatches disjoint row chunks of height `chunk_rows` in parallel across the global pool.
+    pub(crate) fn par_for_row_chunks_mut<F>(&mut self, chunk_rows: usize, f: F)
+    where
+        T: Send,
+        F: Fn(usize, SubMatMut<'_, T>) + Sync,
+    {
+        assert!(chunk_rows > 0);
+        if self.rows == 0 || self.cols == 0 {
+            return;
+        }
+        let num_chunks = self.rows.div_ceil(chunk_rows);
+        let base = SyncNonNull(self.ptr);
+        let rows = self.rows;
+        let cols = self.cols;
+        let rs = self.rs;
+        let cs = self.cs;
+        global_pool().parallel_for(num_chunks, |tid| {
+            let r0 = tid * chunk_rows;
+            let r_cnt = (rows - r0).min(chunk_rows);
+            let b = base;
+            // SAFETY: Each `tid` is unique; row ranges `[r0..r0+r_cnt)` are pairwise disjoint
+            // within the exclusively borrowed non-aliasing `SubMatMut`.
+            let ptr = unsafe { NonNull::new_unchecked(b.0.as_ptr().add(r0 * rs)) };
+            let sub = SubMatMut {
+                ptr,
+                rows: r_cnt,
+                cols,
+                rs,
+                cs,
+                _marker: PhantomData,
+            };
+            f(tid, sub);
+        });
+    }
+
+    /// Dispatches disjoint column chunks of width `chunk_cols` in parallel across the global pool.
+    pub(crate) fn par_for_col_chunks_mut<F>(&mut self, chunk_cols: usize, f: F)
+    where
+        T: Send,
+        F: Fn(usize, SubMatMut<'_, T>) + Sync,
+    {
+        assert!(chunk_cols > 0);
+        if self.rows == 0 || self.cols == 0 {
+            return;
+        }
+        let num_chunks = self.cols.div_ceil(chunk_cols);
+        let base = SyncNonNull(self.ptr);
+        let rows = self.rows;
+        let cols = self.cols;
+        let rs = self.rs;
+        let cs = self.cs;
+        global_pool().parallel_for(num_chunks, |tid| {
+            let c0 = tid * chunk_cols;
+            let c_cnt = (cols - c0).min(chunk_cols);
+            let b = base;
+            // SAFETY: Each `tid` is unique; column ranges `[c0..c0+c_cnt)` are pairwise disjoint
+            // within the exclusively borrowed non-aliasing `SubMatMut`.
+            let ptr = unsafe { NonNull::new_unchecked(b.0.as_ptr().add(c0 * cs)) };
+            let sub = SubMatMut {
+                ptr,
+                rows,
+                cols: c_cnt,
+                rs,
+                cs,
+                _marker: PhantomData,
+            };
+            f(tid, sub);
+        });
+    }
+}
+
+struct SyncNonNull<T>(NonNull<T>);
+impl<T> Copy for SyncNonNull<T> {}
+impl<T> Clone for SyncNonNull<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+// SAFETY: Used exclusively inside `par_for_*_chunks_mut` where each task receives
+// a strictly disjoint `SubMatMut` subrectangle.
+unsafe impl<T: Send> Send for SyncNonNull<T> {}
+unsafe impl<T: Send> Sync for SyncNonNull<T> {}

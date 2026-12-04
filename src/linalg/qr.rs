@@ -1,6 +1,7 @@
 use crate::error::{MatrixError, Result};
-use crate::gemm::gemm_raw;
+use crate::gemm::gemm_sub;
 use crate::matrix::Matrix;
+use crate::submat::{SubMatMut, SubMatRef};
 use crate::traits::Float;
 
 /// Householder QR decomposition `A = Q * R` for any `m × n` matrix with `m >= n`.
@@ -81,57 +82,50 @@ impl<T: Float> Qr<T> {
             r_diag: [T::zero(); 16],
         };
 
-        let qr_ptr = qr.as_mut_slice().as_mut_ptr();
         let mut k = 0;
         while k < n {
             let nb = (n - k).min(NB_OUTER);
             let m_rem = m - k;
             let k_end = k + nb;
             let n_rem = n - k_end;
-            let a_panel = unsafe { qr_ptr.add(k * n + k) };
+            let sub = SubMatMut::from_matrix(&mut qr).submatrix_mut(k, k, m_rem, n - k);
 
             if n_rem > 0 {
+                let (mut a_panel, a_trail) = sub.split_at_col_mut(nb);
                 scratch.t_mat[..nb * nb].fill(T::zero());
-                unsafe {
-                    qr_rec(
-                        a_panel,
-                        n,
-                        m_rem,
-                        nb,
-                        &mut taus[k..k_end],
-                        Some((scratch.t_mat.as_mut_ptr(), nb)),
-                        &mut scratch,
-                    );
-                }
+                let mut t_view = SubMatMut::from_row_major(&mut scratch.t_mat, nb, nb, nb);
+                qr_rec(
+                    a_panel.rb_mut(),
+                    &mut taus[k..k_end],
+                    Some(t_view.rb_mut()),
+                    &mut scratch.v_panel,
+                    &mut scratch.r_save,
+                    &mut scratch.w1,
+                    &mut scratch.w2,
+                    &mut scratch.z_vec,
+                    &mut scratch.r_diag,
+                );
                 // Apply Q_block^T = I - V * T^T * V^T to trailing `m_rem × n_rem` columns in place
-                let a_trail = unsafe { qr_ptr.add(k * n + k_end) };
-                unsafe {
-                    apply_qt_in_place_gemm(
-                        a_panel,
-                        a_trail,
-                        n,
-                        m_rem,
-                        nb,
-                        n_rem,
-                        scratch.t_mat.as_ptr(),
-                        nb,
-                        &mut scratch.r_save,
-                        &mut scratch.w1,
-                        &mut scratch.w2,
-                    );
-                }
+                apply_qt_in_place_gemm(
+                    a_panel,
+                    a_trail,
+                    t_view.as_ref(),
+                    &mut scratch.r_save,
+                    &mut scratch.w1,
+                    &mut scratch.w2,
+                );
             } else {
-                unsafe {
-                    qr_rec(
-                        a_panel,
-                        n,
-                        m_rem,
-                        nb,
-                        &mut taus[k..k_end],
-                        None,
-                        &mut scratch,
-                    );
-                }
+                qr_rec(
+                    sub,
+                    &mut taus[k..k_end],
+                    None,
+                    &mut scratch.v_panel,
+                    &mut scratch.r_save,
+                    &mut scratch.w1,
+                    &mut scratch.w2,
+                    &mut scratch.z_vec,
+                    &mut scratch.r_diag,
+                );
             }
 
             k = k_end;
@@ -312,147 +306,106 @@ struct QrScratch<T> {
     r_diag: [T; 16],
 }
 
-/// Temporarily replaces the upper triangle of `v_ptr` (`k × k`, stride `ld`) with unit
+/// Temporarily replaces the upper triangle of `v` (`k × k` top of `v`) with unit
 /// lower-triangular form (1s on diagonal, 0s strictly above), saving `R` into `r_save`.
 #[inline]
-unsafe fn mask_r_to_unit_lower<T: Float>(v_ptr: *mut T, ld: usize, k: usize, r_save: &mut [T]) {
+fn mask_r_to_unit_lower<T: Float>(v: &mut SubMatMut<'_, T>, k: usize, r_save: &mut [T]) {
     let mut idx = 0;
     for r in 0..k {
-        let row = unsafe { v_ptr.add(r * ld) };
-        r_save[idx] = unsafe { *row.add(r) };
+        let row = v.row_mut(r);
+        r_save[idx] = row[r];
         idx += 1;
-        unsafe {
-            *row.add(r) = T::one();
-        }
-        for c in (r + 1)..k {
-            r_save[idx] = unsafe { *row.add(c) };
+        row[r] = T::one();
+        for cell in &mut row[(r + 1)..k] {
+            r_save[idx] = *cell;
             idx += 1;
-            unsafe {
-                *row.add(c) = T::zero();
-            }
+            *cell = T::zero();
         }
     }
 }
 
-/// Restores the saved upper triangle `R` back into `v_ptr` (`k × k`, stride `ld`).
+/// Restores the saved upper triangle `R` back into `v` (`k × k` top of `v`).
 #[inline]
-unsafe fn restore_r_upper<T: Float>(v_ptr: *mut T, ld: usize, k: usize, r_save: &[T]) {
+fn restore_r_upper<T: Float>(v: &mut SubMatMut<'_, T>, k: usize, r_save: &[T]) {
     let mut idx = 0;
     for r in 0..k {
-        let row = unsafe { v_ptr.add(r * ld) };
-        for c in r..k {
-            unsafe {
-                *row.add(c) = r_save[idx];
-            }
+        let row = v.row_mut(r);
+        for cell in &mut row[r..k] {
+            *cell = r_save[idx];
             idx += 1;
         }
     }
 }
 
 /// Applies `Q_block^T = I - V * T^T * V^T` to `a_trail` (`m × n_trail`) in place using
-/// zero-copy multi-threaded GEMM by temporarily masking `R` out of the top `k × k` of `v_ptr`.
+/// zero-copy multi-threaded GEMM by temporarily masking `R` out of the top `k × k` of `v`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn apply_qt_in_place_gemm<T: Float>(
-    v_ptr: *mut T,
-    a_trail: *mut T,
-    ld: usize,
-    m: usize,
-    k: usize,
-    n_trail: usize,
-    t_ptr: *const T,
-    t_ld: usize,
+fn apply_qt_in_place_gemm<T: Float>(
+    mut v: SubMatMut<'_, T>,
+    mut a_trail: SubMatMut<'_, T>,
+    t: SubMatRef<'_, T>,
     r_save: &mut [T],
     w1: &mut [T],
     w2: &mut [T],
 ) {
+    let k = v.cols();
+    let n_trail = a_trail.cols();
     if n_trail == 0 || k == 0 {
         return;
     }
-    unsafe {
-        mask_r_to_unit_lower(v_ptr, ld, k, r_save);
+    mask_r_to_unit_lower(&mut v, k, r_save);
 
-        // 1. W1 = V^T * A_trail  (k × n_trail = (k × m) * (m × n_trail))
-        //    V is row-major (rs = ld, cs = 1), so V^T has (rs = 1, cs = ld).
-        gemm_raw(
-            k,
-            n_trail,
-            m,
-            T::one(),
-            v_ptr.cast_const(),
-            1,
-            ld,
-            a_trail.cast_const(),
-            ld,
-            1,
-            T::zero(),
-            w1.as_mut_ptr(),
-            n_trail,
-            1,
-        );
+    // 1. W1 = V^T * A_trail  (k × n_trail = (k × m) * (m × n_trail))
+    gemm_sub(
+        T::one(),
+        v.as_ref().t(),
+        a_trail.as_ref(),
+        T::zero(),
+        SubMatMut::from_row_major(w1, k, n_trail, n_trail),
+    );
 
-        // 2. W2 = T^T * W1  (k × n_trail = (k × k) * (k × n_trail))
-        gemm_raw(
-            k,
-            n_trail,
-            k,
-            T::one(),
-            t_ptr,
-            1,
-            t_ld,
-            w1.as_ptr(),
-            n_trail,
-            1,
-            T::zero(),
-            w2.as_mut_ptr(),
-            n_trail,
-            1,
-        );
+    // 2. W2 = T^T * W1  (k × n_trail = (k × k) * (k × n_trail))
+    gemm_sub(
+        T::one(),
+        t.t(),
+        SubMatRef::from_row_major(w1, k, n_trail, n_trail),
+        T::zero(),
+        SubMatMut::from_row_major(w2, k, n_trail, n_trail),
+    );
 
-        // 3. A_trail -= V * W2  (m × n_trail -= (m × k) * (k × n_trail))
-        gemm_raw(
-            m,
-            n_trail,
-            k,
-            -T::one(),
-            v_ptr.cast_const(),
-            ld,
-            1,
-            w2.as_ptr(),
-            n_trail,
-            1,
-            T::one(),
-            a_trail,
-            ld,
-            1,
-        );
+    // 3. A_trail -= V * W2  (m × n_trail -= (m × k) * (k × n_trail))
+    gemm_sub(
+        -T::one(),
+        v.as_ref(),
+        SubMatRef::from_row_major(w2, k, n_trail, n_trail),
+        T::one(),
+        a_trail.rb_mut(),
+    );
 
-        restore_r_upper(v_ptr, ld, k, r_save);
-    }
+    restore_r_upper(&mut v, k, r_save);
 }
 
-/// Base-case L1-resident Householder QR on an `m × n` panel (`n <= 16`) at `base` (stride `ld`).
-/// Optionally builds the `n × n` upper-triangular Compact WY factor `T` at `t_out` (stride `t_ld`).
+/// Base-case L1-resident Householder QR on an `m × n` panel (`n <= 16`).
+/// Optionally builds the `n × n` upper-triangular Compact WY factor `T` in `t_out`.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-unsafe fn qr_panel_base<T: Float>(
-    base: *mut T,
-    ld: usize,
-    m: usize,
-    n: usize,
+fn qr_panel_base<T: Float>(
+    mut base: SubMatMut<'_, T>,
     taus: &mut [T],
-    t_out: Option<(*mut T, usize)>,
-    scratch: &mut QrScratch<T>,
+    t_out: Option<SubMatMut<'_, T>>,
+    v_col: &mut [T],
+    z_vec: &mut [T; 16],
+    r_diag: &mut [T; 16],
 ) {
-    let v_col = &mut scratch.v_panel;
-    let r_diag = &mut scratch.r_diag;
-    let z_vec = &mut scratch.z_vec;
+    let m = base.rows();
+    let n = base.cols();
     // Odd stride breaks power-of-2 L1d set-associativity conflicts (e.g. m = 512 -> 4 KiB)
     let v_ld = if m.is_multiple_of(8) { m + 1 } else { m };
 
     // 1. Pack `m × n` panel into contiguous column-major L1-resident buffer `v_col`
     for r in 0..m {
-        let src_row = unsafe { base.add(r * ld) };
-        for j in 0..n {
-            v_col[j * v_ld + r] = unsafe { *src_row.add(j) };
+        let src_row = base.row(r);
+        for (j, &val) in src_row.iter().enumerate() {
+            v_col[j * v_ld + r] = val;
         }
     }
 
@@ -521,33 +474,25 @@ unsafe fn qr_panel_base<T: Float>(
 
     // 3. Write factored panel (`R` upper triangle + Householder vectors) back into `base`
     for r in 0..n {
-        let dst_row = unsafe { base.add(r * ld) };
-        for j in 0..r {
-            unsafe {
-                *dst_row.add(j) = v_col[j * v_ld + r];
-            }
+        let dst_row = base.row_mut(r);
+        for (j, cell) in dst_row.iter_mut().enumerate().take(r) {
+            *cell = v_col[j * v_ld + r];
         }
-        unsafe {
-            *dst_row.add(r) = r_diag[r];
-        }
-        for j in (r + 1)..n {
-            unsafe {
-                *dst_row.add(j) = v_col[j * v_ld + r];
-            }
+        dst_row[r] = r_diag[r];
+        for (j, cell) in dst_row.iter_mut().enumerate().skip(r + 1) {
+            *cell = v_col[j * v_ld + r];
             v_col[j * v_ld + r] = T::zero();
         }
     }
     for r in n..m {
-        let dst_row = unsafe { base.add(r * ld) };
-        for j in 0..n {
-            unsafe {
-                *dst_row.add(j) = v_col[j * v_ld + r];
-            }
+        let dst_row = base.row_mut(r);
+        for (j, cell) in dst_row.iter_mut().enumerate() {
+            *cell = v_col[j * v_ld + r];
         }
     }
 
     // 4. Optionally build `n × n` upper-triangular `T` (`DLARFT`)
-    if let Some((t_ptr, t_ld)) = t_out {
+    if let Some(mut t_mat) = t_out {
         for j in 0..n {
             let tau_j = taus[j];
             if tau_j.is_zero() {
@@ -560,162 +505,140 @@ unsafe fn qr_panel_base<T: Float>(
                 z_vec[i] = neg_tau * T::dot_contiguous(vi, vj);
             }
             for i in 0..j {
-                let t_row = unsafe { std::slice::from_raw_parts(t_ptr.add(i * t_ld + i), j - i) };
+                let t_row = &t_mat.row(i)[i..j];
                 let val = T::dot_contiguous(t_row, &z_vec[i..j]);
-                unsafe {
-                    *t_ptr.add(i * t_ld + j) = val;
-                }
+                t_mat.set(i, j, val);
             }
-            unsafe {
-                *t_ptr.add(j * t_ld + j) = tau_j;
-            }
+            t_mat.set(j, j, tau_j);
         }
     }
 }
 
 /// Elmroth-Gustavson recursive Compact WY Householder QR on `m × n` submatrix (`m >= n`).
-/// If `t_out` is `Some((t_ptr, t_ld))`, fills the zero-initialized `n × n` upper-triangular `T`.
+/// If `t_out` is `Some(t_mat)`, fills the zero-initialized `n × n` upper-triangular `T`.
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::similar_names
 )]
-unsafe fn qr_rec<T: Float>(
-    base: *mut T,
-    ld: usize,
-    m: usize,
-    n: usize,
+fn qr_rec<T: Float>(
+    base: SubMatMut<'_, T>,
     taus: &mut [T],
-    t_out: Option<(*mut T, usize)>,
-    scratch: &mut QrScratch<T>,
+    t_out: Option<SubMatMut<'_, T>>,
+    v_panel: &mut [T],
+    r_save: &mut [T],
+    w1: &mut [T],
+    w2: &mut [T],
+    z_vec: &mut [T; 16],
+    r_diag: &mut [T; 16],
 ) {
     const BASE: usize = 16;
+    let n = base.cols();
     if n == 0 {
         return;
     }
     if n <= BASE {
-        unsafe {
-            qr_panel_base(base, ld, m, n, taus, t_out, scratch);
-        }
+        qr_panel_base(base, taus, t_out, v_panel, z_vec, r_diag);
         return;
     }
 
     let n1 = ((n / 2) & !7).max(8);
     let n2 = n - n1;
+    let (mut left, mut right) = base.split_at_col_mut(n1);
 
-    // Need `T1` (`n1 × n1`) to update the right half; reuse `t_out`'s top-left corner if present,
-    // otherwise allocate a small local buffer (only happens on the final trailing panel).
-    let mut local_t1 = Vec::new();
-    let (t1_ptr, t1_ld, t2_opt) = if let Some((tp, tld)) = t_out {
-        let t2 = unsafe { tp.add(n1 * tld + n1) };
-        (tp, tld, Some((t2, tld)))
-    } else {
-        local_t1.resize(n1 * n1, T::zero());
-        (local_t1.as_mut_ptr(), n1, None)
-    };
+    if let Some(t_mat) = t_out {
+        let (mut t1, t12, _, mut t2) = t_mat.split_at_mut(n1, n1);
 
-    // 1. Factor left `m × n1` panel recursively -> produces `V1` and `T1`
-    unsafe {
+        // 1. Factor left `m × n1` panel recursively -> produces `V1` and `T1`
         qr_rec(
-            base,
-            ld,
-            m,
-            n1,
+            left.rb_mut(),
             &mut taus[..n1],
-            Some((t1_ptr, t1_ld)),
-            scratch,
+            Some(t1.rb_mut()),
+            v_panel,
+            r_save,
+            w1,
+            w2,
+            z_vec,
+            r_diag,
         );
-    }
 
-    // 2. Apply `Q1^T = I - V1 * T1^T * V1^T` to right `m × n2` columns via zero-copy GEMM
-    let a_right = unsafe { base.add(n1) };
-    unsafe {
-        apply_qt_in_place_gemm(
-            base,
-            a_right,
-            ld,
-            m,
-            n1,
-            n2,
-            t1_ptr.cast_const(),
-            t1_ld,
-            &mut scratch.r_save,
-            &mut scratch.w1,
-            &mut scratch.w2,
+        // 2. Apply `Q1^T = I - V1 * T1^T * V1^T` to right `m × n2` columns via zero-copy GEMM
+        apply_qt_in_place_gemm(left.rb_mut(), right.rb_mut(), t1.as_ref(), r_save, w1, w2);
+
+        // 3. Factor bottom-right `(m - n1) × n2` panel recursively -> produces `V2` and `T2`
+        let (_, v1_bot) = left.split_at_row_mut(n1);
+        let (_, mut a22) = right.split_at_row_mut(n1);
+        qr_rec(
+            a22.rb_mut(),
+            &mut taus[n1..n],
+            Some(t2.rb_mut()),
+            v_panel,
+            r_save,
+            w1,
+            w2,
+            z_vec,
+            r_diag,
         );
-    }
 
-    // 3. Factor bottom-right `(m - n1) × n2` panel recursively -> produces `V2` (and `T2` if needed)
-    let m2 = m - n1;
-    let a22 = unsafe { base.add(n1 * ld + n1) };
-    unsafe {
-        qr_rec(a22, ld, m2, n2, &mut taus[n1..n], t2_opt, scratch);
-    }
+        // 4. Combine `T12 = -T1 * (V1_bot^T * V2) * T2`
+        mask_r_to_unit_lower(&mut a22, n2, r_save);
+        gemm_sub(
+            T::one(),
+            v1_bot.as_ref().t(),
+            a22.as_ref(),
+            T::zero(),
+            SubMatMut::from_row_major(w1, n1, n2, n2),
+        );
+        restore_r_upper(&mut a22, n2, r_save);
 
-    // 4. Combine `T12 = -T1 * (V1_bot^T * V2) * T2` if caller requested `T`
-    if let Some((tp, tld)) = t_out {
-        let v1_bot = unsafe { base.add(n1 * ld) };
-        let t2_ptr = unsafe { tp.add(n1 * tld + n1) };
-        let t12_ptr = unsafe { tp.add(n1) };
-        unsafe {
-            mask_r_to_unit_lower(a22, ld, n2, &mut scratch.r_save);
+        gemm_sub(
+            T::one(),
+            SubMatRef::from_row_major(w1, n1, n2, n2),
+            t2.as_ref(),
+            T::zero(),
+            SubMatMut::from_row_major(w2, n1, n2, n2),
+        );
 
-            // W1 = V1_bot^T * V2  (n1 × n2 = (n1 × m2) * (m2 × n2))
-            gemm_raw(
-                n1,
-                n2,
-                m2,
-                T::one(),
-                v1_bot.cast_const(),
-                1,
-                ld,
-                a22.cast_const(),
-                ld,
-                1,
-                T::zero(),
-                scratch.w1.as_mut_ptr(),
-                n2,
-                1,
-            );
+        gemm_sub(
+            -T::one(),
+            t1.as_ref(),
+            SubMatRef::from_row_major(w2, n1, n2, n2),
+            T::zero(),
+            t12,
+        );
+    } else {
+        let mut local_t1 = vec![T::zero(); n1 * n1];
+        let mut t1 = SubMatMut::from_row_major(&mut local_t1, n1, n1, n1);
 
-            restore_r_upper(a22, ld, n2, &scratch.r_save);
+        // 1. Factor left `m × n1` panel recursively -> produces `V1` and `T1`
+        qr_rec(
+            left.rb_mut(),
+            &mut taus[..n1],
+            Some(t1.rb_mut()),
+            v_panel,
+            r_save,
+            w1,
+            w2,
+            z_vec,
+            r_diag,
+        );
 
-            // W2 = W1 * T2  (n1 × n2 = (n1 × n2) * (n2 × n2))
-            gemm_raw(
-                n1,
-                n2,
-                n2,
-                T::one(),
-                scratch.w1.as_ptr(),
-                n2,
-                1,
-                t2_ptr.cast_const(),
-                tld,
-                1,
-                T::zero(),
-                scratch.w2.as_mut_ptr(),
-                n2,
-                1,
-            );
+        // 2. Apply `Q1^T = I - V1 * T1^T * V1^T` to right `m × n2` columns via zero-copy GEMM
+        apply_qt_in_place_gemm(left.rb_mut(), right.rb_mut(), t1.as_ref(), r_save, w1, w2);
 
-            // T12 = -T1 * W2  (n1 × n2 = -(n1 × n1) * (n1 × n2))
-            gemm_raw(
-                n1,
-                n2,
-                n1,
-                -T::one(),
-                tp.cast_const(),
-                tld,
-                1,
-                scratch.w2.as_ptr(),
-                n2,
-                1,
-                T::zero(),
-                t12_ptr,
-                tld,
-                1,
-            );
-        }
+        // 3. Factor bottom-right `(m - n1) × n2` panel recursively
+        let (_, a22) = right.split_at_row_mut(n1);
+        qr_rec(
+            a22,
+            &mut taus[n1..n],
+            None,
+            v_panel,
+            r_save,
+            w1,
+            w2,
+            z_vec,
+            r_diag,
+        );
     }
 }
 

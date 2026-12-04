@@ -1,10 +1,11 @@
 use crate::error::{MatrixError, Result};
-use crate::gemm::gemm_raw;
+use crate::gemm::gemm_sub;
 use crate::linalg::{
     apply_givens_pair_parallel, apply_givens_parallel, apply_wy_block_to_identity_panel,
     build_wy_t, fast_hypot,
 };
 use crate::matrix::Matrix;
+use crate::submat::{SubMatMut, SubMatRef};
 use crate::traits::Float;
 
 /// Thin Singular Value Decomposition `A = U * diag(s) * V^T`.
@@ -250,12 +251,11 @@ fn gebrd_blocked<T: Float>(
 ) -> T {
     const NB: usize = 32;
     let (m, n) = a.shape();
-    let a_ptr = a.as_mut_slice().as_mut_ptr();
     e[0] = T::zero();
 
     // Store `[U, X]` contiguously in `ux_col` (`2 * NB` cols of height `m_rem`) and
     // `[Y, V]` contiguously in `yv_col` (`2 * NB` cols of height `n_rem`) so the trailing
-    // rank-2k update `A22 -= U*Y^T + X*V^T = [U, X] * [Y^T; V^T]` executes in ONE `gemm_raw` call.
+    // rank-2k update `A22 -= U*Y^T + X*V^T = [U, X] * [Y^T; V^T]` executes in ONE `gemm_sub` call.
     let mut ux_col = vec![T::zero(); 2 * NB * m];
     let mut yv_col = vec![T::zero(); 2 * NB * n];
 
@@ -264,11 +264,10 @@ fn gebrd_blocked<T: Float>(
         let m_rem = m - k;
         let n_rem = n - k;
         let nb = NB;
-        let a_sub = unsafe { a_ptr.add(k * n + k) };
         let (u_col, x_col) = ux_col.split_at_mut(nb * m_rem);
         let (y_col, v_col) = yv_col.split_at_mut(nb * n_rem);
 
-        // DLABRD: reduce `nb` columns and `nb` rows of `A_sub` (`m_rem × n_rem`)
+        // DLABRD: reduce `nb` columns and `nb` rows of `A[k..m, k..n]` (`m_rem × n_rem`)
         for j in 0..nb {
             let uj_off = j * m_rem;
             let yj_off = j * n_rem;
@@ -278,7 +277,7 @@ fn gebrd_blocked<T: Float>(
             // 1. Copy column `j` (rows `j..m_rem`) into `u_col[uj_off + j..]` and apply pending updates
             u_col[uj_off..uj_off + j].fill(T::zero());
             for r in j..m_rem {
-                u_col[uj_off + r] = unsafe { *a_sub.add(r * n + j) };
+                u_col[uj_off + r] = a[(k + r, k + j)];
             }
             for p in 0..j {
                 let yp_j = y_col[p * n_rem + j];
@@ -305,16 +304,14 @@ fn gebrd_blocked<T: Float>(
             s[k + j] = alpha_s;
             tau_q[k + j] = tq;
             for r in (j + 1)..m_rem {
-                unsafe {
-                    *a_sub.add(r * n + j) = u_col[uj_off + r];
-                }
+                a[(k + r, k + j)] = u_col[uj_off + r];
             }
 
             // 3. Compute Y[:, j] = tq * A_cur^T * u_j on columns `j+1..n_rem`
             y_col[yj_off..yj_off + n_rem].fill(T::zero());
             if !tq.is_zero() && j + 1 < n_rem {
                 let c_start = j + 1;
-                let c_len = n_rem - c_start;
+                let c_end = n_rem;
                 let yj_tail = &mut y_col[yj_off + c_start..yj_off + n_rem];
                 let uj_slice = &u_col[uj_off + j..uj_off + m_rem];
 
@@ -327,24 +324,17 @@ fn gebrd_blocked<T: Float>(
                         u_col[uj_off + r + 2],
                         u_col[uj_off + r + 3],
                     ];
-                    unsafe {
-                        let r0 = std::slice::from_raw_parts(a_sub.add(r * n + c_start), c_len);
-                        let r1 =
-                            std::slice::from_raw_parts(a_sub.add((r + 1) * n + c_start), c_len);
-                        let r2 =
-                            std::slice::from_raw_parts(a_sub.add((r + 2) * n + c_start), c_len);
-                        let r3 =
-                            std::slice::from_raw_parts(a_sub.add((r + 3) * n + c_start), c_len);
-                        T::axpy4_contiguous(a_u, r0, r1, r2, r3, yj_tail);
-                    }
+                    let r0 = &a.row(k + r)[k + c_start..k + c_end];
+                    let r1 = &a.row(k + r + 1)[k + c_start..k + c_end];
+                    let r2 = &a.row(k + r + 2)[k + c_start..k + c_end];
+                    let r3 = &a.row(k + r + 3)[k + c_start..k + c_end];
+                    T::axpy4_contiguous(a_u, r0, r1, r2, r3, yj_tail);
                     r += 4;
                 }
                 while r < m_rem {
                     let ur = u_col[uj_off + r];
                     if !ur.is_zero() {
-                        let a_row = unsafe {
-                            std::slice::from_raw_parts(a_sub.add(r * n + c_start), c_len)
-                        };
+                        let a_row = &a.row(k + r)[k + c_start..k + c_end];
                         T::axpy_contiguous(ur, a_row, yj_tail);
                     }
                     r += 1;
@@ -418,9 +408,8 @@ fn gebrd_blocked<T: Float>(
             v_col[vj_off..=vj_off + j].fill(T::zero());
             if j + 1 < n_rem {
                 let c_start = j + 1;
-                let c_len = n_rem - c_start;
-                let a_row =
-                    unsafe { std::slice::from_raw_parts(a_sub.add(j * n + c_start), c_len) };
+                let c_end = n_rem;
+                let a_row = &a.row(k + j)[k + c_start..k + c_end];
                 v_col[vj_off + c_start..vj_off + n_rem].copy_from_slice(a_row);
 
                 // Subtract sum_{p=0..=j} U[j, p] * Y[c_start..n_rem, p]
@@ -451,10 +440,9 @@ fn gebrd_blocked<T: Float>(
                 let (alpha_e, tp) = householder_vec(&mut v_col[vj_off + c_start..vj_off + n_rem]);
                 e[k + j + 1] = alpha_e;
                 tau_p[k + j] = tp;
-                for c in (j + 2)..n_rem {
-                    unsafe {
-                        *a_sub.add(j * n + c) = v_col[vj_off + c];
-                    }
+                if j + 2 < n_rem {
+                    a.row_mut(k + j)[k + j + 2..k + n_rem]
+                        .copy_from_slice(&v_col[vj_off + j + 2..vj_off + n_rem]);
                 }
 
                 // 6. Compute X[:, j] = tp * A_mid * v_j on rows `j+1..m_rem`
@@ -466,16 +454,11 @@ fn gebrd_blocked<T: Float>(
                     // A_sub[j+1..m_rem, j+1..n_rem] * v_j (4-row fused SIMD dot!)
                     let mut r = r_start;
                     while r + 4 <= m_rem {
-                        let [d0, d1, d2, d3] = unsafe {
-                            let r0 = std::slice::from_raw_parts(a_sub.add(r * n + c_start), c_len);
-                            let r1 =
-                                std::slice::from_raw_parts(a_sub.add((r + 1) * n + c_start), c_len);
-                            let r2 =
-                                std::slice::from_raw_parts(a_sub.add((r + 2) * n + c_start), c_len);
-                            let r3 =
-                                std::slice::from_raw_parts(a_sub.add((r + 3) * n + c_start), c_len);
-                            T::dot4_contiguous(r0, r1, r2, r3, vj_slice)
-                        };
+                        let r0 = &a.row(k + r)[k + c_start..k + c_end];
+                        let r1 = &a.row(k + r + 1)[k + c_start..k + c_end];
+                        let r2 = &a.row(k + r + 2)[k + c_start..k + c_end];
+                        let r3 = &a.row(k + r + 3)[k + c_start..k + c_end];
+                        let [d0, d1, d2, d3] = T::dot4_contiguous(r0, r1, r2, r3, vj_slice);
                         x_col[xj_off + r] = d0;
                         x_col[xj_off + r + 1] = d1;
                         x_col[xj_off + r + 2] = d2;
@@ -483,9 +466,7 @@ fn gebrd_blocked<T: Float>(
                         r += 4;
                     }
                     while r < m_rem {
-                        let row = unsafe {
-                            std::slice::from_raw_parts(a_sub.add(r * n + c_start), c_len)
-                        };
+                        let row = &a.row(k + r)[k + c_start..k + c_end];
                         x_col[xj_off + r] = T::dot_contiguous(row, vj_slice);
                         r += 1;
                     }
@@ -573,25 +554,10 @@ fn gebrd_blocked<T: Float>(
         //    A22 -= [U_bot, X_bot] * [Y_bot^T; V_bot^T]  (m2 × n2, inner 2 * nb)
         let m2 = m_rem - nb;
         let n2 = n_rem - nb;
-        let a22 = unsafe { a_sub.add(nb * n + nb) };
-        unsafe {
-            gemm_raw(
-                m2,
-                n2,
-                2 * nb,
-                -T::one(),
-                ux_col.as_ptr().add(nb),
-                1,
-                m_rem,
-                yv_col.as_ptr().add(nb),
-                n_rem,
-                1,
-                T::one(),
-                a22,
-                n,
-                1,
-            );
-        }
+        let ux_bot = SubMatRef::from_slice(&ux_col[nb..], m2, 2 * nb, 1, m_rem);
+        let yv_bot_t = SubMatRef::from_slice(&yv_col[nb..], 2 * nb, n2, n_rem, 1);
+        let a22 = SubMatMut::from_matrix(a).submatrix_mut(k + nb, k + nb, m2, n2);
+        gemm_sub(-T::one(), ux_bot, yv_bot_t, T::one(), a22);
 
         k += nb;
     }
@@ -604,15 +570,13 @@ fn gebrd_blocked<T: Float>(
     for j in k..n {
         let r_len = m - j;
         for (r, slot) in u_rem.iter_mut().enumerate().take(r_len) {
-            *slot = unsafe { *a_ptr.add((j + r) * n + j) };
+            *slot = a[(j + r, j)];
         }
         let (alpha_s, tq) = householder_vec(&mut u_rem[..r_len]);
         s[j] = alpha_s;
         tau_q[j] = tq;
         for (r, &val) in u_rem.iter().enumerate().take(r_len).skip(1) {
-            unsafe {
-                *a_ptr.add((j + r) * n + j) = val;
-            }
+            a[(j + r, j)] = val;
         }
 
         // Apply H_j from the left to A[j..m, j+1..n] (row-contiguous SIMD!)
@@ -622,9 +586,7 @@ fn gebrd_blocked<T: Float>(
             work[..c_len].fill(T::zero());
             for (r, &ur) in u_rem.iter().enumerate().take(r_len) {
                 if !ur.is_zero() {
-                    let row = unsafe {
-                        std::slice::from_raw_parts(a_ptr.add((j + r) * n + c_start), c_len)
-                    };
+                    let row = &a.row(j + r)[c_start..n];
                     T::axpy_contiguous(ur, row, &mut work[..c_len]);
                 }
             }
@@ -632,9 +594,7 @@ fn gebrd_blocked<T: Float>(
             for (r, &ur) in u_rem.iter().enumerate().take(r_len) {
                 let scale = neg_tq * ur;
                 if !scale.is_zero() {
-                    let row = unsafe {
-                        std::slice::from_raw_parts_mut(a_ptr.add((j + r) * n + c_start), c_len)
-                    };
+                    let row = &mut a.row_mut(j + r)[c_start..n];
                     T::axpy_contiguous(scale, &work[..c_len], row);
                 }
             }
@@ -644,24 +604,19 @@ fn gebrd_blocked<T: Float>(
         if j + 1 < n {
             let c_start = j + 1;
             let c_len = n - c_start;
-            let row_j = unsafe { std::slice::from_raw_parts(a_ptr.add(j * n + c_start), c_len) };
-            v_rem[..c_len].copy_from_slice(row_j);
+            v_rem[..c_len].copy_from_slice(&a.row(j)[c_start..n]);
             let (alpha_e, tp) = householder_vec(&mut v_rem[..c_len]);
             e[j + 1] = alpha_e;
             tau_p[j] = tp;
-            for (c, &val) in v_rem.iter().enumerate().take(c_len).skip(1) {
-                unsafe {
-                    *a_ptr.add(j * n + c_start + c) = val;
-                }
+            if c_len > 1 {
+                a.row_mut(j)[c_start + 1..n].copy_from_slice(&v_rem[1..c_len]);
             }
 
             // Apply G_j from the right to A[j+1..m, j+1..n] (row-contiguous SIMD!)
             if !tp.is_zero() && j + 1 < m {
                 let neg_tp = -tp;
                 for r in (j + 1)..m {
-                    let row = unsafe {
-                        std::slice::from_raw_parts_mut(a_ptr.add(r * n + c_start), c_len)
-                    };
+                    let row = &mut a.row_mut(r)[c_start..n];
                     let dot = T::dot_contiguous(row, &v_rem[..c_len]);
                     let scale = neg_tp * dot;
                     if !scale.is_zero() {
@@ -695,15 +650,12 @@ fn orgbr_v_blocked<T: Float>(a: &Matrix<T>, tau_p: &[T]) -> Matrix<T> {
     }
 
     let n_ref = n - 1;
-    let a_ptr = a.as_slice().as_ptr();
-    let v_ptr = v.as_mut_slice().as_mut_ptr();
 
     let mut v_col = vec![T::zero(); NB * n_ref];
     let mut t_mat = [T::zero(); NB * NB];
     let mut z_vec = [T::zero(); NB];
     let mut w_buf = vec![T::zero(); NB * n_ref];
     let mut w2_buf = vec![T::zero(); NB * n_ref];
-    let mut tv_buf = [T::zero(); NB * NB];
 
     let mut end = n_ref;
     while end > 0 {
@@ -718,9 +670,7 @@ fn orgbr_v_blocked<T: Float>(a: &Matrix<T>, tau_p: &[T]) -> Matrix<T> {
             let a_row = start + j;
             let tail_len = m_rem - (j + 1);
             if tail_len > 0 {
-                let src = unsafe {
-                    std::slice::from_raw_parts(a_ptr.add(a_row * n + start + 1 + j + 1), tail_len)
-                };
+                let src = &a.row(a_row)[start + 2 + j..start + 2 + j + tail_len];
                 v_col[col_off + j + 1..col_off + m_rem].copy_from_slice(src);
             }
         }
@@ -734,21 +684,9 @@ fn orgbr_v_blocked<T: Float>(a: &Matrix<T>, tau_p: &[T]) -> Matrix<T> {
             &mut z_vec,
         );
 
-        let v_sub = unsafe { v_ptr.add((start + 1) * n + (start + 1)) };
-        unsafe {
-            apply_wy_block_to_identity_panel(
-                &v_col,
-                &t_mat,
-                m_rem,
-                nb,
-                v_sub,
-                n,
-                m_rem,
-                &mut w_buf,
-                &mut w2_buf,
-                &mut tv_buf,
-            );
-        }
+        let v_sub =
+            SubMatMut::from_matrix(&mut v).submatrix_mut(start + 1, start + 1, m_rem, m_rem);
+        apply_wy_block_to_identity_panel(&v_col, &t_mat, m_rem, nb, v_sub, &mut w_buf, &mut w2_buf);
 
         end = start;
     }
@@ -767,15 +705,11 @@ fn orgbr_u_blocked<T: Float>(a: &Matrix<T>, tau_q: &[T]) -> Matrix<T> {
         return u;
     }
 
-    let a_ptr = a.as_slice().as_ptr();
-    let u_ptr = u.as_mut_slice().as_mut_ptr();
-
     let mut v_col = vec![T::zero(); NB * m];
     let mut t_mat = [T::zero(); NB * NB];
     let mut z_vec = [T::zero(); NB];
     let mut w_buf = vec![T::zero(); NB * n];
     let mut w2_buf = vec![T::zero(); NB * n];
-    let mut tv_buf = [T::zero(); NB * NB];
 
     let mut end = n;
     while end > 0 {
@@ -790,7 +724,7 @@ fn orgbr_u_blocked<T: Float>(a: &Matrix<T>, tau_q: &[T]) -> Matrix<T> {
             v_col[col_off + j] = T::one();
             let a_col = start + j;
             for r in (j + 1)..m_rem {
-                v_col[col_off + r] = unsafe { *a_ptr.add((start + r) * n + a_col) };
+                v_col[col_off + r] = a[(start + r, a_col)];
             }
         }
 
@@ -803,21 +737,8 @@ fn orgbr_u_blocked<T: Float>(a: &Matrix<T>, tau_q: &[T]) -> Matrix<T> {
             &mut z_vec,
         );
 
-        let u_sub = unsafe { u_ptr.add(start * n + start) };
-        unsafe {
-            apply_wy_block_to_identity_panel(
-                &v_col,
-                &t_mat,
-                m_rem,
-                nb,
-                u_sub,
-                n,
-                q_cols,
-                &mut w_buf,
-                &mut w2_buf,
-                &mut tv_buf,
-            );
-        }
+        let u_sub = SubMatMut::from_matrix(&mut u).submatrix_mut(start, start, m_rem, q_cols);
+        apply_wy_block_to_identity_panel(&v_col, &t_mat, m_rem, nb, u_sub, &mut w_buf, &mut w2_buf);
 
         end = start;
     }

@@ -82,15 +82,16 @@ Highlights on **Apple M2 (`aarch64`, 8 threads, `--release`)** — fastest acros
 
 Every `unsafe` block in this crate is empirically justified via head-to-head benchmarks against best-effort safe Rust (`examples/unsafe_ablation.rs`):
 
-- **Kept `unsafe` (proven speedup)**:
-  - SIMD GEMM micro-kernels (`+45%` for `f32`, `3.0×` for `f64`, `+54%` for `i32`).
-  - Bounds-asserted-upfront GEMM panel packing (`+26%` for `f32`).
-  - SIMD `dot` product (`+19%` for `f32`).
-  - Reusable scoped `ThreadPool` with dynamic tile stealing (`3.57×` at `128²`, `+12%` at `1024²` over `std::thread::scope`).
-- **100% safe Rust (matched or beat `unsafe`)**:
-  - Matrix storage uses standard `Vec<T>` (faster than custom 64-byte `std::alloc` buffers).
-  - Elementwise operations (`add`, `sub`, `mul`, `scale`, `axpy`) use safe iterators/slices.
-  - Cache-blocked `transpose` uses safe blocked loops.
+- **Kept `unsafe` (confined to 4 audited internal layers)**:
+  - SIMD GEMM micro-kernels and Level-1/2 intrinsics (`+37%` for `f32`, `2.8×` for `f64`, `+55%` for `i32` in `kernels.rs`).
+  - Bounds-checked-upfront GEMM panel packing and disjoint tile dispatch (`gemm.rs`).
+  - Non-aliasing 2D strided submatrix splitting (`submat.rs`, internal).
+  - Reusable scoped `ThreadPool` with panic propagation and disjoint `parallel_for_chunks_mut` (`thread_pool.rs`).
+- **100% safe Rust (0 `unsafe` blocks)**:
+  - `Matrix<T>` storage, `transpose`, `transpose_in_place`, and parallel `dot` (`matrix.rs`).
+  - Stack-allocated `SMatrix<T, R, C>` including 4×4 SIMD dispatch (`static_matrix.rs`).
+  - Kronecker product, broadcasting, and reductions (`ops.rs`).
+  - All numerical linear algebra decompositions: `Lu`, `Cholesky`, `Qr`, `SymmetricEigen`, `Svd`, and Compact WY / parallel Givens drivers (`linalg/*`).
 
 ## Development Commands
 

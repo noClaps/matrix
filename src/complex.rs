@@ -236,6 +236,35 @@ impl<T: Ring> Ring for Complex<T> {
             nr_eff,
         );
     }
+
+    #[inline]
+    unsafe fn gemm_microkernel_ptr(
+        kc: usize,
+        alpha: Self,
+        a_packed: &[Self],
+        b_packed: &[Self],
+        beta: Self,
+        c: *mut Self,
+        c_row_stride: usize,
+        c_col_stride: usize,
+        mr_eff: usize,
+        nr_eff: usize,
+    ) {
+        unsafe {
+            T::complex_gemm_microkernel_ptr(
+                kc,
+                alpha,
+                a_packed,
+                b_packed,
+                beta,
+                c,
+                c_row_stride,
+                c_col_stride,
+                mr_eff,
+                nr_eff,
+            );
+        }
+    }
 }
 
 impl<T: SignedRing> SignedRing for Complex<T> {}

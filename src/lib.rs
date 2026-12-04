@@ -123,14 +123,15 @@
 //! # Safety & Performance Philosophy
 //!
 //! Every `unsafe` block in this crate is isolated and justified by empirical A/B ablation
-//! benchmarks (`examples/unsafe_ablation.rs`). Areas where safe Rust matches or exceeds
-//! manual `unsafe` code — including matrix storage (`Vec<T>`), elementwise vector operations,
-//! and cache-blocked transposes — are implemented in **100% safe Rust**. `unsafe` is used
-//! exclusively for:
+//! benchmarks (`examples/unsafe_ablation.rs`). Matrix storage (`Vec<T>`), stack matrices
+//! ([`SMatrix`]), elementwise ops, Kronecker products, cache-blocked transposes, and **all**
+//! numerical linear algebra algorithms ([`linalg`]) are implemented in **100% safe Rust**.
+//! `unsafe` is confined exclusively to four audited internal layers:
 //!
-//! 1. Architecture-specific SIMD GEMM micro-kernels and dot products ([`kernels`]).
-//! 2. Bounds-checked-upfront GEMM panel packing ([`gemm`]).
-//! 3. Scoped reusable thread-pool dispatch and disjoint output tile writes ([`thread_pool`], [`gemm`]).
+//! 1. Architecture-specific SIMD micro-kernels and Level-1/2 primitives ([`kernels`]).
+//! 2. Bounds-checked-upfront GEMM panel packing and raw-pointer micro-kernel tile dispatch ([`gemm`]).
+//! 3. Non-aliasing 2D strided submatrix splitting (`submat`, internal).
+//! 4. Scoped reusable thread-pool dispatch and disjoint chunked parallelism ([`thread_pool`]).
 
 pub mod complex;
 pub mod error;
@@ -140,6 +141,7 @@ pub mod linalg;
 pub mod matrix;
 pub mod ops;
 pub mod static_matrix;
+pub(crate) mod submat;
 pub mod thread_pool;
 pub mod traits;
 pub mod view;

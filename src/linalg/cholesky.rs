@@ -1,6 +1,7 @@
 use crate::error::{MatrixError, Result};
-use crate::gemm::{SyncMutPtr, gemm_raw, syrk_lower_raw};
+use crate::gemm::{gemm_sub, syrk_lower_sub};
 use crate::matrix::Matrix;
+use crate::submat::{SubMatMut, SubMatRef};
 use crate::thread_pool::global_pool;
 use crate::traits::Float;
 
@@ -31,9 +32,11 @@ pub struct Cholesky<T> {
     l: Matrix<T>,
 }
 
-/// Fast unblocked row-major Cholesky-Banachiewicz on a `dim × dim` block at `base` with stride `ld`.
+/// Fast unblocked row-major Cholesky-Banachiewicz on a `dim × dim` block `a`.
 /// Every inner dot product is 100% row-contiguous SIMD (`T::dot_contiguous`).
-unsafe fn cholesky_unblocked<T: Float>(base: *mut T, ld: usize, dim: usize) -> Result<()> {
+fn cholesky_unblocked<T: Float>(mut a: SubMatMut<'_, T>) -> Result<()> {
+    let dim = a.rows();
+    debug_assert_eq!(dim, a.cols());
     let mut inv_diag = [T::zero(); 64];
     let mut inv_diag_vec = Vec::new();
     let inv_d: &mut [T] = if dim <= 64 {
@@ -44,9 +47,10 @@ unsafe fn cholesky_unblocked<T: Float>(base: *mut T, ld: usize, dim: usize) -> R
     };
 
     for i in 0..dim {
-        let row_i = unsafe { std::slice::from_raw_parts_mut(base.add(i * ld), i + 1) };
+        let (prev, mut rest) = a.rb_mut().split_at_row_mut(i);
+        let row_i = &mut rest.row_mut(0)[..=i];
         for j in 0..i {
-            let row_j = unsafe { std::slice::from_raw_parts(base.add(j * ld), j) };
+            let row_j = &prev.row(j)[..j];
             let dot = T::dot_contiguous(&row_i[..j], row_j);
             row_i[j] = (row_i[j] - dot) * inv_d[j];
         }
@@ -63,16 +67,13 @@ unsafe fn cholesky_unblocked<T: Float>(base: *mut T, ld: usize, dim: usize) -> R
 }
 
 /// Solves `X * L^T = B` in place (`B <- B * L^{-T}`) where `L` is `k × k` lower-triangular
-/// and `B` is `m × k` (both row-major with row stride `ld`, disjoint submatrices).
-#[allow(clippy::too_many_lines)]
-unsafe fn trsm_right_lower_trans<T: Float>(
-    l_ptr: *const T,
-    b_ptr: *mut T,
-    ld: usize,
-    m: usize,
-    k: usize,
-) {
+/// and `B` is `m × k` (both row-major, disjoint submatrices).
+#[allow(clippy::many_single_char_names)]
+fn trsm_right_lower_trans<T: Float>(l: SubMatRef<'_, T>, mut b: SubMatMut<'_, T>) {
     const BASE: usize = 32;
+    let m = b.rows();
+    let k = b.cols();
+    debug_assert_eq!((k, k), (l.rows(), l.cols()));
     if m == 0 || k == 0 {
         return;
     }
@@ -80,19 +81,17 @@ unsafe fn trsm_right_lower_trans<T: Float>(
         // Precompute inverse diagonal of L once
         let mut inv_diag = [T::zero(); BASE];
         for (j, slot) in inv_diag.iter_mut().enumerate().take(k) {
-            *slot = unsafe { (*l_ptr.add(j * ld + j)).inv() };
+            *slot = l.get(j, j).inv();
         }
 
-        let solve_rows = |r_start: usize, r_end: usize| {
+        let solve_chunk = |mut chunk: SubMatMut<'_, T>| {
+            let rows = chunk.rows();
             // Process 4 rows at a time to reuse each `l_row_j` across 4 rows in registers
-            let mut r = r_start;
-            while r + 4 <= r_end {
-                let r0 = unsafe { std::slice::from_raw_parts_mut(b_ptr.add(r * ld), k) };
-                let r1 = unsafe { std::slice::from_raw_parts_mut(b_ptr.add((r + 1) * ld), k) };
-                let r2 = unsafe { std::slice::from_raw_parts_mut(b_ptr.add((r + 2) * ld), k) };
-                let r3 = unsafe { std::slice::from_raw_parts_mut(b_ptr.add((r + 3) * ld), k) };
+            let mut r = 0;
+            while r + 4 <= rows {
+                let (r0, r1, r2, r3) = chunk.rows4_mut(r);
                 for j in 0..k {
-                    let l_row = unsafe { std::slice::from_raw_parts(l_ptr.add(j * ld), j) };
+                    let l_row = &l.row(j)[..j];
                     let [d0, d1, d2, d3] =
                         T::dot4_contiguous(&r0[..j], &r1[..j], &r2[..j], &r3[..j], l_row);
                     let id = inv_diag[j];
@@ -103,10 +102,10 @@ unsafe fn trsm_right_lower_trans<T: Float>(
                 }
                 r += 4;
             }
-            while r < r_end {
-                let row = unsafe { std::slice::from_raw_parts_mut(b_ptr.add(r * ld), k) };
+            while r < rows {
+                let row = chunk.row_mut(r);
                 for j in 0..k {
-                    let l_row = unsafe { std::slice::from_raw_parts(l_ptr.add(j * ld), j) };
+                    let l_row = &l.row(j)[..j];
                     let dot = T::dot_contiguous(&row[..j], l_row);
                     row[j] = (row[j] - dot) * inv_diag[j];
                 }
@@ -116,128 +115,53 @@ unsafe fn trsm_right_lower_trans<T: Float>(
 
         let pool = global_pool();
         if m >= 48 && m * k * k >= 32_768 && pool.num_threads() > 1 {
-            let b_sync = SyncMutPtr(b_ptr);
-            let l_sync = SyncMutPtr(l_ptr.cast_mut());
             let num_tasks = (pool.num_threads() * 2).min(m.div_ceil(8));
-            let chunk = m.div_ceil(num_tasks);
-            let actual = m.div_ceil(chunk);
-            pool.parallel_for(actual, |tid| {
-                let r0 = tid * chunk;
-                let r1 = (r0 + chunk).min(m);
-                let l_s = l_sync;
-                let b_s = b_sync;
-                let lp: *const T = l_s.0.cast_const();
-                let bp: *mut T = b_s.0;
-                let mut r = r0;
-                while r + 4 <= r1 {
-                    let row0 = unsafe { std::slice::from_raw_parts_mut(bp.add(r * ld), k) };
-                    let row1 = unsafe { std::slice::from_raw_parts_mut(bp.add((r + 1) * ld), k) };
-                    let row2 = unsafe { std::slice::from_raw_parts_mut(bp.add((r + 2) * ld), k) };
-                    let row3 = unsafe { std::slice::from_raw_parts_mut(bp.add((r + 3) * ld), k) };
-                    for j in 0..k {
-                        let l_row = unsafe { std::slice::from_raw_parts(lp.add(j * ld), j) };
-                        let [d0, d1, d2, d3] = T::dot4_contiguous(
-                            &row0[..j],
-                            &row1[..j],
-                            &row2[..j],
-                            &row3[..j],
-                            l_row,
-                        );
-                        let id = inv_diag[j];
-                        row0[j] = (row0[j] - d0) * id;
-                        row1[j] = (row1[j] - d1) * id;
-                        row2[j] = (row2[j] - d2) * id;
-                        row3[j] = (row3[j] - d3) * id;
-                    }
-                    r += 4;
-                }
-                while r < r1 {
-                    let row = unsafe { std::slice::from_raw_parts_mut(bp.add(r * ld), k) };
-                    for j in 0..k {
-                        let l_row = unsafe { std::slice::from_raw_parts(lp.add(j * ld), j) };
-                        let dot = T::dot_contiguous(&row[..j], l_row);
-                        row[j] = (row[j] - dot) * inv_diag[j];
-                    }
-                    r += 1;
-                }
-            });
+            let chunk_rows = m.div_ceil(num_tasks);
+            b.par_for_row_chunks_mut(chunk_rows, |_, chunk| solve_chunk(chunk));
         } else {
-            solve_rows(0, m);
+            solve_chunk(b);
         }
         return;
     }
 
     // Recursive Level-3 TRSM: split L into L00 (k1×k1), L10 (k2×k1), L11 (k2×k2)
     let k1 = ((k / 2) & !7).max(8);
-    let k2 = k - k1;
-    let l00 = l_ptr;
-    let l10 = unsafe { l_ptr.add(k1 * ld) };
-    let l11 = unsafe { l_ptr.add(k1 * ld + k1) };
-    let b0 = b_ptr;
-    let b1 = unsafe { b_ptr.add(k1) };
+    let (l_top, l_bot) = l.split_at_row(k1);
+    let (l00, _) = l_top.split_at_col(k1);
+    let (l10, l11) = l_bot.split_at_col(k1);
+    let (mut b0, mut b1) = b.split_at_col_mut(k1);
 
     // 1. B0 = B0 * L00^{-T}
-    unsafe {
-        trsm_right_lower_trans(l00, b0, ld, m, k1);
-    }
-    // 2. B1 -= B0 * L10^T (note L10^T has row_stride = 1, col_stride = ld)
-    unsafe {
-        gemm_raw(
-            m,
-            k2,
-            k1,
-            -T::one(),
-            b0.cast_const(),
-            ld,
-            1,
-            l10,
-            1,
-            ld,
-            T::one(),
-            b1,
-            ld,
-            1,
-        );
-    }
+    trsm_right_lower_trans(l00, b0.rb_mut());
+    // 2. B1 -= B0 * L10^T
+    gemm_sub(-T::one(), b0.as_ref(), l10.t(), T::one(), b1.rb_mut());
     // 3. B1 = B1 * L11^{-T}
-    unsafe {
-        trsm_right_lower_trans(l11, b1, ld, m, k2);
-    }
+    trsm_right_lower_trans(l11, b1);
 }
 
-/// Recursive Cholesky factorization of a `dim × dim` lower-triangular block at `base` (stride `ld`).
-unsafe fn cholesky_rec<T: Float>(base: *mut T, ld: usize, dim: usize) -> Result<()> {
+/// Recursive Cholesky factorization of a `dim × dim` lower-triangular block `a`.
+fn cholesky_rec<T: Float>(a: SubMatMut<'_, T>) -> Result<()> {
     const BASE: usize = 32;
+    let dim = a.rows();
+    debug_assert_eq!(dim, a.cols());
     if dim == 0 {
         return Ok(());
     }
     if dim <= BASE {
-        return unsafe { cholesky_unblocked(base, ld, dim) };
+        return cholesky_unblocked(a);
     }
 
     let n1 = ((dim / 2) & !7).max(8);
-    let n2 = dim - n1;
-
-    let a11 = base;
-    let a21 = unsafe { base.add(n1 * ld) };
-    let a22 = unsafe { base.add(n1 * ld + n1) };
+    let (mut a11, _, mut a21, mut a22) = a.split_at_mut(n1, n1);
 
     // 1. Factor A11 = L11 * L11^T
-    unsafe {
-        cholesky_rec(a11, ld, n1)?;
-    }
+    cholesky_rec(a11.rb_mut())?;
     // 2. Solve L21 = A21 * L11^{-T}
-    unsafe {
-        trsm_right_lower_trans(a11.cast_const(), a21, ld, n2, n1);
-    }
+    trsm_right_lower_trans(a11.as_ref(), a21.rb_mut());
     // 3. Symmetric lower-triangular rank-k update: A22_lower -= L21 * L21^T
-    unsafe {
-        syrk_lower_raw(n2, n1, -T::one(), a21.cast_const(), ld, T::one(), a22, ld);
-    }
+    syrk_lower_sub(-T::one(), a21.as_ref(), T::one(), a22.rb_mut());
     // 4. Factor A22 = L22 * L22^T
-    unsafe {
-        cholesky_rec(a22, ld, n2)?;
-    }
+    cholesky_rec(a22)?;
     Ok(())
 }
 
@@ -276,9 +200,7 @@ impl<T: Float> Cholesky<T> {
         let mut lower = a.clone();
 
         // Factor lower triangle in place recursively (reads only lower triangle of `lower`)
-        unsafe {
-            cholesky_rec(lower.as_mut_slice().as_mut_ptr(), dim, dim)?;
-        }
+        cholesky_rec(SubMatMut::from_matrix(&mut lower))?;
 
         // Zero strict upper triangle in one sequential pass
         let slice = lower.as_mut_slice();

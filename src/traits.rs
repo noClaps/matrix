@@ -142,23 +142,28 @@ pub trait Ring:
         }
     }
 
-    /// Unpacks a transposed `8 × cols` strip (`src[col * 8 + lane]`) back into 8 row-major
-    /// rows at `dst` (row stride `row_stride`).
-    ///
-    /// # Safety
-    /// `src` must be valid for reads of `cols * 8` elements and `dst` valid for writes up to
-    /// `7 * row_stride + cols` elements.
+    /// Packs 8 contiguous row-major rows (`src` of length `>= 8 * cols`) into transposed
+    /// 8-lane column strips `strip[col][lane] = src[lane * cols + col]`.
     #[inline]
-    unsafe fn unpack_8_panel_row_major(
-        cols: usize,
-        src: *const Self,
-        dst: *mut Self,
-        row_stride: usize,
-    ) {
+    fn pack_8_rows_to_strip(src: &[Self], cols: usize, strip: &mut [[Self; 8]]) {
+        assert!(src.len() >= 8 * cols && strip.len() >= cols);
         for lane in 0..8 {
-            let row = unsafe { std::slice::from_raw_parts_mut(dst.add(lane * row_stride), cols) };
+            let row = &src[lane * cols..(lane + 1) * cols];
+            for (c, &val) in row.iter().enumerate() {
+                strip[c][lane] = val;
+            }
+        }
+    }
+
+    /// Unpacks transposed 8-lane column strips `strip[col][lane]` back into 8 contiguous
+    /// row-major rows (`dst` of length `>= 8 * cols`).
+    #[inline]
+    fn unpack_8_rows_from_strip(strip: &[[Self; 8]], dst: &mut [Self], cols: usize) {
+        assert!(strip.len() >= cols && dst.len() >= 8 * cols);
+        for lane in 0..8 {
+            let row = &mut dst[lane * cols..(lane + 1) * cols];
             for (c, cell) in row.iter_mut().enumerate() {
-                *cell = unsafe { *src.add(c * 8 + lane) };
+                *cell = strip[c][lane];
             }
         }
     }
@@ -209,11 +214,54 @@ pub trait Ring:
         mr_eff: usize,
         nr_eff: usize,
     ) {
+        if mr_eff > 0 && nr_eff > 0 {
+            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < c.len());
+        }
+        // SAFETY: Upfront assertion verifies every `(i, j)` in `0..mr_eff × 0..nr_eff`
+        // lies within `c`, which is exclusively borrowed.
+        unsafe {
+            Self::gemm_microkernel_ptr(
+                kc,
+                alpha,
+                a_packed,
+                b_packed,
+                beta,
+                c.as_mut_ptr(),
+                c_row_stride,
+                c_col_stride,
+                mr_eff,
+                nr_eff,
+            );
+        }
+    }
+
+    /// Raw-pointer micro-kernel writing strictly to the 2D strided tile
+    /// `c[i * c_row_stride + j * c_col_stride]` (`0 <= i < mr_eff`, `0 <= j < nr_eff`)
+    /// without constructing an overlapping 1D `&mut [Self]` slice.
+    ///
+    /// # Safety
+    /// Caller must ensure `c.add(i * c_row_stride + j * c_col_stride)` is valid for
+    /// exclusive reads/writes for all `0 <= i < mr_eff`, `0 <= j < nr_eff`.
+    #[doc(hidden)]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn gemm_microkernel_ptr(
+        kc: usize,
+        alpha: Self,
+        a_packed: &[Self],
+        b_packed: &[Self],
+        beta: Self,
+        c: *mut Self,
+        c_row_stride: usize,
+        c_col_stride: usize,
+        mr_eff: usize,
+        nr_eff: usize,
+    ) {
         let mr = Self::GEMM_MR;
         let nr = Self::GEMM_NR;
-        debug_assert!(mr_eff <= mr && nr_eff <= nr);
-        debug_assert!(a_packed.len() >= kc * mr);
-        debug_assert!(b_packed.len() >= kc * nr);
+        assert!(mr_eff <= mr && nr_eff <= nr);
+        assert!(a_packed.len() >= kc * mr);
+        assert!(b_packed.len() >= kc * nr);
 
         let mut acc = [[Self::zero(); 4]; 4];
         for p in 0..kc {
@@ -230,12 +278,15 @@ pub trait Ring:
         for (i, acc_row) in acc.iter().take(mr_eff).enumerate() {
             let row_off = i * c_row_stride;
             for (j, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
-                let idx = row_off + j * c_col_stride;
                 let prod = alpha * acc_cell;
-                if beta_zero {
-                    c[idx] = prod;
-                } else {
-                    c[idx] = beta.mul_add(c[idx], prod);
+                // SAFETY: Caller guarantees `(i, j)` is in bounds and exclusively accessible.
+                unsafe {
+                    let cell = c.add(row_off + j * c_col_stride);
+                    if beta_zero {
+                        *cell = prod;
+                    } else {
+                        *cell = beta.mul_add(*cell, prod);
+                    }
                 }
             }
         }
@@ -309,32 +360,6 @@ pub trait Ring:
         debug_assert_eq!(a.len(), out.len());
         for (o, &x) in out.iter_mut().zip(a.iter()) {
             *o = alpha * x;
-        }
-    }
-
-    /// Writes `dst[i] = alpha * src[i]` into uninitialized memory.
-    ///
-    /// # Safety
-    /// `dst` must be valid for writes of `src.len()` elements.
-    #[inline]
-    unsafe fn scale_to_uninit(alpha: Self, src: &[Self], dst: *mut Self) {
-        let len = src.len();
-        let sp = src.as_ptr();
-        let mut i = 0;
-        while i + 4 <= len {
-            unsafe {
-                dst.add(i).write(alpha * *sp.add(i));
-                dst.add(i + 1).write(alpha * *sp.add(i + 1));
-                dst.add(i + 2).write(alpha * *sp.add(i + 2));
-                dst.add(i + 3).write(alpha * *sp.add(i + 3));
-            }
-            i += 4;
-        }
-        while i < len {
-            unsafe {
-                dst.add(i).write(alpha * *sp.add(i));
-            }
-            i += 1;
         }
     }
 
@@ -432,35 +457,23 @@ pub trait Ring:
         }
     }
 
-    /// Applies a plane Givens rotation `(c, s)` to two 8-element contiguous strips:
-    /// `a_new = c * a + s * b`, `b_new = c * b - s * a`.
-    ///
-    /// # Safety
-    /// `a` and `b` must be non-overlapping and each valid for reads/writes of 8 elements.
-    #[inline]
-    #[allow(clippy::inline_always)]
-    unsafe fn apply_givens_8(a: *mut Self, b: *mut Self, c: Self, s: Self) {
-        for k in 0..8 {
-            unsafe {
-                let ak = *a.add(k);
-                let bk = *b.add(k);
-                *a.add(k) = c * ak + s * bk;
-                *b.add(k) = c * bk - s * ak;
-            }
-        }
-    }
-
     /// Replays a batch of plane Givens rotations `(i1, i2, c, s)` on a transposed 8-row strip
-    /// `sp` (`sp[col * 8 + lane]`), keeping chained sweep columns (`next.i1 == prev.i2`) live
+    /// `strip` (`strip[col][lane]`), keeping chained sweep columns (`next.i1 == prev.i2`) live
     /// in SIMD registers across the entire sweep.
     ///
-    /// # Safety
-    /// Every column index `i1`, `i2` in `rots` must satisfy `(idx + 1) * 8 <= strip_len` and `i1 != i2`.
+    /// # Panics
+    /// Panics if any `(i1, i2)` in `rots` is out of bounds for `strip` or if `i1 == i2`.
     #[inline]
-    unsafe fn apply_givens_8_batch(sp: *mut Self, rots: &[(u32, u32, Self, Self)]) {
+    fn apply_givens_8_batch(strip: &mut [[Self; 8]], rots: &[(u32, u32, Self, Self)]) {
         for &(i1, i2, c, s) in rots {
-            unsafe {
-                Self::apply_givens_8(sp.add((i1 as usize) * 8), sp.add((i2 as usize) * 8), c, s);
+            let idx1 = i1 as usize;
+            let idx2 = i2 as usize;
+            assert!(idx1 < strip.len() && idx2 < strip.len() && idx1 != idx2);
+            let a = strip[idx1];
+            let b = strip[idx2];
+            for k in 0..8 {
+                strip[idx1][k] = c * a[k] + s * b[k];
+                strip[idx2][k] = c * b[k] - s * a[k];
             }
         }
     }
@@ -529,11 +542,50 @@ pub trait Ring:
         mr_eff: usize,
         nr_eff: usize,
     ) {
+        if mr_eff > 0 && nr_eff > 0 {
+            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < c.len());
+        }
+        unsafe {
+            Self::complex_gemm_microkernel_ptr(
+                kc,
+                alpha,
+                a_packed,
+                b_packed,
+                beta,
+                c.as_mut_ptr(),
+                c_row_stride,
+                c_col_stride,
+                mr_eff,
+                nr_eff,
+            );
+        }
+    }
+
+    /// Raw-pointer GEMM micro-kernel hook for `Complex<Self>`.
+    ///
+    /// # Safety
+    /// Caller must ensure `c.add(i * c_row_stride + j * c_col_stride)` is valid for
+    /// exclusive reads/writes for all `0 <= i < mr_eff`, `0 <= j < nr_eff`.
+    #[doc(hidden)]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn complex_gemm_microkernel_ptr(
+        kc: usize,
+        alpha: Complex<Self>,
+        a_packed: &[Complex<Self>],
+        b_packed: &[Complex<Self>],
+        beta: Complex<Self>,
+        c: *mut Complex<Self>,
+        c_row_stride: usize,
+        c_col_stride: usize,
+        mr_eff: usize,
+        nr_eff: usize,
+    ) {
         let mr = Self::COMPLEX_GEMM_MR;
         let nr = Self::COMPLEX_GEMM_NR;
-        debug_assert!(mr_eff <= mr && nr_eff <= nr);
-        debug_assert!(a_packed.len() >= kc * mr);
-        debug_assert!(b_packed.len() >= kc * nr);
+        assert!(mr_eff <= mr && nr_eff <= nr);
+        assert!(a_packed.len() >= kc * mr);
+        assert!(b_packed.len() >= kc * nr);
 
         let mut acc = [[Complex::new(Self::zero(), Self::zero()); 4]; 4];
         for p in 0..kc {
@@ -549,12 +601,14 @@ pub trait Ring:
         for (i, acc_row) in acc.iter().take(mr_eff).enumerate() {
             let row_off = i * c_row_stride;
             for (j, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
-                let idx = row_off + j * c_col_stride;
                 let prod = alpha * acc_cell;
-                if beta_zero {
-                    c[idx] = prod;
-                } else {
-                    c[idx] = beta * c[idx] + prod;
+                unsafe {
+                    let cell = c.add(row_off + j * c_col_stride);
+                    if beta_zero {
+                        *cell = prod;
+                    } else {
+                        *cell = beta * *cell + prod;
+                    }
                 }
             }
         }

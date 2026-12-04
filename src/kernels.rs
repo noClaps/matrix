@@ -15,18 +15,20 @@ use crate::traits::Ring;
 #[allow(dead_code)]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn micro_f32_scalar_8x12(
+unsafe fn micro_f32_scalar_8x12(
     kc: usize,
     alpha: f32,
     a_packed: &[f32],
     b_packed: &[f32],
     beta: f32,
-    out: &mut [f32],
+    cp: *mut f32,
     c_row_stride: usize,
     c_col_stride: usize,
     mr_eff: usize,
     nr_eff: usize,
 ) {
+    assert!(mr_eff <= 8 && nr_eff <= 12);
+    assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 12);
     let mut acc = [[0.0f32; 12]; 8];
     let (a_chunks, _) = a_packed[..kc * 8].as_chunks::<8>();
     let (b_chunks, _) = b_packed[..kc * 12].as_chunks::<12>();
@@ -41,13 +43,15 @@ fn micro_f32_scalar_8x12(
     for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
         let row_off = r * c_row_stride;
         for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
-            let idx = row_off + col * c_col_stride;
             let prod = alpha * acc_cell;
-            out[idx] = if beta_zero {
-                prod
-            } else {
-                beta.mul_add(out[idx], prod)
-            };
+            unsafe {
+                let cell = cp.add(row_off + col * c_col_stride);
+                *cell = if beta_zero {
+                    prod
+                } else {
+                    beta.mul_add(*cell, prod)
+                };
+            }
         }
     }
 }
@@ -55,18 +59,20 @@ fn micro_f32_scalar_8x12(
 #[allow(dead_code)]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn micro_f64_scalar_8x6(
+unsafe fn micro_f64_scalar_8x6(
     kc: usize,
     alpha: f64,
     a_packed: &[f64],
     b_packed: &[f64],
     beta: f64,
-    out: &mut [f64],
+    cp: *mut f64,
     c_row_stride: usize,
     c_col_stride: usize,
     mr_eff: usize,
     nr_eff: usize,
 ) {
+    assert!(mr_eff <= 8 && nr_eff <= 6);
+    assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 6);
     let mut acc = [[0.0f64; 6]; 8];
     let (a_chunks, _) = a_packed[..kc * 8].as_chunks::<8>();
     let (b_chunks, _) = b_packed[..kc * 6].as_chunks::<6>();
@@ -81,13 +87,15 @@ fn micro_f64_scalar_8x6(
     for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
         let row_off = r * c_row_stride;
         for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
-            let idx = row_off + col * c_col_stride;
             let prod = alpha * acc_cell;
-            out[idx] = if beta_zero {
-                prod
-            } else {
-                beta.mul_add(out[idx], prod)
-            };
+            unsafe {
+                let cell = cp.add(row_off + col * c_col_stride);
+                *cell = if beta_zero {
+                    prod
+                } else {
+                    beta.mul_add(*cell, prod)
+                };
+            }
         }
     }
 }
@@ -95,18 +103,20 @@ fn micro_f64_scalar_8x6(
 #[allow(dead_code)]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn micro_i32_scalar_8x8(
+unsafe fn micro_i32_scalar_8x8(
     kc: usize,
     alpha: i32,
     a_packed: &[i32],
     b_packed: &[i32],
     beta: i32,
-    out: &mut [i32],
+    cp: *mut i32,
     c_row_stride: usize,
     c_col_stride: usize,
     mr_eff: usize,
     nr_eff: usize,
 ) {
+    assert!(mr_eff <= 8 && nr_eff <= 8);
+    assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 8);
     let mut acc = [[0i32; 8]; 8];
     let (a_chunks, _) = a_packed[..kc * 8].as_chunks::<8>();
     let (b_chunks, _) = b_packed[..kc * 8].as_chunks::<8>();
@@ -120,13 +130,15 @@ fn micro_i32_scalar_8x8(
     for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
         let row_off = r * c_row_stride;
         for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
-            let idx = row_off + col * c_col_stride;
             let prod = alpha.wrapping_mul(acc_cell);
-            out[idx] = if beta == 0 {
-                prod
-            } else {
-                beta.wrapping_mul(out[idx]).wrapping_add(prod)
-            };
+            unsafe {
+                let cell = cp.add(row_off + col * c_col_stride);
+                *cell = if beta == 0 {
+                    prod
+                } else {
+                    beta.wrapping_mul(*cell).wrapping_add(prod)
+                };
+            }
         }
     }
 }
@@ -521,13 +533,13 @@ mod neon {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
-    pub fn micro_f32_8x12(
+    pub unsafe fn micro_f32_8x12(
         kc: usize,
         alpha: f32,
         a_packed: &[f32],
         b_packed: &[f32],
         beta: f32,
-        out: &mut [f32],
+        cp: *mut f32,
         c_row_stride: usize,
         c_col_stride: usize,
         mr_eff: usize,
@@ -535,9 +547,6 @@ mod neon {
     ) {
         assert!(mr_eff <= 8 && nr_eff <= 12);
         assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 12);
-        if mr_eff > 0 && nr_eff > 0 {
-            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < out.len());
-        }
 
         unsafe {
             let zero = vdupq_n_f32(0.0);
@@ -631,7 +640,6 @@ mod neon {
                 scale_row_f32!(c70, c71, c72);
             }
 
-            let cp = out.as_mut_ptr();
             if c_col_stride == 1 && mr_eff == 8 && nr_eff == 12 {
                 if beta == 0.0 {
                     macro_rules! store_z {
@@ -746,13 +754,13 @@ mod neon {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
-    pub fn micro_f64_8x6(
+    pub unsafe fn micro_f64_8x6(
         kc: usize,
         alpha: f64,
         a_packed: &[f64],
         b_packed: &[f64],
         beta: f64,
-        out: &mut [f64],
+        cp: *mut f64,
         c_row_stride: usize,
         c_col_stride: usize,
         mr_eff: usize,
@@ -760,9 +768,6 @@ mod neon {
     ) {
         assert!(mr_eff <= 8 && nr_eff <= 6);
         assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 6);
-        if mr_eff > 0 && nr_eff > 0 {
-            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < out.len());
-        }
 
         unsafe {
             let zero = vdupq_n_f64(0.0);
@@ -860,7 +865,6 @@ mod neon {
                 scale_row_f64!(c70, c71, c72);
             }
 
-            let cp = out.as_mut_ptr();
             if c_col_stride == 1 && mr_eff == 8 && nr_eff == 6 {
                 if beta == 0.0 {
                     macro_rules! store_z {
@@ -1096,13 +1100,13 @@ mod neon {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub fn micro_i32_8x12(
+    pub unsafe fn micro_i32_8x12(
         kc: usize,
         alpha: i32,
         a_packed: &[i32],
         b_packed: &[i32],
         beta: i32,
-        out: &mut [i32],
+        cp: *mut i32,
         c_row_stride: usize,
         c_col_stride: usize,
         mr_eff: usize,
@@ -1110,9 +1114,6 @@ mod neon {
     ) {
         assert!(mr_eff <= 8 && nr_eff <= 12);
         assert!(a_packed.len() >= kc * 8 && b_packed.len() >= kc * 12);
-        if mr_eff > 0 && nr_eff > 0 {
-            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < out.len());
-        }
 
         unsafe {
             let zero = vdupq_n_s32(0);
@@ -1206,7 +1207,6 @@ mod neon {
                 scale_row_s32!(c70, c71, c72);
             }
 
-            let cp = out.as_mut_ptr();
             if c_col_stride == 1 && mr_eff == 8 && nr_eff == 12 {
                 if beta == 0 {
                     macro_rules! store_z {
@@ -1371,59 +1371,10 @@ mod neon {
     }
 
     #[inline]
-    pub unsafe fn scale_to_uninit_f64(alpha: f64, src: &[f64], dst: *mut f64) {
-        let len = src.len();
-        let sp = src.as_ptr();
-        unsafe {
-            let va = vdupq_n_f64(alpha);
-            let mut i = 0;
-            while i + 8 <= len {
-                vst1q_f64(dst.add(i), vmulq_f64(va, vld1q_f64(sp.add(i))));
-                vst1q_f64(dst.add(i + 2), vmulq_f64(va, vld1q_f64(sp.add(i + 2))));
-                vst1q_f64(dst.add(i + 4), vmulq_f64(va, vld1q_f64(sp.add(i + 4))));
-                vst1q_f64(dst.add(i + 6), vmulq_f64(va, vld1q_f64(sp.add(i + 6))));
-                i += 8;
-            }
-            while i + 2 <= len {
-                vst1q_f64(dst.add(i), vmulq_f64(va, vld1q_f64(sp.add(i))));
-                i += 2;
-            }
-            if i < len {
-                dst.add(i).write(alpha * *sp.add(i));
-            }
-        }
-    }
-
-    #[inline]
-    pub unsafe fn scale_to_uninit_f32(alpha: f32, src: &[f32], dst: *mut f32) {
-        let len = src.len();
-        let sp = src.as_ptr();
-        unsafe {
-            let va = vdupq_n_f32(alpha);
-            let mut i = 0;
-            while i + 16 <= len {
-                vst1q_f32(dst.add(i), vmulq_f32(va, vld1q_f32(sp.add(i))));
-                vst1q_f32(dst.add(i + 4), vmulq_f32(va, vld1q_f32(sp.add(i + 4))));
-                vst1q_f32(dst.add(i + 8), vmulq_f32(va, vld1q_f32(sp.add(i + 8))));
-                vst1q_f32(dst.add(i + 12), vmulq_f32(va, vld1q_f32(sp.add(i + 12))));
-                i += 16;
-            }
-            while i + 4 <= len {
-                vst1q_f32(dst.add(i), vmulq_f32(va, vld1q_f32(sp.add(i))));
-                i += 4;
-            }
-            while i < len {
-                dst.add(i).write(alpha * *sp.add(i));
-                i += 1;
-            }
-        }
-    }
-
-    #[inline]
     pub fn symv_lower_row_f64(row: &[f64], v: &[f64], y: &mut [f64], vr: f64) -> f64 {
         let len = row.len();
-        debug_assert_eq!(len, v.len());
-        debug_assert_eq!(len, y.len());
+        assert_eq!(len, v.len());
+        assert_eq!(len, y.len());
         unsafe {
             let vvr = vdupq_n_f64(vr);
             let mut d0 = vdupq_n_f64(0.0);
@@ -1482,13 +1433,13 @@ mod neon {
     /// loads/stores and 24 accumulator registers (`4 rows × 3 col-pairs × {re, im}`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
-    pub fn micro_c64_4x6(
+    pub unsafe fn micro_c64_4x6(
         kc: usize,
         alpha: Complex<f64>,
         a_packed: &[Complex<f64>],
         b_packed: &[Complex<f64>],
         beta: Complex<f64>,
-        out: &mut [Complex<f64>],
+        cp: *mut Complex<f64>,
         c_row_stride: usize,
         c_col_stride: usize,
         mr_eff: usize,
@@ -1496,9 +1447,6 @@ mod neon {
     ) {
         assert!(mr_eff <= 4 && nr_eff <= 6);
         assert!(a_packed.len() >= kc * 4 && b_packed.len() >= kc * 6);
-        if mr_eff > 0 && nr_eff > 0 {
-            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < out.len());
-        }
 
         unsafe {
             let z = vdupq_n_f64(0.0);
@@ -1618,7 +1566,6 @@ mod neon {
                 scale_c64!(r32, i32);
             }
 
-            let cp = out.as_mut_ptr();
             if c_col_stride == 1 && mr_eff == 4 && nr_eff == 6 {
                 let cp_f = cp.cast::<f64>();
                 let rs_f = c_row_stride * 2;
@@ -1730,62 +1677,26 @@ mod neon {
         }
     }
 
-    #[inline(always)]
-    pub unsafe fn apply_givens_8_f64(a: *mut f64, b: *mut f64, c: f64, s: f64) {
-        unsafe {
-            let vc = vdupq_n_f64(c);
-            let vs = vdupq_n_f64(s);
-            let vns = vdupq_n_f64(-s);
-
-            let a0 = vld1q_f64(a);
-            let b0 = vld1q_f64(b);
-            let a1 = vld1q_f64(a.add(2));
-            let b1 = vld1q_f64(b.add(2));
-            let a2 = vld1q_f64(a.add(4));
-            let b2 = vld1q_f64(b.add(4));
-            let a3 = vld1q_f64(a.add(6));
-            let b3 = vld1q_f64(b.add(6));
-
-            vst1q_f64(a, vfmaq_f64(vmulq_f64(vc, a0), vs, b0));
-            vst1q_f64(b, vfmaq_f64(vmulq_f64(vc, b0), vns, a0));
-            vst1q_f64(a.add(2), vfmaq_f64(vmulq_f64(vc, a1), vs, b1));
-            vst1q_f64(b.add(2), vfmaq_f64(vmulq_f64(vc, b1), vns, a1));
-            vst1q_f64(a.add(4), vfmaq_f64(vmulq_f64(vc, a2), vs, b2));
-            vst1q_f64(b.add(4), vfmaq_f64(vmulq_f64(vc, b2), vns, a2));
-            vst1q_f64(a.add(6), vfmaq_f64(vmulq_f64(vc, a3), vs, b3));
-            vst1q_f64(b.add(6), vfmaq_f64(vmulq_f64(vc, b3), vns, a3));
-        }
-    }
-
-    #[inline(always)]
-    pub unsafe fn apply_givens_8_f32(a: *mut f32, b: *mut f32, c: f32, s: f32) {
-        unsafe {
-            let vc = vdupq_n_f32(c);
-            let vs = vdupq_n_f32(s);
-            let vns = vdupq_n_f32(-s);
-
-            let a0 = vld1q_f32(a);
-            let b0 = vld1q_f32(b);
-            let a1 = vld1q_f32(a.add(4));
-            let b1 = vld1q_f32(b.add(4));
-
-            vst1q_f32(a, vfmaq_f32(vmulq_f32(vc, a0), vs, b0));
-            vst1q_f32(b, vfmaq_f32(vmulq_f32(vc, b0), vns, a0));
-            vst1q_f32(a.add(4), vfmaq_f32(vmulq_f32(vc, a1), vs, b1));
-            vst1q_f32(b.add(4), vfmaq_f32(vmulq_f32(vc, b1), vns, a1));
-        }
-    }
-
     /// Register-chained NEON Givens replay for `f64` 8-row strips:
     /// keeps consecutive sweep columns (`next.i1 == cur.i2`) live in `v0..v3`,
     /// halving L1d loads/stores and eliminating store-to-load forwarding stalls.
     #[inline]
-    pub unsafe fn apply_givens_8_batch_f64(sp: *mut f64, rots: &[(u32, u32, f64, f64)]) {
+    pub fn apply_givens_8_batch_f64(strip: &mut [[f64; 8]], rots: &[(u32, u32, f64, f64)]) {
+        let cols = strip.len();
+        for &(i1, i2, _, _) in rots {
+            assert!(
+                (i1 as usize) < cols && (i2 as usize) < cols && i1 != i2,
+                "Givens rotation indices ({i1}, {i2}) out of bounds for {cols} columns"
+            );
+        }
+        let sp = strip.as_flattened_mut().as_mut_ptr();
         let len = rots.len();
         let mut t = 0;
+        // SAFETY: All `(i1, i2)` in `rots` are verified `< cols` and `i1 != i2` above,
+        // and `strip.as_flattened_mut()` has `cols * 8` contiguous `f64` elements.
         unsafe {
             while t < len {
-                let (i1_init, mut i2, mut c, mut s) = *rots.get_unchecked(t);
+                let (i1_init, mut i2, mut c, mut s) = rots[t];
                 let mut p1 = sp.add((i1_init as usize) * 8);
                 let mut a0 = vld1q_f64(p1);
                 let mut a1 = vld1q_f64(p1.add(2));
@@ -1813,7 +1724,7 @@ mod neon {
 
                     t += 1;
                     if t < len {
-                        let next = *rots.get_unchecked(t);
+                        let next = rots[t];
                         if next.0 == i2 && next.1 != i2 {
                             p1 = p2;
                             i2 = next.1;
@@ -1834,12 +1745,22 @@ mod neon {
 
     /// Register-chained NEON Givens replay for `f32` 8-row strips.
     #[inline]
-    pub unsafe fn apply_givens_8_batch_f32(sp: *mut f32, rots: &[(u32, u32, f32, f32)]) {
+    pub fn apply_givens_8_batch_f32(strip: &mut [[f32; 8]], rots: &[(u32, u32, f32, f32)]) {
+        let cols = strip.len();
+        for &(i1, i2, _, _) in rots {
+            assert!(
+                (i1 as usize) < cols && (i2 as usize) < cols && i1 != i2,
+                "Givens rotation indices ({i1}, {i2}) out of bounds for {cols} columns"
+            );
+        }
+        let sp = strip.as_flattened_mut().as_mut_ptr();
         let len = rots.len();
         let mut t = 0;
+        // SAFETY: All `(i1, i2)` in `rots` are verified `< cols` and `i1 != i2` above,
+        // and `strip.as_flattened_mut()` has `cols * 8` contiguous `f32` elements.
         unsafe {
             while t < len {
-                let (mut i1, mut i2, mut c, mut s) = *rots.get_unchecked(t);
+                let (mut i1, mut i2, mut c, mut s) = rots[t];
                 let p1 = sp.add((i1 as usize) * 8);
                 let mut a0 = vld1q_f32(p1);
                 let mut a1 = vld1q_f32(p1.add(4));
@@ -1861,7 +1782,7 @@ mod neon {
 
                     t += 1;
                     if t < len {
-                        let next = *rots.get_unchecked(t);
+                        let next = rots[t];
                         if next.0 == i2 && next.1 != i2 {
                             i1 = i2;
                             i2 = next.1;
@@ -1892,8 +1813,8 @@ mod neon {
         vr: [f64; 4],
     ) -> [f64; 4] {
         let len = v.len();
-        debug_assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
-        debug_assert_eq!(y.len(), len);
+        assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
+        assert_eq!(y.len(), len);
         unsafe {
             let p0 = r0.as_ptr();
             let p1 = r1.as_ptr();
@@ -2001,7 +1922,7 @@ mod neon {
     #[inline]
     pub fn dot4_f64(r0: &[f64], r1: &[f64], r2: &[f64], r3: &[f64], x: &[f64]) -> [f64; 4] {
         let len = x.len();
-        debug_assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
+        assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
         unsafe {
             let p0 = r0.as_ptr();
             let p1 = r1.as_ptr();
@@ -2056,7 +1977,7 @@ mod neon {
     #[inline]
     pub fn axpy4_f64(a: [f64; 4], r0: &[f64], r1: &[f64], r2: &[f64], r3: &[f64], y: &mut [f64]) {
         let len = y.len();
-        debug_assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
+        assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
         unsafe {
             let p0 = r0.as_ptr();
             let p1 = r1.as_ptr();
@@ -2128,7 +2049,7 @@ mod avx2 {
         a_packed: &[f32],
         b_packed: &[f32],
         beta: f32,
-        out: &mut [f32],
+        cp: *mut f32,
         c_row_stride: usize,
         c_col_stride: usize,
         mr_eff: usize,
@@ -2136,9 +2057,6 @@ mod avx2 {
     ) {
         assert!(mr_eff <= 6 && nr_eff <= 16);
         assert!(a_packed.len() >= kc * 6 && b_packed.len() >= kc * 16);
-        if mr_eff > 0 && nr_eff > 0 {
-            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < out.len());
-        }
         unsafe {
             let zero = _mm256_setzero_ps();
             let (mut c00, mut c01) = (zero, zero);
@@ -2192,7 +2110,6 @@ mod avx2 {
                     row.1 = _mm256_mul_ps(row.1, va);
                 }
             }
-            let cp = out.as_mut_ptr();
             if c_col_stride == 1 && mr_eff == 6 && nr_eff == 16 {
                 if beta == 0.0 {
                     for (r, row) in rows.iter().enumerate() {
@@ -2238,7 +2155,7 @@ mod avx2 {
         a_packed: &[f64],
         b_packed: &[f64],
         beta: f64,
-        out: &mut [f64],
+        cp: *mut f64,
         c_row_stride: usize,
         c_col_stride: usize,
         mr_eff: usize,
@@ -2246,9 +2163,6 @@ mod avx2 {
     ) {
         assert!(mr_eff <= 6 && nr_eff <= 8);
         assert!(a_packed.len() >= kc * 6 && b_packed.len() >= kc * 8);
-        if mr_eff > 0 && nr_eff > 0 {
-            assert!((mr_eff - 1) * c_row_stride + (nr_eff - 1) * c_col_stride < out.len());
-        }
         unsafe {
             let zero = _mm256_setzero_pd();
             let (mut c00, mut c01) = (zero, zero);
@@ -2302,7 +2216,6 @@ mod avx2 {
                     row.1 = _mm256_mul_pd(row.1, va);
                 }
             }
-            let cp = out.as_mut_ptr();
             if c_col_stride == 1 && mr_eff == 6 && nr_eff == 8 {
                 if beta == 0.0 {
                     for (r, row) in rows.iter().enumerate() {
@@ -2523,21 +2436,35 @@ impl Ring for f32 {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[inline]
-    fn gemm_microkernel(
+    fn pack_8_rows_to_strip(src: &[Self], cols: usize, strip: &mut [[Self; 8]]) {
+        assert!(src.len() >= 8 * cols && strip.len() >= cols);
+        unsafe {
+            neon::pack_a_8_row_major_f32(
+                cols,
+                src.as_ptr(),
+                cols,
+                strip.as_flattened_mut().as_mut_ptr(),
+            );
+        }
+    }
+
+    #[inline]
+    unsafe fn gemm_microkernel_ptr(
         kc: usize,
         alpha: Self,
         a_packed: &[Self],
         b_packed: &[Self],
         beta: Self,
-        c: &mut [Self],
+        c: *mut Self,
         c_row_stride: usize,
         c_col_stride: usize,
         mr_eff: usize,
         nr_eff: usize,
     ) {
         #[cfg(target_arch = "aarch64")]
-        {
+        unsafe {
             neon::micro_f32_8x12(
                 kc,
                 alpha,
@@ -2569,6 +2496,8 @@ impl Ring for f32 {
                     );
                 }
             } else {
+                assert!(mr_eff <= 6 && nr_eff <= 16);
+                assert!(a_packed.len() >= kc * 6 && b_packed.len() >= kc * 16);
                 let mut acc = [[0.0f32; 16]; 6];
                 let (a_chunks, _) = a_packed[..kc * 6].as_chunks::<6>();
                 let (b_chunks, _) = b_packed[..kc * 16].as_chunks::<16>();
@@ -2581,19 +2510,21 @@ impl Ring for f32 {
                 }
                 for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
                     for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
-                        let idx = r * c_row_stride + col * c_col_stride;
                         let prod = alpha * acc_cell;
-                        c[idx] = if beta.is_zero() {
-                            prod
-                        } else {
-                            beta.mul_add(c[idx], prod)
-                        };
+                        unsafe {
+                            let cell = c.add(r * c_row_stride + col * c_col_stride);
+                            *cell = if beta.is_zero() {
+                                prod
+                            } else {
+                                beta.mul_add(*cell, prod)
+                            };
+                        }
                     }
                 }
             }
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
+        unsafe {
             micro_f32_scalar_8x12(
                 kc,
                 alpha,
@@ -2641,27 +2572,8 @@ impl Ring for f32 {
 
     #[cfg(target_arch = "aarch64")]
     #[inline]
-    unsafe fn scale_to_uninit(alpha: Self, src: &[Self], dst: *mut Self) {
-        unsafe {
-            neon::scale_to_uninit_f32(alpha, src, dst);
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    unsafe fn apply_givens_8(a: *mut Self, b: *mut Self, c: Self, s: Self) {
-        unsafe {
-            neon::apply_givens_8_f32(a, b, c, s);
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    unsafe fn apply_givens_8_batch(sp: *mut Self, rots: &[(u32, u32, Self, Self)]) {
-        unsafe {
-            neon::apply_givens_8_batch_f32(sp, rots);
-        }
+    fn apply_givens_8_batch(strip: &mut [[Self; 8]], rots: &[(u32, u32, Self, Self)]) {
+        neon::apply_givens_8_batch_f32(strip, rots);
     }
 }
 
@@ -2755,14 +2667,29 @@ impl Ring for f64 {
 
     #[cfg(target_arch = "aarch64")]
     #[inline]
-    unsafe fn unpack_8_panel_row_major(
-        cols: usize,
-        src: *const Self,
-        dst: *mut Self,
-        row_stride: usize,
-    ) {
+    fn pack_8_rows_to_strip(src: &[Self], cols: usize, strip: &mut [[Self; 8]]) {
+        assert!(src.len() >= 8 * cols && strip.len() >= cols);
         unsafe {
-            neon::unpack_8_row_major_f64(cols, src, dst, row_stride);
+            neon::pack_a_8_row_major_f64(
+                cols,
+                src.as_ptr(),
+                cols,
+                strip.as_flattened_mut().as_mut_ptr(),
+            );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn unpack_8_rows_from_strip(strip: &[[Self; 8]], dst: &mut [Self], cols: usize) {
+        assert!(strip.len() >= cols && dst.len() >= 8 * cols);
+        unsafe {
+            neon::unpack_8_row_major_f64(
+                cols,
+                strip.as_flattened().as_ptr(),
+                dst.as_mut_ptr(),
+                cols,
+            );
         }
     }
 
@@ -2780,20 +2707,20 @@ impl Ring for f64 {
     }
 
     #[inline]
-    fn gemm_microkernel(
+    unsafe fn gemm_microkernel_ptr(
         kc: usize,
         alpha: Self,
         a_packed: &[Self],
         b_packed: &[Self],
         beta: Self,
-        c: &mut [Self],
+        c: *mut Self,
         c_row_stride: usize,
         c_col_stride: usize,
         mr_eff: usize,
         nr_eff: usize,
     ) {
         #[cfg(target_arch = "aarch64")]
-        {
+        unsafe {
             neon::micro_f64_8x6(
                 kc,
                 alpha,
@@ -2825,6 +2752,8 @@ impl Ring for f64 {
                     );
                 }
             } else {
+                assert!(mr_eff <= 6 && nr_eff <= 8);
+                assert!(a_packed.len() >= kc * 6 && b_packed.len() >= kc * 8);
                 let mut acc = [[0.0f64; 8]; 6];
                 let (a_chunks, _) = a_packed[..kc * 6].as_chunks::<6>();
                 let (b_chunks, _) = b_packed[..kc * 8].as_chunks::<8>();
@@ -2837,19 +2766,21 @@ impl Ring for f64 {
                 }
                 for (r, acc_row) in acc.iter().take(mr_eff).enumerate() {
                     for (col, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
-                        let idx = r * c_row_stride + col * c_col_stride;
                         let prod = alpha * acc_cell;
-                        c[idx] = if beta.is_zero() {
-                            prod
-                        } else {
-                            beta.mul_add(c[idx], prod)
-                        };
+                        unsafe {
+                            let cell = c.add(r * c_row_stride + col * c_col_stride);
+                            *cell = if beta.is_zero() {
+                                prod
+                            } else {
+                                beta.mul_add(*cell, prod)
+                            };
+                        }
                     }
                 }
             }
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
+        unsafe {
             micro_f64_scalar_8x6(
                 kc,
                 alpha,
@@ -2893,14 +2824,6 @@ impl Ring for f64 {
     #[allow(clippy::inline_always)]
     fn matmul_4x4_flat(lhs: &[Self; 16], rhs: &[Self; 16]) -> [Self; 16] {
         neon::matmul_4x4_f64(lhs, rhs)
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    unsafe fn scale_to_uninit(alpha: Self, src: &[Self], dst: *mut Self) {
-        unsafe {
-            neon::scale_to_uninit_f64(alpha, src, dst);
-        }
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -2949,20 +2872,9 @@ impl Ring for f64 {
     }
 
     #[cfg(target_arch = "aarch64")]
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    unsafe fn apply_givens_8(a: *mut Self, b: *mut Self, c: Self, s: Self) {
-        unsafe {
-            neon::apply_givens_8_f64(a, b, c, s);
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
     #[inline]
-    unsafe fn apply_givens_8_batch(sp: *mut Self, rots: &[(u32, u32, Self, Self)]) {
-        unsafe {
-            neon::apply_givens_8_batch_f64(sp, rots);
-        }
+    fn apply_givens_8_batch(strip: &mut [[Self; 8]], rots: &[(u32, u32, Self, Self)]) {
+        neon::apply_givens_8_batch_f64(strip, rots);
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -3014,30 +2926,32 @@ impl Ring for f64 {
 
     #[cfg(target_arch = "aarch64")]
     #[inline]
-    fn complex_gemm_microkernel(
+    unsafe fn complex_gemm_microkernel_ptr(
         kc: usize,
         alpha: Complex<Self>,
         a_packed: &[Complex<Self>],
         b_packed: &[Complex<Self>],
         beta: Complex<Self>,
-        c: &mut [Complex<Self>],
+        c: *mut Complex<Self>,
         c_row_stride: usize,
         c_col_stride: usize,
         mr_eff: usize,
         nr_eff: usize,
     ) {
-        neon::micro_c64_4x6(
-            kc,
-            alpha,
-            a_packed,
-            b_packed,
-            beta,
-            c,
-            c_row_stride,
-            c_col_stride,
-            mr_eff,
-            nr_eff,
-        );
+        unsafe {
+            neon::micro_c64_4x6(
+                kc,
+                alpha,
+                a_packed,
+                b_packed,
+                beta,
+                c,
+                c_row_stride,
+                c_col_stride,
+                mr_eff,
+                nr_eff,
+            );
+        }
     }
 }
 
@@ -3136,20 +3050,20 @@ impl Ring for i32 {
     }
 
     #[inline]
-    fn gemm_microkernel(
+    unsafe fn gemm_microkernel_ptr(
         kc: usize,
         alpha: Self,
         a_packed: &[Self],
         b_packed: &[Self],
         beta: Self,
-        c: &mut [Self],
+        c: *mut Self,
         c_row_stride: usize,
         c_col_stride: usize,
         mr_eff: usize,
         nr_eff: usize,
     ) {
         #[cfg(target_arch = "aarch64")]
-        {
+        unsafe {
             neon::micro_i32_8x12(
                 kc,
                 alpha,
@@ -3164,7 +3078,7 @@ impl Ring for i32 {
             );
         }
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        unsafe {
             micro_i32_scalar_8x8(
                 kc,
                 alpha,

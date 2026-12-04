@@ -256,17 +256,18 @@ impl<T: Ring, const R: usize, const C: usize> SMatrix<T, R, C> {
             }
             return out;
         }
-        if R == 4 && C == 4 && P == 4 {
-            // SAFETY: Const generics guarantee `R == C == P == 4`, so `[[T; 4]; 4]` has the
-            // exact same size, alignment, and contiguous row-major layout as `[T; 16]`.
-            let lhs_arr = unsafe { &*std::ptr::from_ref(&self.data).cast::<[T; 16]>() };
-            let rhs_arr = unsafe { &*std::ptr::from_ref(&rhs.data).cast::<[T; 16]>() };
+        if R == 4
+            && C == 4
+            && P == 4
+            && let (Ok(lhs_arr), Ok(rhs_arr)) = (
+                <&[T; 16]>::try_from(self.data.as_flattened()),
+                <&[T; 16]>::try_from(rhs.data.as_flattened()),
+            )
+        {
             let res = T::matmul_4x4_flat(lhs_arr, rhs_arr);
-            let mut out = std::mem::MaybeUninit::<SMatrix<T, R, P>>::uninit();
-            unsafe {
-                std::ptr::copy_nonoverlapping(res.as_ptr(), out.as_mut_ptr().cast::<T>(), 16);
-                return out.assume_init();
-            }
+            let mut out = SMatrix::<T, R, P>::zeros();
+            out.data.as_flattened_mut().copy_from_slice(&res);
+            return out;
         }
         let mut out = SMatrix::<T, R, P>::zeros();
         if R * C * P >= 32 * 32 * 32 {

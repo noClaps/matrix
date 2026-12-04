@@ -355,9 +355,9 @@ impl<T: Scalar> Matrix<T> {
 
     /// Cache-blocked owned transpose.
     ///
-    /// Uses uninitialized output allocation and parallel `16×16` L1-buffered cache-line
-    /// tiling so both source reads and destination writes are contiguous 16-element streams
-    /// (avoiding power-of-2 L1d set conflicts on large square matrices).
+    /// Uses parallel `16×16` L1-buffered cache-line tiling partitioned by output row blocks
+    /// so every thread writes a disjoint contiguous slab of `out` in 100% safe Rust (avoiding
+    /// both power-of-2 L1d set conflicts and cross-thread cache-line false sharing).
     #[must_use]
     pub fn transpose(&self) -> Self {
         const TILE: usize = 16;
@@ -372,80 +372,64 @@ impl<T: Scalar> Matrix<T> {
             };
         }
 
-        let mut out: Vec<T> = Vec::with_capacity(total);
-        let out_ptr = crate::gemm::SyncMutPtr(out.as_mut_ptr());
+        let mut out = vec![T::default(); total];
         let src = self.data.as_slice();
 
-        let transpose_row_blocks = |ib_start: usize, ib_end: usize| {
-            let dp = out_ptr;
-            let dst = dp.0;
-            let src_ptr = src.as_ptr();
-            // Padded `16 × 17` L1 stack tile: full 128-byte cache-line contiguous writes to `dst`
+        let transpose_col_blocks = |jb_start: usize, jb_end: usize, out_chunk: &mut [T]| {
+            // Padded `16 × 17` L1 stack tile: full 128-byte cache-line contiguous writes to `out`
             // with zero power-of-2 L1d set-associativity conflicts.
-            let mut tile = [[std::mem::MaybeUninit::<T>::uninit(); TILE + 1]; TILE];
-            for ib in ib_start..ib_end {
-                let i0 = ib * TILE;
-                let i_cnt = (rows - i0).min(TILE);
-                let mut j0 = 0;
-                while j0 < cols {
-                    let j_cnt = (cols - j0).min(TILE);
+            let mut tile = [[T::default(); TILE + 1]; TILE];
+            for jb in jb_start..jb_end {
+                let j0 = jb * TILE;
+                let j_cnt = (cols - j0).min(TILE);
+                let dst_start = (jb - jb_start) * TILE * rows;
+                let dst_block = &mut out_chunk[dst_start..dst_start + j_cnt * rows];
+                let mut i0 = 0;
+                while i0 < rows {
+                    let i_cnt = (rows - i0).min(TILE);
                     if i_cnt == TILE && j_cnt == TILE {
                         for r in 0..TILE {
-                            let srow = unsafe { src_ptr.add((i0 + r) * cols + j0) };
-                            for (c, dst_row) in tile.iter_mut().enumerate() {
-                                dst_row[r].write(unsafe { *srow.add(c) });
+                            let srow = &src[(i0 + r) * cols + j0..(i0 + r) * cols + j0 + TILE];
+                            for (dst_row, &val) in tile.iter_mut().zip(srow) {
+                                dst_row[r] = val;
                             }
                         }
                         for (c, src_row) in tile.iter().enumerate() {
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    src_row.as_ptr().cast::<T>(),
-                                    dst.add((j0 + c) * rows + i0),
-                                    TILE,
-                                );
-                            }
+                            let dst_off = c * rows + i0;
+                            dst_block[dst_off..dst_off + TILE].copy_from_slice(&src_row[..TILE]);
                         }
                     } else {
                         for r in 0..i_cnt {
-                            let srow = unsafe { src_ptr.add((i0 + r) * cols + j0) };
-                            for (c, dst_row) in tile.iter_mut().enumerate().take(j_cnt) {
-                                dst_row[r].write(unsafe { *srow.add(c) });
+                            let srow = &src[(i0 + r) * cols + j0..(i0 + r) * cols + j0 + j_cnt];
+                            for (dst_row, &val) in tile.iter_mut().zip(srow) {
+                                dst_row[r] = val;
                             }
                         }
                         for (c, src_row) in tile.iter().enumerate().take(j_cnt) {
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    src_row.as_ptr().cast::<T>(),
-                                    dst.add((j0 + c) * rows + i0),
-                                    i_cnt,
-                                );
-                            }
+                            let dst_off = c * rows + i0;
+                            dst_block[dst_off..dst_off + i_cnt].copy_from_slice(&src_row[..i_cnt]);
                         }
                     }
-                    j0 += TILE;
+                    i0 += TILE;
                 }
             }
         };
 
-        let row_blocks = rows.div_ceil(TILE);
+        let col_blocks = cols.div_ceil(TILE);
         let pool = crate::thread_pool::global_pool();
-        if total >= 65_536 && row_blocks >= 4 && pool.num_threads() > 1 {
-            let num_tasks = (pool.num_threads() * 4).min(row_blocks);
-            let blocks_per_task = row_blocks.div_ceil(num_tasks);
-            let actual_tasks = row_blocks.div_ceil(blocks_per_task);
-            pool.parallel_for(actual_tasks, |tid| {
+        if total >= 65_536 && col_blocks >= 4 && pool.num_threads() > 1 {
+            let num_tasks = (pool.num_threads() * 4).min(col_blocks);
+            let blocks_per_task = col_blocks.div_ceil(num_tasks);
+            let chunk_elems = blocks_per_task * TILE * rows;
+            pool.parallel_for_chunks_mut(&mut out, chunk_elems, |tid, out_chunk| {
                 let b0 = tid * blocks_per_task;
-                let b1 = (b0 + blocks_per_task).min(row_blocks);
-                transpose_row_blocks(b0, b1);
+                let b1 = (b0 + blocks_per_task).min(col_blocks);
+                transpose_col_blocks(b0, b1, out_chunk);
             });
         } else {
-            transpose_row_blocks(0, row_blocks);
+            transpose_col_blocks(0, col_blocks, &mut out);
         }
 
-        // SAFETY: Every `(j, i)` in `0..cols × 0..rows` was written exactly once.
-        unsafe {
-            out.set_len(total);
-        }
         Self {
             rows: cols,
             cols: rows,
@@ -466,16 +450,13 @@ impl<T: Scalar> Matrix<T> {
             });
         }
         let n = self.rows;
-        let ptr = self.data.as_mut_ptr();
         let mut i0 = 0;
         while i0 < n {
             let i_end = (i0 + BLOCK).min(n);
             // Diagonal tile: swap upper and lower triangles
             for i in i0..i_end {
                 for j in (i + 1)..i_end {
-                    unsafe {
-                        std::ptr::swap(ptr.add(i * n + j), ptr.add(j * n + i));
-                    }
+                    self.data.swap(i * n + j, j * n + i);
                 }
             }
             // Off-diagonal tile pairs: swap tile (i0..i_end, j0..j_end) with (j0..j_end, i0..i_end)
@@ -484,9 +465,7 @@ impl<T: Scalar> Matrix<T> {
                 let j_end = (j0 + BLOCK).min(n);
                 for i in i0..i_end {
                     for j in j0..j_end {
-                        unsafe {
-                            std::ptr::swap(ptr.add(i * n + j), ptr.add(j * n + i));
-                        }
+                        self.data.swap(i * n + j, j * n + i);
                     }
                 }
                 j0 += BLOCK;
@@ -744,17 +723,12 @@ impl<T: Ring> Matrix<T> {
             let chunk = len.div_ceil(n_chunks);
             let actual = len.div_ceil(chunk);
             let mut partials = [T::zero(); 16];
-            let p_ptr = crate::gemm::SyncMutPtr(partials.as_mut_ptr());
             let a = self.data.as_slice();
             let b = rhs.data.as_slice();
-            pool.parallel_for(actual, |tid| {
+            pool.parallel_for_chunks_mut(&mut partials[..actual], 1, |tid, slot| {
                 let start = tid * chunk;
                 let end = (start + chunk).min(len);
-                let val = T::dot_contiguous(&a[start..end], &b[start..end]);
-                unsafe {
-                    let p = p_ptr;
-                    *p.0.add(tid) = val;
-                }
+                slot[0] = T::dot_contiguous(&a[start..end], &b[start..end]);
             });
             let mut sum = T::zero();
             for &v in &partials[..actual] {

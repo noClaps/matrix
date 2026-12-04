@@ -4,7 +4,9 @@
 //! immediately once all tasks are claimed and only waits for workers that actually entered the
 //! job — never stalling on sleeping or OS-preempted workers that have no remaining work.
 
+use std::any::Any;
 use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -28,6 +30,10 @@ struct Shared {
     sleeping_workers: AtomicUsize,
     /// Signals workers to exit during `ThreadPool::drop`.
     shutdown_atomic: AtomicBool,
+    /// Set to `true` when any worker catches a panic during the active job.
+    has_panic: AtomicBool,
+    /// First panic payload caught by a worker thread during the active job.
+    worker_panic: Mutex<Option<Box<dyn Any + Send>>>,
     /// Mutex & Condvar used ONLY when workers park after their spin window expires.
     sleep_mutex: Mutex<()>,
     worker_cv: Condvar,
@@ -69,16 +75,19 @@ impl Drop for WorkerExitGuard<'_> {
 
 struct CallerCloseGuard<'a> {
     busy: &'a AtomicBool,
-    job_state: &'a AtomicUsize,
+    shared: &'a Shared,
 }
 
 impl Drop for CallerCloseGuard<'_> {
     fn drop(&mut self) {
         // Close the job gate so no late-waking worker can enter `func_ptr`, then wait
         // ONLY for workers that already entered to finish their in-flight task.
-        self.job_state.fetch_and(!OPEN_BIT, Ordering::AcqRel);
+        self.shared
+            .job_state
+            .0
+            .fetch_and(!OPEN_BIT, Ordering::AcqRel);
         let mut spins = 0u32;
-        while self.job_state.load(Ordering::Acquire) != 0 {
+        while self.shared.job_state.0.load(Ordering::Acquire) != 0 {
             if spins < 32_768 {
                 std::hint::spin_loop();
                 spins += 1;
@@ -86,7 +95,21 @@ impl Drop for CallerCloseGuard<'_> {
                 std::thread::yield_now();
             }
         }
+        let worker_panic = if self.shared.has_panic.swap(false, Ordering::AcqRel) {
+            self.shared
+                .worker_panic
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        } else {
+            None
+        };
         self.busy.store(false, Ordering::Release);
+        if let Some(payload) = worker_panic
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -94,7 +117,9 @@ impl Drop for CallerCloseGuard<'_> {
 /// and fewer than `max_workers` background workers have entered.
 #[inline]
 fn try_enter_job(job_state: &AtomicUsize, max_workers: &AtomicUsize) -> bool {
-    let mut s = job_state.load(Ordering::Relaxed);
+    // Acquire load synchronizes with caller's `job_state.store(OPEN_BIT, Release)`,
+    // establishing happens-before for reading `max_workers`.
+    let mut s = job_state.load(Ordering::Acquire);
     loop {
         if (s & OPEN_BIT) == 0 {
             return false;
@@ -103,7 +128,7 @@ fn try_enter_job(job_state: &AtomicUsize, max_workers: &AtomicUsize) -> bool {
         if active >= max_workers.load(Ordering::Relaxed) {
             return false;
         }
-        match job_state.compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed) {
+        match job_state.compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Acquire) {
             Ok(_) => return true,
             Err(actual) => s = actual,
         }
@@ -117,6 +142,7 @@ impl ThreadPool {
     /// # Panics
     /// Panics if the OS fails to spawn background worker threads.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn new(num_threads: usize) -> Self {
         let num_threads = num_threads.max(1);
         let dummy: &(dyn Fn(usize) + Sync) = &|_| {};
@@ -132,6 +158,8 @@ impl ThreadPool {
             }),
             sleeping_workers: AtomicUsize::new(0),
             shutdown_atomic: AtomicBool::new(false),
+            has_panic: AtomicBool::new(false),
+            worker_panic: Mutex::new(None),
             sleep_mutex: Mutex::new(()),
             worker_cv: Condvar::new(),
         });
@@ -198,7 +226,7 @@ impl ThreadPool {
                     let func_ptr = unsafe { *sh.meta.0.func_ptr.get() };
                     let num_tasks = sh.meta.0.num_tasks.load(Ordering::Relaxed);
 
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         loop {
                             let task_id = sh.next_task.0.fetch_add(1, Ordering::Relaxed);
                             if task_id >= num_tasks {
@@ -207,6 +235,17 @@ impl ThreadPool {
                             unsafe { (*func_ptr)(task_id) };
                         }
                     }));
+                    if let Err(payload) = res {
+                        let mut slot = sh
+                            .worker_panic
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if slot.is_none() {
+                            *slot = Some(payload);
+                        }
+                        sh.has_panic.store(true, Ordering::Release);
+                        sh.job_state.0.fetch_and(!OPEN_BIT, Ordering::AcqRel);
+                    }
                 }
             }));
         }
@@ -289,7 +328,7 @@ impl ThreadPool {
 
         let _close_guard = CallerCloseGuard {
             busy: &self.busy,
-            job_state: &self.shared.job_state.0,
+            shared: &self.shared,
         };
 
         // Publish job and open gate to workers
@@ -315,7 +354,176 @@ impl ThreadPool {
         }
         // `_close_guard` drops here, clearing `OPEN_BIT` and waiting ONLY for active workers.
     }
+
+    /// Executes `f(chunk_idx, chunk)` in parallel over disjoint `chunk_size`-element mutable
+    /// slices of `slice`, blocking until every chunk has finished.
+    ///
+    /// # Panics
+    /// Panics if `chunk_size == 0`, or propagates panics thrown by `f`.
+    pub fn parallel_for_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
+        &self,
+        slice: &mut [T],
+        chunk_size: usize,
+        f: F,
+    ) {
+        self.parallel_for_chunks_mut_capped(self.num_threads, slice, chunk_size, f);
+    }
+
+    /// Executes `f(chunk_idx, chunk)` in parallel over disjoint `chunk_size`-element mutable
+    /// slices of `slice` using at most `max_threads` participating threads.
+    pub(crate) fn parallel_for_chunks_mut_capped<T: Send, F: Fn(usize, &mut [T]) + Sync>(
+        &self,
+        max_threads: usize,
+        slice: &mut [T],
+        chunk_size: usize,
+        f: F,
+    ) {
+        assert!(chunk_size > 0, "chunk_size must be non-zero");
+        let len = slice.len();
+        if len == 0 {
+            return;
+        }
+        let num_chunks = len.div_ceil(chunk_size);
+        let base = SendMutPtr(slice.as_mut_ptr());
+        self.parallel_for_capped(max_threads, num_chunks, |tid| {
+            let start = tid * chunk_size;
+            let chunk_len = (len - start).min(chunk_size);
+            let ptr = base;
+            // SAFETY: Each `tid` in `0..num_chunks` is claimed at most once by atomic
+            // `fetch_add`, and `[tid * chunk_size .. min(len, (tid+1) * chunk_size))` are
+            // pairwise disjoint sub-slices within `slice` while `slice` is exclusively borrowed.
+            let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(start), chunk_len) };
+            f(tid, chunk);
+        });
+    }
+
+    /// Executes `f_a` over disjoint `chunk_a`-element slices of `slice_a` and `f_b` over
+    /// disjoint `chunk_b`-element slices of `slice_b` in a single parallel barrier.
+    pub(crate) fn parallel_for_two_chunks_mut<
+        T: Send,
+        FA: Fn(usize, &mut [T]) + Sync,
+        FB: Fn(usize, &mut [T]) + Sync,
+    >(
+        &self,
+        slice_a: &mut [T],
+        chunk_a: usize,
+        f_a: FA,
+        slice_b: &mut [T],
+        chunk_b: usize,
+        f_b: FB,
+    ) {
+        assert!(chunk_a > 0 && chunk_b > 0, "chunk size must be non-zero");
+        let len_a = slice_a.len();
+        let len_b = slice_b.len();
+        let count_a = len_a.div_ceil(chunk_a);
+        let count_b = len_b.div_ceil(chunk_b);
+        let total = count_a + count_b;
+        if total == 0 {
+            return;
+        }
+        let base_a = SendMutPtr(slice_a.as_mut_ptr());
+        let base_b = SendMutPtr(slice_b.as_mut_ptr());
+        self.parallel_for(total, |tid| {
+            if tid < count_a {
+                let start = tid * chunk_a;
+                let chunk_len = (len_a - start).min(chunk_a);
+                let ptr = base_a;
+                // SAFETY: `tid` is unique in `0..count_a`; chunks are pairwise disjoint in `slice_a`.
+                let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(start), chunk_len) };
+                f_a(tid, chunk);
+            } else {
+                let b_tid = tid - count_a;
+                let start = b_tid * chunk_b;
+                let chunk_len = (len_b - start).min(chunk_b);
+                let ptr = base_b;
+                // SAFETY: `b_tid` is unique in `0..count_b`; chunks are pairwise disjoint in `slice_b`.
+                let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(start), chunk_len) };
+                f_b(b_tid, chunk);
+            }
+        });
+    }
+
+    /// Allocates a `Vec<T>` of length `len` without zero-filling and initializes it in parallel
+    /// across disjoint `chunk_size`-element [`ChunkWriter`] slabs using at most `max_threads`
+    /// participating threads.
+    ///
+    /// # Panics
+    /// Panics if `chunk_size == 0`, if `f` panics on any thread, or if any chunk fails to
+    /// initialize all of its elements.
+    pub(crate) fn parallel_init_vec_capped<
+        T: Copy + Send,
+        F: Fn(usize, &mut ChunkWriter<'_, T>) + Sync,
+    >(
+        &self,
+        max_threads: usize,
+        len: usize,
+        chunk_size: usize,
+        f: F,
+    ) -> Vec<T> {
+        assert!(chunk_size > 0, "chunk_size must be non-zero");
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<T> = Vec::with_capacity(len);
+        let spare = &mut out.spare_capacity_mut()[..len];
+        self.parallel_for_chunks_mut_capped(max_threads, spare, chunk_size, |tid, chunk| {
+            let expected = chunk.len();
+            let mut writer = ChunkWriter {
+                buf: chunk,
+                written: 0,
+            };
+            f(tid, &mut writer);
+            assert_eq!(
+                writer.written, expected,
+                "parallel_init_vec_capped chunk {tid} initialized {} of {expected} elements",
+                writer.written
+            );
+        });
+        // SAFETY: `parallel_for_chunks_mut_capped` only returns normally if every chunk ran to
+        // completion without panicking (worker panics are propagated), and each chunk asserted
+        // `writer.written == chunk.len()` via sequential `MaybeUninit::write`.
+        unsafe {
+            out.set_len(len);
+        }
+        out
+    }
 }
+
+/// Safe sequential initializer for a disjoint `&mut [MaybeUninit<T>]` chunk.
+pub(crate) struct ChunkWriter<'a, T> {
+    buf: &'a mut [MaybeUninit<T>],
+    written: usize,
+}
+
+impl<T> ChunkWriter<'_, T> {
+    #[inline]
+    pub(crate) fn push(&mut self, val: T) {
+        self.buf[self.written].write(val);
+        self.written += 1;
+    }
+
+    #[inline]
+    pub(crate) fn write_mapped<U: Copy, F: Fn(U) -> T>(&mut self, src: &[U], f: F) {
+        let end = self.written + src.len();
+        for (slot, &val) in self.buf[self.written..end].iter_mut().zip(src) {
+            slot.write(f(val));
+        }
+        self.written = end;
+    }
+}
+
+struct SendMutPtr<T>(*mut T);
+impl<T> Copy for SendMutPtr<T> {}
+impl<T> Clone for SendMutPtr<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+// SAFETY: Used exclusively inside `parallel_for_*_chunks_mut` where each task receives
+// a strictly disjoint `&mut [T]` slice of the exclusively borrowed parent slice.
+unsafe impl<T: Send> Send for SendMutPtr<T> {}
+unsafe impl<T: Send> Sync for SendMutPtr<T> {}
 
 impl Drop for ThreadPool {
     fn drop(&mut self) {

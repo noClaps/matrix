@@ -1,6 +1,7 @@
 use crate::error::{MatrixError, Result};
-use crate::gemm::{SyncMutPtr, gemm_raw};
+use crate::gemm::gemm_sub;
 use crate::matrix::Matrix;
+use crate::submat::{SubMatMut, SubMatRef};
 use crate::thread_pool::global_pool;
 use crate::traits::PivotNorm;
 
@@ -36,14 +37,10 @@ pub struct Lu<T> {
     singular: bool,
 }
 
-/// Applies row swaps `ipiv[0..k]` (each relative to `base`) to `ncols` contiguous columns at `base`.
+/// Applies row swaps `ipiv[0..k]` to `a`.
 /// Parallelizes across independent column slabs when the swap volume is large.
-unsafe fn apply_row_swaps<T: Copy + Send + Sync>(
-    base: *mut T,
-    ld: usize,
-    ncols: usize,
-    ipiv: &[usize],
-) {
+fn apply_row_swaps<T: Copy + Send + Sync>(mut a: SubMatMut<'_, T>, ipiv: &[usize]) {
+    let ncols = a.cols();
     if ncols == 0 || ipiv.is_empty() {
         return;
     }
@@ -54,207 +51,105 @@ unsafe fn apply_row_swaps<T: Copy + Send + Sync>(
 
     let pool = global_pool();
     if ncols >= 128 && swap_count * ncols >= 8192 && pool.num_threads() > 1 {
-        let base_sync = SyncMutPtr(base);
         let num_tasks = pool.num_threads().min(ncols.div_ceil(64));
         let col_chunk = ncols.div_ceil(num_tasks);
-        let actual = ncols.div_ceil(col_chunk);
-        pool.parallel_for(actual, |tid| {
-            let c0 = tid * col_chunk;
-            let len = (ncols - c0).min(col_chunk);
-            let bs = base_sync;
-            let bp = bs.0;
+        a.par_for_col_chunks_mut(col_chunk, |_, mut slab| {
             for (j, &piv) in ipiv.iter().enumerate() {
                 if piv != j {
-                    let r1 = unsafe { std::slice::from_raw_parts_mut(bp.add(j * ld + c0), len) };
-                    let r2 = unsafe { std::slice::from_raw_parts_mut(bp.add(piv * ld + c0), len) };
-                    r1.swap_with_slice(r2);
+                    slab.swap_rows(j, piv);
                 }
             }
         });
     } else {
         for (j, &piv) in ipiv.iter().enumerate() {
             if piv != j {
-                let r1 = unsafe { std::slice::from_raw_parts_mut(base.add(j * ld), ncols) };
-                let r2 = unsafe { std::slice::from_raw_parts_mut(base.add(piv * ld), ncols) };
-                r1.swap_with_slice(r2);
+                a.swap_rows(j, piv);
             }
         }
     }
 }
 
 /// Solves `L * X = B` in place (`B <- L^{-1} * B`) where `L` is `k × k` unit lower-triangular
-/// and `B` is `k × n` (both row-major with row stride `ld`, disjoint submatrices).
-#[allow(clippy::too_many_lines)]
-unsafe fn trsm_left_unit_lower<T: PivotNorm>(
-    l_ptr: *const T,
-    b_ptr: *mut T,
-    ld: usize,
-    k: usize,
-    n: usize,
-) {
+/// and `B` is `k × n` (both row-major, disjoint submatrices).
+#[allow(clippy::many_single_char_names)]
+fn trsm_left_unit_lower<T: PivotNorm>(l: SubMatRef<'_, T>, mut b: SubMatMut<'_, T>) {
     const BASE: usize = 32;
+    let k = b.rows();
+    let n = b.cols();
+    debug_assert_eq!((k, k), (l.rows(), l.cols()));
     if k <= 1 || n == 0 {
         return;
     }
     if k <= BASE {
-        let pool = global_pool();
-        if n >= 64 && k * n >= 4096 && pool.num_threads() > 1 {
-            let l_sync = SyncMutPtr(l_ptr.cast_mut());
-            let b_sync = SyncMutPtr(b_ptr);
-            let num_tasks = (pool.num_threads() * 2).min(n.div_ceil(32));
-            let col_chunk = n.div_ceil(num_tasks);
-            let actual = n.div_ceil(col_chunk);
-            pool.parallel_for(actual, |tid| {
-                let c0 = tid * col_chunk;
-                let c1 = (c0 + col_chunk).min(n);
-                let len = c1 - c0;
-                let l_s = l_sync;
-                let b_s = b_sync;
-                let lp: *const T = l_s.0.cast_const();
-                let bp: *mut T = b_s.0;
-                for i in 1..k {
-                    let dst = unsafe { std::slice::from_raw_parts_mut(bp.add(i * ld + c0), len) };
-                    let mut p = 0;
-                    while p + 4 <= i {
-                        let a = unsafe {
-                            [
-                                -*lp.add(i * ld + p),
-                                -*lp.add(i * ld + p + 1),
-                                -*lp.add(i * ld + p + 2),
-                                -*lp.add(i * ld + p + 3),
-                            ]
-                        };
-                        unsafe {
-                            let s0 = std::slice::from_raw_parts(bp.add(p * ld + c0), len);
-                            let s1 = std::slice::from_raw_parts(bp.add((p + 1) * ld + c0), len);
-                            let s2 = std::slice::from_raw_parts(bp.add((p + 2) * ld + c0), len);
-                            let s3 = std::slice::from_raw_parts(bp.add((p + 3) * ld + c0), len);
-                            T::axpy4_contiguous(a, s0, s1, s2, s3, dst);
-                        }
-                        p += 4;
-                    }
-                    while p < i {
-                        let lip = unsafe { *lp.add(i * ld + p) };
-                        if !lip.is_zero() {
-                            let src =
-                                unsafe { std::slice::from_raw_parts(bp.add(p * ld + c0), len) };
-                            T::axpy_contiguous(-lip, src, dst);
-                        }
-                        p += 1;
-                    }
-                }
-            });
-        } else {
+        let solve_slab = |mut slab: SubMatMut<'_, T>| {
             for i in 1..k {
-                let dst = unsafe { std::slice::from_raw_parts_mut(b_ptr.add(i * ld), n) };
+                let (prev, mut rest) = slab.rb_mut().split_at_row_mut(i);
+                let dst = rest.row_mut(0);
+                let l_row = l.row(i);
                 let mut p = 0;
                 while p + 4 <= i {
-                    let a = unsafe {
-                        [
-                            -*l_ptr.add(i * ld + p),
-                            -*l_ptr.add(i * ld + p + 1),
-                            -*l_ptr.add(i * ld + p + 2),
-                            -*l_ptr.add(i * ld + p + 3),
-                        ]
-                    };
-                    unsafe {
-                        let s0 = std::slice::from_raw_parts(b_ptr.add(p * ld), n);
-                        let s1 = std::slice::from_raw_parts(b_ptr.add((p + 1) * ld), n);
-                        let s2 = std::slice::from_raw_parts(b_ptr.add((p + 2) * ld), n);
-                        let s3 = std::slice::from_raw_parts(b_ptr.add((p + 3) * ld), n);
-                        T::axpy4_contiguous(a, s0, s1, s2, s3, dst);
-                    }
+                    let a = [-l_row[p], -l_row[p + 1], -l_row[p + 2], -l_row[p + 3]];
+                    T::axpy4_contiguous(
+                        a,
+                        prev.row(p),
+                        prev.row(p + 1),
+                        prev.row(p + 2),
+                        prev.row(p + 3),
+                        dst,
+                    );
                     p += 4;
                 }
                 while p < i {
-                    let lip = unsafe { *l_ptr.add(i * ld + p) };
+                    let lip = l_row[p];
                     if !lip.is_zero() {
-                        let src = unsafe { std::slice::from_raw_parts(b_ptr.add(p * ld), n) };
-                        T::axpy_contiguous(-lip, src, dst);
+                        T::axpy_contiguous(-lip, prev.row(p), dst);
                     }
                     p += 1;
                 }
             }
+        };
+
+        let pool = global_pool();
+        if n >= 64 && k * n >= 4096 && pool.num_threads() > 1 {
+            let num_tasks = (pool.num_threads() * 2).min(n.div_ceil(32));
+            let col_chunk = n.div_ceil(num_tasks);
+            b.par_for_col_chunks_mut(col_chunk, |_, slab| solve_slab(slab));
+        } else {
+            solve_slab(b);
         }
         return;
     }
 
     // Recursive Level-3 TRSM: split L into L00 (k1×k1), L10 (k2×k1), L11 (k2×k2)
     let k1 = ((k / 2) & !7).max(8);
-    let k2 = k - k1;
-    let l00 = l_ptr;
-    let l10 = unsafe { l_ptr.add(k1 * ld) };
-    let l11 = unsafe { l_ptr.add(k1 * ld + k1) };
-    let b0 = b_ptr;
-    let b1 = unsafe { b_ptr.add(k1 * ld) };
+    let (l_top, l_bot) = l.split_at_row(k1);
+    let (l00, _) = l_top.split_at_col(k1);
+    let (l10, l11) = l_bot.split_at_col(k1);
+    let (mut b0, mut b1) = b.split_at_row_mut(k1);
 
     // 1. B0 = L00^{-1} * B0
-    unsafe {
-        trsm_left_unit_lower(l00, b0, ld, k1, n);
-    }
+    trsm_left_unit_lower(l00, b0.rb_mut());
     // 2. B1 -= L10 * B0
-    unsafe {
-        gemm_raw(
-            k2,
-            n,
-            k1,
-            -T::one(),
-            l10,
-            ld,
-            1,
-            b0.cast_const(),
-            ld,
-            1,
-            T::one(),
-            b1,
-            ld,
-            1,
-        );
-    }
+    gemm_sub(-T::one(), l10, b0.as_ref(), T::one(), b1.rb_mut());
     // 3. B1 = L11^{-1} * B1
-    unsafe {
-        trsm_left_unit_lower(l11, b1, ld, k2, n);
-    }
+    trsm_left_unit_lower(l11, b1);
 }
 
-/// Unblocked LU panel factorization on an `m × n` panel (`m >= n`, `n <= BASE`) at `base` (stride `ld`).
-/// Packs tall strided panels into a contiguous L1-resident scratch buffer so pivot search,
-/// row swaps, and rank-1 updates avoid power-of-2 L1 set conflicts and TLB misses.
-#[allow(clippy::too_many_arguments)]
-unsafe fn lu_panel_unblocked<T: PivotNorm>(
-    base: *mut T,
-    ld: usize,
-    m: usize,
-    n: usize,
+/// Core unblocked LU panel factorization on an `m × n` row-major `SubMatMut`.
+fn lu_panel_core<T: PivotNorm>(
+    mut panel: SubMatMut<'_, T>,
     tol: f64,
     ipiv: &mut [usize],
     singular: &mut bool,
-    panel_buf: &mut Vec<T>,
 ) {
-    // Pack into compact m × n scratch when matrix stride is large relative to panel width
-    let use_compact = ld >= 64 && m >= 32;
-    let (ptr, stride) = if use_compact {
-        let need = m * n;
-        if panel_buf.len() < need {
-            panel_buf.resize(need, T::zero());
-        }
-        let dst = panel_buf.as_mut_ptr();
-        for r in 0..m {
-            unsafe {
-                std::ptr::copy_nonoverlapping(base.add(r * ld), dst.add(r * n), n);
-            }
-        }
-        (dst, n)
-    } else {
-        (base, ld)
-    };
-
+    let m = panel.rows();
+    let n = panel.cols();
     for (j, ipiv_slot) in ipiv.iter_mut().enumerate().take(n) {
         // Find pivot in rows j..m
         let mut piv_row = j;
-        let mut piv_val = unsafe { (*ptr.add(j * stride + j)).pivot_norm() };
+        let mut piv_val = panel.get(j, j).pivot_norm();
         for i in (j + 1)..m {
-            let v = unsafe { (*ptr.add(i * stride + j)).pivot_norm() };
+            let v = panel.get(i, j).pivot_norm();
             if v > piv_val {
                 piv_val = v;
                 piv_row = i;
@@ -266,122 +161,117 @@ unsafe fn lu_panel_unblocked<T: PivotNorm>(
             continue;
         }
         if piv_row != j {
-            let r1 = unsafe { std::slice::from_raw_parts_mut(ptr.add(j * stride), n) };
-            let r2 = unsafe { std::slice::from_raw_parts_mut(ptr.add(piv_row * stride), n) };
-            r1.swap_with_slice(r2);
+            panel.swap_rows(j, piv_row);
         }
 
-        let inv_piv = unsafe { (*ptr.add(j * stride + j)).inv() };
+        let inv_piv = panel.get(j, j).inv();
         let rem_cols = n - (j + 1);
+        let (top, mut bot) = panel.rb_mut().split_at_row_mut(j + 1);
+        let bot_rows = bot.rows();
         if rem_cols == 0 {
-            for i in (j + 1)..m {
-                unsafe {
-                    *ptr.add(i * stride + j) *= inv_piv;
-                }
+            for i in 0..bot_rows {
+                *bot.get_mut(i, j) *= inv_piv;
             }
         } else {
-            let u_row =
-                unsafe { std::slice::from_raw_parts(ptr.add(j * stride + j + 1), rem_cols) };
-            for i in (j + 1)..m {
-                let lij = unsafe {
-                    let p = ptr.add(i * stride + j);
-                    *p *= inv_piv;
-                    *p
-                };
+            let u_row = &top.row(j)[j + 1..];
+            for i in 0..bot_rows {
+                let row = bot.row_mut(i);
+                row[j] *= inv_piv;
+                let lij = row[j];
                 if !lij.is_zero() {
-                    let a_row = unsafe {
-                        std::slice::from_raw_parts_mut(ptr.add(i * stride + j + 1), rem_cols)
-                    };
-                    T::axpy_contiguous(-lij, u_row, a_row);
+                    T::axpy_contiguous(-lij, u_row, &mut row[j + 1..]);
                 }
-            }
-        }
-    }
-
-    if use_compact {
-        let src = panel_buf.as_ptr();
-        for r in 0..m {
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.add(r * n), base.add(r * ld), n);
             }
         }
     }
 }
 
+/// Unblocked LU panel factorization on an `m × n` panel (`m >= n`, `n <= BASE`).
+/// Packs tall strided panels into a contiguous L1-resident scratch buffer so pivot search,
+/// row swaps, and rank-1 updates avoid power-of-2 L1 set conflicts and TLB misses.
+fn lu_panel_unblocked<T: PivotNorm>(
+    mut base: SubMatMut<'_, T>,
+    tol: f64,
+    ipiv: &mut [usize],
+    singular: &mut bool,
+    panel_buf: &mut Vec<T>,
+) {
+    let m = base.rows();
+    let n = base.cols();
+    let ld = base.row_stride();
+
+    // Pack into compact m × n scratch when matrix stride is large relative to panel width
+    if ld >= 64 && m >= 32 {
+        let need = m * n;
+        if panel_buf.len() < need {
+            panel_buf.resize(need, T::zero());
+        }
+        for r in 0..m {
+            panel_buf[r * n..(r + 1) * n].copy_from_slice(base.row(r));
+        }
+        lu_panel_core(
+            SubMatMut::from_row_major(&mut panel_buf[..need], m, n, n),
+            tol,
+            ipiv,
+            singular,
+        );
+        for r in 0..m {
+            base.row_mut(r)
+                .copy_from_slice(&panel_buf[r * n..(r + 1) * n]);
+        }
+    } else {
+        lu_panel_core(base, tol, ipiv, singular);
+    }
+}
+
 /// Toledo's recursive partial-pivoted LU factorization on an `m × n` submatrix (`m >= n`).
-#[allow(clippy::too_many_arguments)]
-unsafe fn lu_rec<T: PivotNorm>(
-    base: *mut T,
-    ld: usize,
-    m: usize,
-    n: usize,
+fn lu_rec<T: PivotNorm>(
+    a: SubMatMut<'_, T>,
     tol: f64,
     ipiv: &mut [usize],
     singular: &mut bool,
     panel_buf: &mut Vec<T>,
 ) {
     const BASE: usize = 16;
+    let n = a.cols();
     if n == 0 {
         return;
     }
     if n <= BASE {
-        unsafe {
-            lu_panel_unblocked(base, ld, m, n, tol, ipiv, singular, panel_buf);
-        }
+        lu_panel_unblocked(a, tol, ipiv, singular, panel_buf);
         return;
     }
 
     let n1 = ((n / 2) & !7).max(8);
-    let n2 = n - n1;
+    let (mut left, mut right) = a.split_at_col_mut(n1);
 
     // 1. Factor left m × n1 panel recursively
-    unsafe {
-        lu_rec(base, ld, m, n1, tol, &mut ipiv[..n1], singular, panel_buf);
-    }
+    lu_rec(left.rb_mut(), tol, &mut ipiv[..n1], singular, panel_buf);
 
     // 2. Apply left pivots to right m × n2 columns
-    let right_top = unsafe { base.add(n1) };
-    unsafe {
-        apply_row_swaps(right_top, ld, n2, &ipiv[..n1]);
-    }
+    apply_row_swaps(right.rb_mut(), &ipiv[..n1]);
+
+    // Split left into [L11; L21] and right into [U12; A22]
+    let (l11, mut l21) = left.split_at_row_mut(n1);
+    let (mut u12, mut a22) = right.split_at_row_mut(n1);
 
     // 3. Solve U12 = L11^{-1} * A12 (n1 × n2)
-    unsafe {
-        trsm_left_unit_lower(base.cast_const(), right_top, ld, n1, n2);
-    }
+    trsm_left_unit_lower(l11.as_ref(), u12.rb_mut());
 
     // 4. Trailing GEMM update: A22 -= L21 * U12 ((m - n1) × n2, inner n1)
-    let m2 = m - n1;
-    let l21 = unsafe { base.add(n1 * ld) };
-    let a22 = unsafe { base.add(n1 * ld + n1) };
-    unsafe {
-        gemm_raw(
-            m2,
-            n2,
-            n1,
-            -T::one(),
-            l21.cast_const(),
-            ld,
-            1,
-            right_top.cast_const(),
-            ld,
-            1,
-            T::one(),
-            a22,
-            ld,
-            1,
-        );
-    }
+    gemm_sub(
+        -T::one(),
+        l21.as_ref(),
+        u12.as_ref(),
+        T::one(),
+        a22.rb_mut(),
+    );
 
     // 5. Factor right-bottom m2 × n2 panel recursively
-    unsafe {
-        lu_rec(a22, ld, m2, n2, tol, &mut ipiv[n1..n], singular, panel_buf);
-    }
+    lu_rec(a22, tol, &mut ipiv[n1..n], singular, panel_buf);
 
     // 6. Apply right pivots to left-bottom L21 (m2 × n1), and shift right ipiv to local frame
-    unsafe {
-        apply_row_swaps(l21, ld, n1, &ipiv[n1..n]);
-    }
+    apply_row_swaps(l21.rb_mut(), &ipiv[n1..n]);
     for p in &mut ipiv[n1..n] {
         *p += n1;
     }
@@ -455,18 +345,13 @@ impl<T: PivotNorm> Lu<T> {
 
         let mut ipiv = vec![0usize; n];
         let mut panel_buf = Vec::new();
-        unsafe {
-            lu_rec(
-                factors.as_mut_slice().as_mut_ptr(),
-                n,
-                n,
-                n,
-                tol,
-                &mut ipiv,
-                &mut singular,
-                &mut panel_buf,
-            );
-        }
+        lu_rec(
+            SubMatMut::from_matrix(&mut factors),
+            tol,
+            &mut ipiv,
+            &mut singular,
+            &mut panel_buf,
+        );
 
         for (j, &piv) in ipiv.iter().enumerate() {
             if piv != j {

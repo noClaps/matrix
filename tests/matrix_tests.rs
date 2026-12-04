@@ -893,3 +893,80 @@ fn test_diagonal_and_square_fast_paths() {
         1e-12,
     );
 }
+
+#[test]
+fn test_safety_and_panic_propagation() {
+    use matrix::ThreadPool;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Worker panics must propagate to the caller instead of being silently swallowed,
+    //    and the pool must remain usable for subsequent jobs.
+    let pool = ThreadPool::new(4);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.parallel_for(64, |tid| {
+            assert!(tid != 37, "boom from worker");
+        });
+    }));
+    assert!(panicked.is_err(), "worker panic must propagate to caller");
+
+    let count = AtomicUsize::new(0);
+    pool.parallel_for(32, |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(count.load(Ordering::Relaxed), 32);
+
+    // 2. parallel_for_chunks_mut distributes disjoint slices safely
+    let mut buf = vec![0usize; 100];
+    pool.parallel_for_chunks_mut(&mut buf, 13, |cid, chunk| {
+        for (i, slot) in chunk.iter_mut().enumerate() {
+            *slot = cid * 1000 + i;
+        }
+    });
+    for (idx, &val) in buf.iter().enumerate() {
+        assert_eq!(val, (idx / 13) * 1000 + (idx % 13));
+    }
+
+    // 3. Safe Ring SIMD methods must validate slice lengths even in --release
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut y = [0.0f64; 3];
+            let _ = f64::symv_lower_row(&[1.0; 4], &[1.0; 4], &mut y, 1.0);
+        })
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _ = f64::dot4_contiguous(&[1.0; 2], &[1.0; 4], &[1.0; 4], &[1.0; 4], &[1.0; 4]);
+        })
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut y = [0.0f64; 4];
+            f64::axpy4_contiguous([1.0; 4], &[1.0; 2], &[1.0; 4], &[1.0; 4], &[1.0; 4], &mut y);
+        })
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut strip = [[0.0f64; 8]; 4];
+            f64::apply_givens_8_batch(&mut strip, &[(0, 4, 1.0, 0.0)]);
+        })
+        .is_err()
+    );
+
+    // 4. Large parallel transpose & Kronecker correctness
+    let rect = rand_f64(260, 275, 4242);
+    let tr = rect.transpose();
+    assert_eq!(tr.shape(), (275, 260));
+    for r in 0..rect.rows() {
+        for c in 0..rect.cols() {
+            assert_eq!(tr[(c, r)], rect[(r, c)]);
+        }
+    }
+    let ka = rand_f64(16, 16, 4243);
+    let kb = rand_f64(16, 16, 4244);
+    let kron = ka.kron(&kb);
+    assert_eq!(kron.shape(), (256, 256));
+    assert!((kron[(3 * 16 + 5, 7 * 16 + 11)] - ka[(3, 7)] * kb[(5, 11)]).abs() < 1e-12);
+}
