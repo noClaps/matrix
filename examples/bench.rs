@@ -226,9 +226,14 @@ fn bench_square_matrix() {
     });
     // exp = 10 (binary 1010): 3 squarings + 1 multiply = 4 GEMMs
     let flops_pow = 4.0 * 2.0 * (pn as f64).powi(3);
-    bench("SquareMatrix pow(10) 256x256 (4 GEMMs)", 10, flops_pow, || {
-        black_box(pmat.pow(10));
-    });
+    bench(
+        "SquareMatrix pow(10) 256x256 (4 GEMMs)",
+        10,
+        flops_pow,
+        || {
+            black_box(pmat.pow(10));
+        },
+    );
 
     let mut tp = SquareMatrix::from_fn(1024, |r, c| (r + c) as f64 * 0.001);
     bench("SquareMatrix transpose_in_place 1024x1024", 10, 0.0, || {
@@ -241,12 +246,9 @@ fn bench_square_matrix() {
         black_box(sym.is_symmetric());
     });
 
-    let small3 = SquareMatrix::from_rows(&[
-        &[4.0f64, 2.0, 1.0],
-        &[2.0, 5.0, 3.0],
-        &[1.0, 3.0, 6.0],
-    ])
-    .unwrap();
+    let small3 =
+        SquareMatrix::from_rows(&[&[4.0f64, 2.0, 1.0], &[2.0, 5.0, 3.0], &[1.0, 3.0, 6.0]])
+            .unwrap();
     let reps = 1_000_000usize;
     bench("SquareMatrix det 3x3 x 1,000,000", 5, 0.0, || {
         let mut acc = 0.0f64;
@@ -256,9 +258,8 @@ fn bench_square_matrix() {
         black_box(acc);
     });
 
-    let mut diag_dom = SquareMatrix::from_fn(n, |r, c| {
-        (((r * 37 + c * 13) % 97) as f64 - 48.0) * 0.02
-    });
+    let mut diag_dom =
+        SquareMatrix::from_fn(n, |r, c| (((r * 37 + c * 13) % 97) as f64 - 48.0) * 0.02);
     for i in 0..n {
         diag_dom[(i, i)] += n as f64;
     }

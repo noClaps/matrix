@@ -8,8 +8,8 @@
 use std::ops::{Add, AddAssign, Mul, MulAssign, Sub, SubAssign};
 
 use matrix::{
-    Axis, Cholesky, Complex, Lu, Matrix, MatrixError, Qr, Ring, SMatrix, Scalar, SquareMatrix,
-    Svd, SymmetricEigen, gemm_views, matmul_views,
+    Axis, Cholesky, Complex, Lu, Matrix, MatrixError, Qr, Ring, SMatrix, Scalar, SquareMatrix, Svd,
+    SymmetricEigen, gemm_views, matmul_views,
 };
 
 // Deterministic pseudo-random generator (zero dependencies)
@@ -1280,12 +1280,8 @@ fn test_square_matrix_pow_and_custom_ring() {
     assert_eq!(fib.pow(10).as_slice(), &[89, 55, 55, 34]);
 
     // Compare binary exponentiation against repeated multiplication for f64
-    let m = SquareMatrix::from_rows(&[
-        &[0.5f64, -0.2, 0.1],
-        &[0.3, 0.7, -0.4],
-        &[-0.1, 0.2, 0.6],
-    ])
-    .unwrap();
+    let m = SquareMatrix::from_rows(&[&[0.5f64, -0.2, 0.1], &[0.3, 0.7, -0.4], &[-0.1, 0.2, 0.6]])
+        .unwrap();
     let mut repeated = SquareMatrix::eye(3);
     for e in 0..=9u32 {
         let p = m.pow(e);
