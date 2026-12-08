@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use faer::linalg::matmul::matmul as faer_matmul;
 use faer::{Accum, Mat as FaerMat, Par, Side};
 use glam::{DMat4, Mat4};
-use matrix::{Matrix, SMatrix, matmul_views};
+use matrix::{Matrix, SMatrix, SquareMatrix, matmul_views};
 use nalgebra::{DMatrix, Matrix4};
 use ndarray::Array2;
 
@@ -353,10 +353,184 @@ fn bench_linalg_f64() {
     println!("{:<24} | {:<14} | {:<14} | {:<14}", "Kronecker 64² ⊗ 64²", fmt_ms(t_m), "n/a", fmt_ms(t_n));
 }
 
+fn bench_square_matrix_f64() {
+    println!("\n=== [5] SquareMatrix Operations (f64, lower is better) ===");
+    println!(
+        "{:<26} | {:<14} | {:<14} | {:<14}",
+        "Operation", "matrix (this)", "faer", "nalgebra"
+    );
+    println!("{}", "-".repeat(76));
+
+    // 512x512 GEMM, determinant, and inverse
+    let n = 512usize;
+    let mut dd = SquareMatrix::from_fn(n, |r, c| {
+        (((r * 37 + c * 13) % 97) as f64 - 48.0) * 0.02
+    });
+    for i in 0..n {
+        dd[(i, i)] += n as f64;
+    }
+    let fa_dd = FaerMat::from_fn(n, n, |r, c| dd[(r, c)]);
+    let na_dd = DMatrix::from_row_slice(n, n, dd.as_slice());
+
+    // Determinant 512x512
+    let t_m = bench_best(5, || {
+        black_box(dd.det());
+    });
+    let t_f = bench_best(5, || {
+        black_box(fa_dd.determinant());
+    });
+    let t_n = bench_best(5, || {
+        black_box(na_dd.determinant());
+    });
+    println!(
+        "{:<26} | {:<14} | {:<14} | {:<14}",
+        "Det 512x512",
+        fmt_ms(t_m),
+        fmt_ms(t_f),
+        fmt_ms(t_n)
+    );
+
+    // Determinant 3x3 x 1,000,000
+    let sq3 = SquareMatrix::from_rows(&[
+        &[4.0f64, 2.0, 1.0],
+        &[2.0, 5.0, 3.0],
+        &[1.0, 3.0, 6.0],
+    ])
+    .unwrap();
+    let fa3 = FaerMat::from_fn(3, 3, |r, c| sq3[(r, c)]);
+    let na3 = DMatrix::from_row_slice(3, 3, sq3.as_slice());
+    let reps = 1_000_000usize;
+    let t_m = bench_best(5, || {
+        let mut acc = 0.0f64;
+        for _ in 0..reps {
+            acc += black_box(&sq3).det();
+        }
+        black_box(acc);
+    });
+    let t_f = bench_best(5, || {
+        let mut acc = 0.0f64;
+        for _ in 0..reps {
+            acc += black_box(&fa3).determinant();
+        }
+        black_box(acc);
+    });
+    let t_n = bench_best(5, || {
+        let mut acc = 0.0f64;
+        for _ in 0..reps {
+            acc += black_box(&na3).determinant();
+        }
+        black_box(acc);
+    });
+    println!(
+        "{:<26} | {:<14} | {:<14} | {:<14}",
+        "Det 3x3 (1M iters)",
+        fmt_ms(t_m),
+        fmt_ms(t_f),
+        fmt_ms(t_n)
+    );
+
+    // Matrix Inverse 512x512
+    use faer::linalg::solvers::DenseSolveCore;
+    let t_m = bench_best(3, || {
+        black_box(dd.inverse().unwrap());
+    });
+    let t_f = bench_best(3, || {
+        black_box(fa_dd.partial_piv_lu().inverse());
+    });
+    let t_n = bench_best(3, || {
+        black_box(na_dd.clone().try_inverse().unwrap());
+    });
+    println!(
+        "{:<26} | {:<14} | {:<14} | {:<14}",
+        "Inverse 512x512",
+        fmt_ms(t_m),
+        fmt_ms(t_f),
+        fmt_ms(t_n)
+    );
+
+    // Matrix Power pow(10) 256x256
+    let pn = 256usize;
+    let pmat = SquareMatrix::from_fn(pn, |r, c| {
+        if r == c {
+            0.99
+        } else {
+            (((r * 13 + c * 7) % 17) as f64 - 8.0) * 1e-4
+        }
+    });
+    let na_pmat = DMatrix::from_row_slice(pn, pn, pmat.as_slice());
+    let t_m = bench_best(10, || {
+        black_box(pmat.pow(10));
+    });
+    let t_n = bench_best(10, || {
+        black_box(na_pmat.pow(10));
+    });
+    println!(
+        "{:<26} | {:<14} | {:<14} | {:<14}",
+        "pow(10) 256x256",
+        fmt_ms(t_m),
+        "n/a",
+        fmt_ms(t_n)
+    );
+
+    // In-place transpose 1024x1024
+    let mut tp = SquareMatrix::from_fn(1024, |r, c| (r + c) as f64 * 0.001);
+    let mut na_tp = DMatrix::from_row_slice(1024, 1024, tp.as_slice());
+    let t_m = bench_best(10, || {
+        tp.transpose_in_place();
+        black_box(&tp);
+    });
+    let t_n = bench_best(10, || {
+        na_tp.transpose_mut();
+        black_box(&na_tp);
+    });
+    println!(
+        "{:<26} | {:<14} | {:<14} | {:<14}",
+        "Transpose in-place 1024²",
+        fmt_ms(t_m),
+        "n/a",
+        fmt_ms(t_n)
+    );
+
+    // Trace 1024x1024 x 10,000
+    let sym = SquareMatrix::from_fn(1024, |r, c| (r.min(c) * 1024 + r.max(c)) as f64);
+    let fa_sym = FaerMat::from_fn(1024, 1024, |r, c| sym[(r, c)]);
+    let na_sym = DMatrix::from_row_slice(1024, 1024, sym.as_slice());
+    let trace_reps = 10_000usize;
+    let t_m = bench_best(5, || {
+        let mut acc = 0.0f64;
+        for _ in 0..trace_reps {
+            acc += black_box(&sym).trace();
+        }
+        black_box(acc);
+    });
+    let t_f = bench_best(5, || {
+        let mut acc = 0.0f64;
+        for _ in 0..trace_reps {
+            acc += black_box(&fa_sym).diagonal().column_vector().sum();
+        }
+        black_box(acc);
+    });
+    let t_n = bench_best(5, || {
+        let mut acc = 0.0f64;
+        for _ in 0..trace_reps {
+            acc += black_box(&na_sym).trace();
+        }
+        black_box(acc);
+    });
+    println!(
+        "{:<26} | {:<14} | {:<14} | {:<14}",
+        "Trace 1024² (10k iters)",
+        fmt_ms(t_m),
+        fmt_ms(t_f),
+        fmt_ms(t_n)
+    );
+}
+
 fn main() {
     println!("Head-to-Head Rust Matrix Benchmark Comparison (arch: {})\n", std::env::consts::ARCH);
     bench_gemm_f32();
     bench_gemm_f64();
     bench_small_4x4();
     bench_linalg_f64();
+    bench_square_matrix_f64();
 }

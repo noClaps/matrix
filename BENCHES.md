@@ -50,6 +50,17 @@ Run via the standalone [bench-compare](bench-compare/) crate (kept separate from
 | SVD `256×256` | **4.227 ms** | 6.862 ms | 35.101 ms |
 | Kronecker `64² ⊗ 64²` | 1.954 ms | n/a | **1.949 ms** |
 
+### `SquareMatrix` Operations (`f64`, ms — lower is better)
+
+| Operation | `matrix::SquareMatrix` | `faer` | `nalgebra` |
+|---|---:|---:|---:|
+| Det `512×512` | **1.530 ms** | 2.487 ms | 9.444 ms |
+| Det `3×3` (1M iters) | **2.054 ms** | 111.766 ms | 2.103 ms |
+| Inverse `512×512` | 21.599 ms | **5.572 ms** | 34.155 ms |
+| `pow(10)` `256×256` | **0.631 ms** | n/a | 1.374 ms |
+| Transpose in-place `1024²` | **1.881 ms** | n/a | 3.228 ms |
+| Trace `1024²` (10k iters) | 8.772 ms | **8.539 ms** | 8.578 ms |
+
 ---
 
 ## 2. Standalone `matrix` Benchmark Suite
