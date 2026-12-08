@@ -7,6 +7,7 @@ A fast, **zero-dependency** generic matrix and linear algebra library in Rust.
 ## Features
 
 - **Dynamic `Matrix<T>`**: Contiguous row-major dense matrices backed by safe `Vec<T>`.
+- **Square `SquareMatrix<T>`**: Dynamically sized dense `n × n` matrices enforcing `rows == cols` at the type level, with zero-copy `Matrix` conversions and infallible `trace`, `transpose_in_place`, `lu`, `det`, `qr`, and binary exponentiation (`pow`).
 - **Zero-Copy Strided Views (`MatrixView` / `MatrixViewMut`)**: `O(1)` transpose (`.t()`) and submatrix slicing (`.slice()`) consumed directly by GEMM and Kronecker operations with no intermediate copies.
 - **Stack-Allocated `SMatrix<T, R, C>`**: Const-generic fixed-size matrices with zero heap allocation, safe view interop, closed-form 2×2 and 3×3 determinants/inverses, and 3D `cross`.
 - **Generic Over Arbitrary Rings & Fields**:

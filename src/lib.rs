@@ -9,6 +9,9 @@
 //! # Key Features
 //!
 //! - **Dynamic [`Matrix<T>`]**: Contiguous row-major dense matrices backed by safe `Vec<T>`.
+//! - **Square [`SquareMatrix<T>`]**: Dynamically sized dense `n × n` matrices enforcing `rows == cols`
+//!   at the type level, with infallible [`SquareMatrix::trace`], [`SquareMatrix::transpose_in_place`],
+//!   [`SquareMatrix::lu`], [`SquareMatrix::det`], [`SquareMatrix::qr`], and [`SquareMatrix::pow`].
 //! - **Zero-Copy Strided Views ([`MatrixView`], [`MatrixViewMut`])**: `O(1)` transpose
 //!   ([`Matrix::t`]) and submatrix slicing ([`Matrix::slice`]) directly consumable by GEMM
 //!   and Kronecker operations without copying.
@@ -142,6 +145,7 @@ pub mod kernels;
 pub mod linalg;
 pub mod matrix;
 pub mod ops;
+pub mod square_matrix;
 pub mod static_matrix;
 pub(crate) mod submat;
 pub mod thread_pool;
@@ -154,6 +158,7 @@ pub use gemm::{gemm_views, matmul_views};
 pub use linalg::{Cholesky, Lu, Qr, Svd, SymmetricEigen};
 pub use matrix::Matrix;
 pub use ops::{Axis, broadcast_shape, kronecker_views};
+pub use square_matrix::SquareMatrix;
 pub use static_matrix::SMatrix;
 pub use thread_pool::{ThreadPool, global_pool};
 pub use traits::{Field, Float, PivotNorm, Ring, Scalar, SignedRing};

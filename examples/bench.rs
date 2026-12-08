@@ -9,7 +9,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use matrix::{Complex, Matrix, SMatrix, global_pool, matmul_views};
+use matrix::{Complex, Matrix, SMatrix, SquareMatrix, global_pool, matmul_views};
 
 fn bench<F: FnMut()>(label: &str, iters: usize, flops: f64, mut f: F) {
     // Warmup
@@ -204,6 +204,82 @@ fn bench_linalg() {
     });
 }
 
+fn bench_square_matrix() {
+    println!("\n[7] SquareMatrix Operations (f64)");
+    let n = 512usize;
+    let flops_gemm = 2.0 * (n as f64).powi(3);
+    let a = SquareMatrix::from_fn(n, |r, c| ((r * 7 + c * 3) % 19) as f64 * 0.1);
+    let b = SquareMatrix::from_fn(n, |r, c| ((r * 5 + c * 11) % 17) as f64 * 0.1);
+    let mut out = SquareMatrix::zeros(n);
+    bench("SquareMatrix f64 GEMM 512x512", 10, flops_gemm, || {
+        a.matmul_into(&b, &mut out).unwrap();
+        black_box(&out);
+    });
+
+    let pn = 256usize;
+    let pmat = SquareMatrix::from_fn(pn, |r, c| {
+        if r == c {
+            0.99
+        } else {
+            (((r * 13 + c * 7) % 17) as f64 - 8.0) * 1e-4
+        }
+    });
+    // exp = 10 (binary 1010): 3 squarings + 1 multiply = 4 GEMMs
+    let flops_pow = 4.0 * 2.0 * (pn as f64).powi(3);
+    bench("SquareMatrix pow(10) 256x256 (4 GEMMs)", 10, flops_pow, || {
+        black_box(pmat.pow(10));
+    });
+
+    let mut tp = SquareMatrix::from_fn(1024, |r, c| (r + c) as f64 * 0.001);
+    bench("SquareMatrix transpose_in_place 1024x1024", 10, 0.0, || {
+        tp.transpose_in_place();
+        black_box(&tp);
+    });
+
+    let sym = SquareMatrix::from_fn(1024, |r, c| (r.min(c) * 1024 + r.max(c)) as f64);
+    bench("SquareMatrix is_symmetric 1024x1024", 20, 0.0, || {
+        black_box(sym.is_symmetric());
+    });
+
+    let small3 = SquareMatrix::from_rows(&[
+        &[4.0f64, 2.0, 1.0],
+        &[2.0, 5.0, 3.0],
+        &[1.0, 3.0, 6.0],
+    ])
+    .unwrap();
+    let reps = 1_000_000usize;
+    bench("SquareMatrix det 3x3 x 1,000,000", 5, 0.0, || {
+        let mut acc = 0.0f64;
+        for _ in 0..reps {
+            acc += black_box(&small3).det();
+        }
+        black_box(acc);
+    });
+
+    let mut diag_dom = SquareMatrix::from_fn(n, |r, c| {
+        (((r * 37 + c * 13) % 97) as f64 - 48.0) * 0.02
+    });
+    for i in 0..n {
+        diag_dom[(i, i)] += n as f64;
+    }
+    bench(
+        "SquareMatrix det 512x512 (LU)",
+        5,
+        (2.0 / 3.0) * (n as f64).powi(3),
+        || {
+            black_box(diag_dom.det());
+        },
+    );
+    bench(
+        "SquareMatrix inverse 512x512 (LU)",
+        3,
+        2.0 * (n as f64).powi(3),
+        || {
+            black_box(diag_dom.inverse().unwrap());
+        },
+    );
+}
+
 fn main() {
     println!("=== Matrix Library Benchmark Suite ===");
     println!(
@@ -216,4 +292,5 @@ fn main() {
     bench_specialized_and_generic();
     bench_smatrix_and_ops();
     bench_linalg();
+    bench_square_matrix();
 }

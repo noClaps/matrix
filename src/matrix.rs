@@ -87,6 +87,15 @@ impl<T> Matrix<T> {
         self.rows == self.cols
     }
 
+    /// Consumes this matrix and converts it into a [`crate::SquareMatrix<T>`] without copying.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::NotSquare`] if `self.rows() != self.cols()`.
+    #[inline]
+    pub fn into_square(self) -> Result<crate::SquareMatrix<T>> {
+        crate::SquareMatrix::try_from_matrix(self)
+    }
+
     /// Returns a contiguous row-major slice of all matrix elements.
     #[inline]
     #[must_use]

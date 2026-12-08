@@ -8,8 +8,8 @@
 use std::ops::{Add, AddAssign, Mul, MulAssign, Sub, SubAssign};
 
 use matrix::{
-    Axis, Cholesky, Complex, Lu, Matrix, MatrixError, Qr, Ring, SMatrix, Scalar, Svd,
-    SymmetricEigen, gemm_views, matmul_views,
+    Axis, Cholesky, Complex, Lu, Matrix, MatrixError, Qr, Ring, SMatrix, Scalar, SquareMatrix,
+    Svd, SymmetricEigen, gemm_views, matmul_views,
 };
 
 // Deterministic pseudo-random generator (zero dependencies)
@@ -1059,4 +1059,332 @@ fn test_ring_stride_and_size_overflow_checks() {
         })
         .is_err()
     );
+}
+
+// ============================================================================
+// SquareMatrix Tests
+// ============================================================================
+
+#[test]
+fn test_square_matrix_construction_and_shape_enforcement() {
+    // Valid constructors
+    let a = SquareMatrix::from_rows(&[&[1.0f64, 2.0], &[3.0, 4.0]]).unwrap();
+    assert_eq!(a.dim(), 2);
+    assert_eq!(a.rows(), 2);
+    assert_eq!(a.cols(), 2);
+    assert_eq!(a.shape(), (2, 2));
+    assert_eq!(a.len(), 4);
+    assert!(!a.is_empty());
+    assert_eq!(a.as_slice(), &[1.0, 2.0, 3.0, 4.0]);
+
+    let b = SquareMatrix::from_vec(2, vec![1.0f64, 2.0, 3.0, 4.0]).unwrap();
+    assert_eq!(a, b);
+    let c = SquareMatrix::from_slice(2, &[1.0f64, 2.0, 3.0, 4.0]).unwrap();
+    assert_eq!(a, c);
+    let d = SquareMatrix::from_fn(2, |r, c| (r * 2 + c + 1) as f64);
+    assert_eq!(a, d);
+
+    assert_eq!(SquareMatrix::<i32>::zeros(3).sum(), 0);
+    assert_eq!(SquareMatrix::<i32>::ones(3).sum(), 9);
+    assert_eq!(SquareMatrix::<i32>::full(3, 5).sum(), 45);
+    assert_eq!(SquareMatrix::<i32>::eye(4).trace(), 4);
+    assert_eq!(SquareMatrix::from_diag(&[2, 3, 5]).diag(), vec![2, 3, 5]);
+
+    // Reject non-square Matrix via try_from_matrix, TryFrom, and Matrix::into_square
+    let rect = Matrix::from_rows(&[&[1.0f64, 2.0, 3.0], &[4.0, 5.0, 6.0]]).unwrap();
+    assert_eq!(
+        SquareMatrix::try_from_matrix(rect.clone()),
+        Err(MatrixError::NotSquare { rows: 2, cols: 3 })
+    );
+    assert_eq!(
+        SquareMatrix::try_from(rect.clone()),
+        Err(MatrixError::NotSquare { rows: 2, cols: 3 })
+    );
+    assert_eq!(
+        rect.into_square(),
+        Err(MatrixError::NotSquare { rows: 2, cols: 3 })
+    );
+
+    // Reject non-square and ragged from_rows
+    assert_eq!(
+        SquareMatrix::from_rows(&[&[1, 2, 3], &[4, 5, 6]]),
+        Err(MatrixError::NotSquare { rows: 2, cols: 3 })
+    );
+    assert_eq!(
+        SquareMatrix::from_rows(&[&[1, 2], &[3, 4], &[5, 6]]),
+        Err(MatrixError::NotSquare { rows: 3, cols: 2 })
+    );
+    assert_eq!(
+        SquareMatrix::from_rows(&[&[1, 2], &[3]]),
+        Err(MatrixError::InvalidLength {
+            expected: 2,
+            actual: 1
+        })
+    );
+
+    // Reject invalid length and dimension overflow
+    assert_eq!(
+        SquareMatrix::from_vec(3, vec![1, 2, 3, 4]),
+        Err(MatrixError::InvalidLength {
+            expected: 9,
+            actual: 4
+        })
+    );
+    assert!(matches!(
+        SquareMatrix::<i32>::from_vec(usize::MAX, vec![]),
+        Err(MatrixError::InvalidArgument(_))
+    ));
+
+    // Zero-copy roundtrip with Matrix
+    let sq_mat = Matrix::from_rows(&[&[5, 6], &[7, 8]]).unwrap();
+    let sq = sq_mat.clone().into_square().unwrap();
+    assert_eq!(sq.as_matrix(), &sq_mat);
+    assert_eq!(sq.as_ref(), &sq_mat);
+    let back: Matrix<i32> = sq.clone().into();
+    assert_eq!(back, sq_mat);
+    assert_eq!(sq.into_vec(), vec![5, 6, 7, 8]);
+
+    // SMatrix interop
+    let sm = SMatrix::from_array([[1.0f64, 2.0], [3.0, 4.0]]);
+    let from_sm = SquareMatrix::from(sm);
+    assert_eq!(from_sm, a);
+    let back_sm: SMatrix<f64, 2, 2> = (&from_sm).try_into().unwrap();
+    assert_eq!(back_sm, sm);
+    assert!(from_sm.try_to_smatrix::<3>().is_err());
+
+    // 0x0 and 1x1 edge cases
+    let empty: SquareMatrix<f64> = SquareMatrix::from_rows(&[]).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.dim(), 0);
+    assert_eq!(empty.trace(), 0.0);
+    assert_eq!(empty.det(), 1.0);
+    assert!(empty.mean().is_err());
+    assert_eq!(empty.pow(0).dim(), 0);
+    assert_eq!(empty.pow(5).dim(), 0);
+
+    let one = SquareMatrix::from_vec(1, vec![7.0f64]).unwrap();
+    assert_eq!(one.det(), 7.0);
+    assert_eq!(one.trace(), 7.0);
+    assert!((one.inverse().unwrap()[(0, 0)] - 1.0 / 7.0).abs() < 1e-12);
+}
+
+#[test]
+fn test_square_matrix_ops_predicates_and_operators() {
+    let mut a = SquareMatrix::from_rows(&[&[1.0f64, 2.0, 3.0], &[4.0, 5.0, 6.0], &[7.0, 8.0, 9.0]])
+        .unwrap();
+    assert_eq!(a.trace(), 15.0);
+    assert_eq!(a.diag(), vec![1.0, 5.0, 9.0]);
+    assert!(!a.is_symmetric());
+    assert!(!a.is_diagonal());
+    assert!(!a.is_upper_triangular());
+    assert!(!a.is_lower_triangular());
+
+    // Infallible transpose_in_place (small and larger than BLOCK=32)
+    let a_t = a.transpose();
+    a.transpose_in_place();
+    assert_eq!(a, a_t);
+
+    let big = SquareMatrix::from_fn(45, |r, c| (r * 53 + c * 7) as i32);
+    let mut big_ip = big.clone();
+    big_ip.transpose_in_place();
+    assert_eq!(big_ip, big.transpose());
+
+    // Predicates
+    let sym = SquareMatrix::from_rows(&[&[2.0f64, -1.0, 0.0], &[-1.0, 3.0, 4.0], &[0.0, 4.0, 5.0]])
+        .unwrap();
+    assert!(sym.is_symmetric());
+    assert!(sym.is_symmetric_approx(0.0));
+    let mut almost_sym = sym.clone();
+    almost_sym[(0, 2)] = 1e-9;
+    assert!(!almost_sym.is_symmetric());
+    assert!(almost_sym.is_symmetric_approx(1e-8));
+    assert!(!almost_sym.is_symmetric_approx(1e-10));
+
+    let upper = SquareMatrix::from_rows(&[&[1, 2, 3], &[0, 4, 5], &[0, 0, 6]]).unwrap();
+    assert!(upper.is_upper_triangular());
+    assert!(!upper.is_lower_triangular());
+    let lower = upper.transpose();
+    assert!(lower.is_lower_triangular());
+    assert!(!lower.is_upper_triangular());
+    let diag = SquareMatrix::from_diag(&[1, 2, 3]);
+    assert!(diag.is_diagonal());
+    assert!(diag.is_upper_triangular());
+    assert!(diag.is_lower_triangular());
+    assert!(diag.is_symmetric());
+
+    // swap_rows and swap_cols
+    let mut sw = SquareMatrix::from_rows(&[&[1, 2], &[3, 4]]).unwrap();
+    sw.swap_rows(0, 1);
+    assert_eq!(sw.as_slice(), &[3, 4, 1, 2]);
+    sw.swap_cols(0, 1);
+    assert_eq!(sw.as_slice(), &[4, 3, 2, 1]);
+
+    // Arithmetic & operator overloads
+    let x = SquareMatrix::from_rows(&[&[2.0f64, 4.0], &[6.0, 8.0]]).unwrap();
+    let y = SquareMatrix::from_rows(&[&[1.0f64, 2.0], &[3.0, 4.0]]).unwrap();
+    assert_eq!((&x + &y).as_slice(), &[3.0, 6.0, 9.0, 12.0]);
+    assert_eq!((&x - &y).as_slice(), &[1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(x.hadamard(&y).unwrap().as_slice(), &[2.0, 8.0, 18.0, 32.0]);
+    assert_eq!(
+        x.elementwise_div(&y).unwrap().as_slice(),
+        &[2.0, 2.0, 2.0, 2.0]
+    );
+    assert_eq!((&y * 2.0), x);
+    assert_eq!((&x / 2.0), y);
+    assert_eq!((-&y).as_slice(), &[-1.0, -2.0, -3.0, -4.0]);
+
+    let mut acc = y.clone();
+    acc += &y;
+    assert_eq!(acc, x);
+    acc -= &y;
+    assert_eq!(acc, y);
+    acc *= 2.0;
+    assert_eq!(acc, x);
+    acc /= 2.0;
+    assert_eq!(acc, y);
+    acc.axpy(1.0, &y).unwrap();
+    assert_eq!(acc, x);
+
+    // Kronecker preserves SquareMatrix
+    let k = x.kron(&SquareMatrix::eye(2));
+    assert_eq!(k.dim(), 4);
+    assert_eq!(k.trace(), 20.0);
+
+    // Dimension mismatch errors
+    let m3 = SquareMatrix::<f64>::eye(3);
+    assert!(x.try_add(&m3).is_err());
+    assert!(x.try_sub(&m3).is_err());
+    assert!(x.hadamard(&m3).is_err());
+    assert!(x.matmul(&m3).is_err());
+    assert!(x.dot(&m3).is_err());
+
+    // Norms, map, zip_with, Debug/Display
+    assert!((y.norm_fro() - 30.0f64.sqrt()).abs() < 1e-12);
+    assert_eq!(y.norm_l1(), 10.0);
+    assert_eq!(y.norm_inf(), 7.0);
+    assert_eq!(y.norm_max(), 4.0);
+    assert!((y.mean().unwrap() - 2.5).abs() < 1e-12);
+    assert_eq!(y.map(|v| v * 2.0), x);
+    assert_eq!(x.zip_with(&y, |a, b| a - b).unwrap(), y);
+    assert!(format!("{y:?}").starts_with("SquareMatrix(2x2)"));
+    assert!(format!("{y}").contains("[1, 2]"));
+}
+
+#[test]
+fn test_square_matrix_pow_and_custom_ring() {
+    // Fibonacci matrix: [[1, 1], [1, 0]]^10 = [[89, 55], [55, 34]]
+    let fib = SquareMatrix::from_rows(&[&[1i32, 1], &[1, 0]]).unwrap();
+    assert_eq!(fib.pow(0), SquareMatrix::eye(2));
+    assert_eq!(fib.pow(1), fib);
+    assert_eq!(fib.pow(2).as_slice(), &[2, 1, 1, 1]);
+    assert_eq!(fib.pow(10).as_slice(), &[89, 55, 55, 34]);
+
+    // Compare binary exponentiation against repeated multiplication for f64
+    let m = SquareMatrix::from_rows(&[
+        &[0.5f64, -0.2, 0.1],
+        &[0.3, 0.7, -0.4],
+        &[-0.1, 0.2, 0.6],
+    ])
+    .unwrap();
+    let mut repeated = SquareMatrix::eye(3);
+    for e in 0..=9u32 {
+        let p = m.pow(e);
+        assert_close_f64(p.as_matrix(), repeated.as_matrix(), 1e-12);
+        repeated = repeated.matmul(&m).unwrap();
+    }
+
+    // Custom ring Mod97
+    let r = SquareMatrix::from_rows(&[
+        &[Mod97::new(3), Mod97::new(11)],
+        &[Mod97::new(7), Mod97::new(5)],
+    ])
+    .unwrap();
+    let r5 = r.pow(5);
+    let r5_ref = &(&(&(&r * &r) * &r) * &r) * &r;
+    assert_eq!(r5, r5_ref);
+}
+
+#[test]
+fn test_square_matrix_linalg() {
+    // Determinants for n = 1, 2, 3, 4, 24
+    for &n in &[1usize, 2, 3, 4, 24] {
+        let mut m = SquareMatrix::try_from_matrix(rand_f64(n, n, 100 + n as u64)).unwrap();
+        for i in 0..n {
+            m[(i, i)] += n as f64;
+        }
+        let det_sq = m.det();
+        let det_mat = m.as_matrix().det().unwrap();
+        let scale = det_mat.abs().max(1.0);
+        assert!(
+            (det_sq - det_mat).abs() <= 1e-10 * scale,
+            "det mismatch for n={n}: {det_sq} vs {det_mat}"
+        );
+    }
+
+    // SPD matrix: LU, Cholesky, QR, SymmetricEigen, SVD, inverse, pinv, solve_square
+    let n = 16usize;
+    let g = rand_f64(n, n, 42);
+    let mut spd_mat = matmul_views(g.t(), g.as_view()).unwrap();
+    for i in 0..n {
+        spd_mat[(i, i)] += n as f64;
+    }
+    let spd = spd_mat.into_square().unwrap();
+
+    // Inverse
+    let inv = spd.inverse().unwrap();
+    let id = spd.matmul(&inv).unwrap();
+    assert_close_f64(id.as_matrix(), SquareMatrix::eye(n).as_matrix(), 1e-11);
+
+    // solve_square
+    let rhs = SquareMatrix::try_from_matrix(rand_f64(n, n, 77)).unwrap();
+    let x = spd.solve_square(&rhs).unwrap();
+    assert_close_f64(spd.matmul(&x).unwrap().as_matrix(), rhs.as_matrix(), 1e-11);
+
+    // Cholesky
+    let chol = spd.cholesky().unwrap();
+    let recon_chol = matmul_views(chol.l().as_view(), chol.l().t()).unwrap();
+    assert_close_f64(&recon_chol, spd.as_matrix(), 1e-11);
+
+    // Infallible QR
+    let qr = spd.qr();
+    let recon_qr = qr.q().matmul(&qr.r()).unwrap();
+    assert_close_f64(&recon_qr, spd.as_matrix(), 1e-11);
+
+    // SymmetricEigen
+    let eig = spd.symmetric_eigen().unwrap();
+    let d_mat = Matrix::from_diag(&eig.eigenvalues);
+    let recon_eig = eig
+        .eigenvectors
+        .matmul(&d_mat)
+        .unwrap()
+        .matmul(&eig.eigenvectors.transpose())
+        .unwrap();
+    assert_close_f64(&recon_eig, spd.as_matrix(), 1e-10);
+
+    // SVD & pinv
+    let svd = spd.svd().unwrap();
+    assert_eq!(svd.rank(None), n);
+    let pinv = spd.pinv(None).unwrap();
+    assert_close_f64(pinv.as_matrix(), inv.as_matrix(), 1e-10);
+
+    // Singular matrix rejected by inverse / solve
+    let singular = SquareMatrix::from_rows(&[&[1.0f64, 2.0], &[2.0, 4.0]]).unwrap();
+    assert!(singular.det().abs() < 1e-12);
+    assert_eq!(singular.inverse(), Err(MatrixError::SingularMatrix));
+
+    // Complex<f64> SquareMatrix
+    let cm = SquareMatrix::from_rows(&[
+        &[Complex::new(2.0f64, 1.0), Complex::new(1.0, -1.0)],
+        &[Complex::new(0.0, 2.0), Complex::new(3.0, 1.0)],
+    ])
+    .unwrap();
+    let cinv = cm.inverse().unwrap();
+    let cid = cm.matmul(&cinv).unwrap();
+    for r in 0..2 {
+        for c in 0..2 {
+            let expected = if r == c { 1.0 } else { 0.0 };
+            assert!((cid[(r, c)].re - expected).abs() < 1e-12);
+            assert!(cid[(r, c)].im.abs() < 1e-12);
+        }
+    }
 }

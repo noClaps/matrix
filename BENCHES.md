@@ -77,6 +77,13 @@ Run with `cargo run --release --example bench` ([examples/bench.rs](examples/ben
 | Recursive Compact WY QR `512×512` (`f64`) | 2.860 ms | **62.57 GFLOP/s** |
 | Blocked Symmetric Eigen `256×256` (`f64`) | 2.092 ms | — |
 | Blocked SVD (Golub-Kahan) `256×256` (`f64`) | 4.152 ms | — |
+| `SquareMatrix` `f64` GEMM `512×512` | 1.154 ms | **232.58 GFLOP/s** |
+| `SquareMatrix::pow(10)` `256×256` (`f64`, 4 GEMMs) | 0.631 ms | **212.59 GFLOP/s** |
+| `SquareMatrix::transpose_in_place` `1024×1024` (`f64`) | 1.972 ms | — |
+| `SquareMatrix::is_symmetric` `1024×1024` (`f64`) | 0.533 ms | — |
+| `SquareMatrix::det` `3×3` × 1,000,000 (`f64`, closed-form) | 2.054 ms | — |
+| `SquareMatrix::det` `512×512` (`f64`, LU) | 1.518 ms | **58.94 GFLOP/s** |
+| `SquareMatrix::inverse` `512×512` (`f64`, LU) | 21.501 ms | **12.48 GFLOP/s** |
 
 ---
 
