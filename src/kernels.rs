@@ -9,7 +9,9 @@
 //! intrinsics over slice chunks with zero `unsafe` blocks inside their bodies.
 
 use crate::complex::Complex;
-use crate::traits::{MicroTileMut, MicroTileRef, Ring, assert_packed_len};
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use crate::traits::MicroTileRef;
+use crate::traits::{MicroTileMut, Ring, assert_packed_len};
 
 /// 16-accumulator safe `f32` dot product (matches 4 × 4-lane SIMD FMA throughput).
 #[inline]

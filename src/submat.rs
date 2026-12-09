@@ -946,11 +946,26 @@ impl<'a, T> MicroTileMut<'a, T> {
         self.cols
     }
 
+    #[cfg_attr(
+        not(any(
+            all(target_arch = "aarch64", target_os = "macos"),
+            all(target_arch = "aarch64", target_feature = "neon")
+        )),
+        allow(dead_code)
+    )]
     #[inline]
     pub(crate) const fn row_stride(&self) -> usize {
         self.rs
     }
 
+    #[cfg_attr(
+        not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_os = "macos"),
+            all(target_arch = "aarch64", target_feature = "neon")
+        )),
+        allow(dead_code)
+    )]
     #[inline]
     pub(crate) const fn col_stride(&self) -> usize {
         self.cs
@@ -982,6 +997,13 @@ impl<'a, T> MicroTileMut<'a, T> {
     }
 
     /// Returns the raw base pointer for architecture-specific SIMD micro-kernels.
+    #[cfg_attr(
+        not(any(
+            all(target_arch = "aarch64", target_os = "macos"),
+            all(target_arch = "aarch64", target_feature = "neon")
+        )),
+        allow(dead_code)
+    )]
     #[inline]
     pub(crate) const fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr.as_ptr()
