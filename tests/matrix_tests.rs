@@ -1528,3 +1528,38 @@ fn test_matrix_macro_square_and_rectangular() {
     assert_eq!(strings.shape(), (2, 3));
     assert_eq!(strings[(1, 2)], "f");
 }
+
+#[test]
+fn test_complex_from_real_scalars() {
+    // Unsuffixed literals infer default integer (i32) and float (f64) types.
+    assert_eq!(Complex::from(3), Complex::new(3i32, 0));
+    assert_eq!(Complex::from(-7), Complex::new(-7i32, 0));
+    assert_eq!(Complex::from(2.5), Complex::new(2.5f64, 0.0));
+
+    // Signed integer types.
+    assert_eq!(Complex::from(-1i8), Complex::new(-1i8, 0));
+    assert_eq!(Complex::from(-2i16), Complex::new(-2i16, 0));
+    assert_eq!(Complex::from(-3i32), Complex::new(-3i32, 0));
+    assert_eq!(Complex::from(-4i64), Complex::new(-4i64, 0));
+    assert_eq!(Complex::from(-5i128), Complex::new(-5i128, 0));
+    assert_eq!(Complex::from(-6isize), Complex::new(-6isize, 0));
+
+    // Unsigned integer types.
+    assert_eq!(Complex::from(1u8), Complex::new(1u8, 0));
+    assert_eq!(Complex::from(2u16), Complex::new(2u16, 0));
+    assert_eq!(Complex::from(3u32), Complex::new(3u32, 0));
+    assert_eq!(Complex::from(4u64), Complex::new(4u64, 0));
+    assert_eq!(Complex::from(5u128), Complex::new(5u128, 0));
+    assert_eq!(Complex::from(6usize), Complex::new(6usize, 0));
+
+    // Floating-point types.
+    assert_eq!(Complex::from(1.25f32), Complex::new(1.25f32, 0.0));
+    assert_eq!(Complex::from(-3.75f64), Complex::new(-3.75f64, 0.0));
+
+    // `Into` conversions and custom Ring types.
+    let from_float: Complex<f32> = 4.5.into();
+    assert_eq!(from_float, Complex::new(4.5f32, 0.0));
+    let from_int: Complex<i64> = 42.into();
+    assert_eq!(from_int, Complex::new(42i64, 0));
+    assert_eq!(Complex::from(Mod97::new(11)), Complex::new(Mod97::new(11), Mod97::zero()));
+}

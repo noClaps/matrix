@@ -69,6 +69,16 @@ impl<T: Float> Complex<T> {
     }
 }
 
+impl<T: Ring> From<T> for Complex<T> {
+    #[inline]
+    fn from(re: T) -> Self {
+        Self {
+            re,
+            im: T::zero(),
+        }
+    }
+}
+
 impl<T: fmt::Display> fmt::Display for Complex<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "({} + {}i)", self.re, self.im)
