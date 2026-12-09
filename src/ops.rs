@@ -41,7 +41,7 @@ pub enum Axis {
 /// If `A` is `m × n` and `B` is `p × q`, the result is `(m * p) × (n * q)` with
 /// `out[i * p + r, j * q + s] = A[i, j] * B[r, s]`.
 ///
-/// Parallelizes across disjoint output row slabs via [`crate::ThreadPool`] in 100% safe Rust.
+/// Parallelizes across disjoint output row slabs via [`crate::ThreadPool`].
 #[must_use]
 pub fn kronecker_views<T: Ring>(lhs: MatrixView<'_, T>, rhs: MatrixView<'_, T>) -> Matrix<T> {
     let (lhs_rows, lhs_cols) = lhs.shape();

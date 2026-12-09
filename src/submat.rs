@@ -228,26 +228,6 @@ impl<'a, T> SubMatRef<'a, T> {
         // `ptr + r * rs` are valid and readable for `'a`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(r * self.rs), self.cols) }
     }
-
-    /// Returns the shared slice spanning from `(0, c0)` through `(rows - 1, cols - 1)`
-    /// (requires `col_stride == 1`). Used by strided-B micro-kernels for bounds checking.
-    ///
-    /// # Safety
-    /// Callers must ensure that when `self.row_stride() > self.cols()`, none of the inter-row
-    /// gap elements between `(0, c0)` and `(rows - 1, cols - 1)` are concurrently mutably
-    /// borrowed via a sibling column-split `SubMatMut`.
-    #[inline]
-    pub(crate) unsafe fn strided_tail_slice(&self, c0: usize) -> &'a [T] {
-        assert!(self.cs == 1 && c0 <= self.cols);
-        if self.rows == 0 || c0 == self.cols {
-            return &[];
-        }
-        let len = (self.rows - 1) * self.rs + (self.cols - c0);
-        // SAFETY: All elements from `(0, c0)` through `(rows - 1, cols - 1)` lie within the
-        // backing allocation from which `SubMatRef` was constructed (validated on construction),
-        // and the caller guarantees no sibling mutable borrow overlaps the inter-row gaps.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(c0), len) }
-    }
 }
 
 /// Exclusive mutable 2D strided submatrix view backed by `NonNull<T>`.
@@ -641,19 +621,8 @@ impl<'a, T> SubMatMut<'a, T> {
         if mr_eff == 0 || nr_eff == 0 || kc == 0 {
             return;
         }
-        // SAFETY: `gemm_microkernel_strided_b_at` is only called on `B` blocks whose row range
-        // is disjoint from any concurrently mutably borrowed `C` output matrix (no sibling
-        // column-split `SubMatMut` aliases `b_block`'s inter-row gaps).
-        let b_slice = unsafe { b_block.strided_tail_slice(b_col) };
-        T::gemm_microkernel_tile_strided_b(
-            kc,
-            alpha,
-            a_panel,
-            b_slice,
-            b_block.row_stride(),
-            beta,
-            tile,
-        );
+        let b_tile = MicroTileRef::from_submat(b_block.submatrix(0, b_col, kc, nr_eff));
+        T::gemm_microkernel_tile_strided_b(kc, alpha, a_panel, b_tile, beta, tile);
     }
 
     /// Dispatches disjoint row chunks of height `chunk_rows` in parallel across the global pool.
@@ -791,6 +760,99 @@ impl<'a, T> SubMatMut<'a, T> {
             }
         };
         dispatch_submat_chunks(num_chunks, &mut next_chunk, f);
+    }
+}
+
+/// Safe read-only 2D strided micro-tile handle passed to strided-B GEMM micro-kernels.
+///
+/// Tracks raw provenance via `NonNull<T>` without materializing a flat 1D `&[T]` slice across
+/// inter-row gaps, preserving disjointness with sibling column-split `SubMatMut` views.
+#[doc(hidden)]
+pub struct MicroTileRef<'a, T> {
+    ptr: NonNull<T>,
+    rows: usize,
+    cols: usize,
+    rs: usize,
+    cs: usize,
+    _marker: PhantomData<&'a T>,
+}
+
+impl<T> Copy for MicroTileRef<'_, T> {}
+impl<T> Clone for MicroTileRef<'_, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, T> MicroTileRef<'a, T> {
+    /// Wraps an already-validated [`SubMatRef`] tile.
+    #[inline]
+    pub(crate) const fn from_submat(sub: SubMatRef<'a, T>) -> Self {
+        Self {
+            ptr: sub.ptr,
+            rows: sub.rows,
+            cols: sub.cols,
+            rs: sub.rs,
+            cs: sub.cs,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Constructs a row-major `MicroTileRef` (`col_stride == 1`) from a slice after verifying bounds.
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_os = "macos")),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn from_row_major_slice(data: &'a [T], rows: usize, cols: usize, rs: usize) -> Self {
+        Self::from_submat(SubMatRef::from_row_major(data, rows, cols, rs))
+    }
+
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_os = "macos")),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_os = "macos")),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) const fn cols(&self) -> usize {
+        self.cols
+    }
+
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_os = "macos")),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) const fn row_stride(&self) -> usize {
+        self.rs
+    }
+
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_os = "macos")),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) const fn col_stride(&self) -> usize {
+        self.cs
+    }
+
+    /// Returns the raw base pointer for architecture-specific SIMD/AMX micro-kernels.
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_os = "macos")),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) const fn as_ptr(&self) -> *const T {
+        self.ptr.as_ptr()
     }
 }
 

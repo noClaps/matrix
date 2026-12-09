@@ -43,7 +43,7 @@ use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssi
 
 use crate::complex::Complex;
 #[doc(hidden)]
-pub use crate::submat::MicroTileMut;
+pub use crate::submat::{MicroTileMut, MicroTileRef};
 
 /// Base trait for any element stored in a [`crate::Matrix`] or [`crate::SMatrix`].
 pub trait Scalar: Copy + Clone + Default + PartialEq + Debug + Send + Sync {}
@@ -99,15 +99,14 @@ pub trait Ring:
         f()
     }
 
-    /// Micro-kernel variant reading directly from row-contiguous `B` with row stride `b_row_stride`.
+    /// Micro-kernel variant reading directly from a row-contiguous `B` micro-tile.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     fn gemm_microkernel_tile_strided_b(
         _kc: usize,
         _alpha: Self,
         _a_packed: &[Self],
-        _b_slice: &[Self],
-        _b_row_stride: usize,
+        _b: MicroTileRef<'_, Self>,
         _beta: Self,
         _c: MicroTileMut<'_, Self>,
     ) {
