@@ -1717,7 +1717,13 @@ impl Ring for f32 {
     #[cfg(not(target_arch = "x86_64"))]
     const GEMM_MC: usize = 128;
 
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    const GEMM_KC: usize = 1024;
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(target_os = "macos")
+    ))]
     const GEMM_KC: usize = 512;
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     const GEMM_KC: usize = 256;

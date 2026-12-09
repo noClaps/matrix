@@ -1143,9 +1143,10 @@ fn gemm_blis_parallel_shared_b<T: Ring>(
         && cols.is_multiple_of(nr)
         && !(elem_bytes == 4 && b.row_stride() * elem_bytes >= 8192);
     let ops = (rows as u128) * (cols as u128) * (inner as u128);
-    // On heterogeneous Apple Silicon AMX, cap small GEMMs (<= 256^3) to 4 P-cores so slow
-    // E-cores don't cause tail stalls on 4-16 tile jobs.
-    let active_threads = if T::GEMM_DIRECT_B && ops <= 256 * 256 * 256 {
+    // On heterogeneous Apple Silicon AMX, cap small f32 GEMMs (<= 256^3, 4-8 row panels)
+    // to 4 threads so E-cores don't stall tiny barriers; f64 uses all cores (P+E AMX clusters)
+    // with 2x column splitting on 128x128 to saturate both clusters.
+    let active_threads = if T::GEMM_DIRECT_B && elem_bytes == 4 && ops <= 256 * 256 * 256 {
         n_threads.min(4)
     } else {
         n_threads
@@ -1205,16 +1206,28 @@ fn gemm_blis_parallel_shared_b<T: Ring>(
                         1
                     };
                     (bp, bt, tp, tcs)
-                } else if row_panels >= active_threads * 3 && b_panels >= 8 {
+                } else if active_threads > 4 && row_panels >= active_threads * 2 && b_panels >= 8 {
                     // Guided tail splitting even when `big_p == 1`: prevents E-core tail stalls
-                    // on 1024×1024 f32 (32 row panels) without re-packing A for the bulk 75%.
-                    let reserve = (row_panels / 4).max(active_threads).min(row_panels);
+                    // on 512×512 and 1024×1024 f32 (16–32 row panels) without re-packing A for
+                    // the bulk 75%.
+                    let reserve = (row_panels / 4).max(active_threads / 2).min(row_panels);
                     let bt = row_panels - reserve;
                     let tcs = if b_panels >= 16 { 4 } else { 2 };
                     (1, bt, reserve, tcs)
                 } else if row_panels >= active_threads {
-                    // At least 1 row panel per active thread: avoid redundant A-panel re-packing
-                    (1, 0, row_panels, 1)
+                    // On small Apple Silicon f64 AMX GEMMs (e.g. 128×128 on 8 threads), split
+                    // columns in 2 so E-cores take tiny tiles and both P+E AMX clusters finish
+                    // together without tail stalls.
+                    let tcs = if T::GEMM_DIRECT_B
+                        && active_threads > 4
+                        && ops <= 256 * 256 * 256
+                        && b_panels >= 4
+                    {
+                        2
+                    } else {
+                        1
+                    };
+                    (1, 0, row_panels, tcs)
                 } else {
                     let cs = active_threads
                         .div_ceil(row_panels.max(1))
@@ -1266,7 +1279,7 @@ fn gemm_blis_parallel_shared_b<T: Ring>(
 
                 // Step 2: Guided self-scheduling over bulk multi-panel tasks + fine-grained tail
                 let mut c_slab = c.rb_mut().submatrix_mut(0, jc, rows, nc);
-                c_slab.par_for_guided_tiles_capped_mut(
+                c_slab.par_for_guided_tiles_capped_mut::<[T], _, _>(
                     active_threads,
                     big_tasks,
                     big_p * mr,
@@ -1274,7 +1287,12 @@ fn gemm_blis_parallel_shared_b<T: Ring>(
                     mr,
                     tail_col_tiles,
                     tail_bp_per_tile * nr,
-                    |tile_id, mut c_tile| {
+                    |body| {
+                        T::with_gemm_a_scratch(a_alloc, |a_pack| {
+                            T::with_gemm_kernel_ctx(|| body(a_pack));
+                        });
+                    },
+                    |a_pack, tile_id, mut c_tile| {
                         let (r0, sub_rows, p0, p1) = if tile_id < big_tasks {
                             let r0 = tile_id * big_p * mr;
                             let sub_rows = c_tile.rows();
@@ -1290,51 +1308,47 @@ fn gemm_blis_parallel_shared_b<T: Ring>(
                             (r0, sub_rows, p0, p1)
                         };
 
-                        T::with_gemm_a_scratch(a_alloc, |a_pack| {
-                            pack_a(a.submatrix(r0, pc, sub_rows, kc), a_pack);
+                        pack_a(a.submatrix(r0, pc, sub_rows, kc), a_pack);
 
-                            T::with_gemm_kernel_ctx(|| {
-                                for bp_idx in p0..p1 {
-                                    let jr_local = (bp_idx - p0) * nr;
-                                    let nr_eff = (c_tile.cols() - jr_local).min(nr);
-                                    let mut ir = 0;
-                                    let mut a_off = 0;
-                                    if direct_b {
-                                        while ir < sub_rows {
-                                            let mr_eff = (sub_rows - ir).min(mr);
-                                            let a_panel = &a_pack[a_off..a_off + kc * mr];
-                                            c_tile.gemm_microkernel_strided_b_at(
-                                                ir,
-                                                jr_local,
-                                                kc,
-                                                alpha,
-                                                a_panel,
-                                                b_block,
-                                                bp_idx * nr,
-                                                beta_eff,
-                                                mr_eff,
-                                                nr_eff,
-                                            );
-                                            ir += mr;
-                                            a_off += kc * mr;
-                                        }
-                                    } else {
-                                        let b_off = bp_idx * kc * nr;
-                                        let b_panel = &b_pack_ro[b_off..b_off + kc * nr];
-                                        while ir < sub_rows {
-                                            let mr_eff = (sub_rows - ir).min(mr);
-                                            let a_panel = &a_pack[a_off..a_off + kc * mr];
-                                            c_tile.gemm_microkernel_at(
-                                                ir, jr_local, kc, alpha, a_panel, b_panel,
-                                                beta_eff, mr_eff, nr_eff,
-                                            );
-                                            ir += mr;
-                                            a_off += kc * mr;
-                                        }
-                                    }
+                        for bp_idx in p0..p1 {
+                            let jr_local = (bp_idx - p0) * nr;
+                            let nr_eff = (c_tile.cols() - jr_local).min(nr);
+                            let mut ir = 0;
+                            let mut a_off = 0;
+                            if direct_b {
+                                while ir < sub_rows {
+                                    let mr_eff = (sub_rows - ir).min(mr);
+                                    let a_panel = &a_pack[a_off..a_off + kc * mr];
+                                    c_tile.gemm_microkernel_strided_b_at(
+                                        ir,
+                                        jr_local,
+                                        kc,
+                                        alpha,
+                                        a_panel,
+                                        b_block,
+                                        bp_idx * nr,
+                                        beta_eff,
+                                        mr_eff,
+                                        nr_eff,
+                                    );
+                                    ir += mr;
+                                    a_off += kc * mr;
                                 }
-                            });
-                        });
+                            } else {
+                                let b_off = bp_idx * kc * nr;
+                                let b_panel = &b_pack_ro[b_off..b_off + kc * nr];
+                                while ir < sub_rows {
+                                    let mr_eff = (sub_rows - ir).min(mr);
+                                    let a_panel = &a_pack[a_off..a_off + kc * mr];
+                                    c_tile.gemm_microkernel_at(
+                                        ir, jr_local, kc, alpha, a_panel, b_panel, beta_eff,
+                                        mr_eff, nr_eff,
+                                    );
+                                    ir += mr;
+                                    a_off += kc * mr;
+                                }
+                            }
+                        }
                     },
                 );
 

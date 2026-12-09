@@ -106,6 +106,20 @@ unsafe fn amx_ldy(operand: u64) {
 }
 
 #[inline(always)]
+unsafe fn amx_sty(operand: u64) {
+    unsafe {
+        asm!(".word 0x00201060", in("x0") operand, options(nostack, preserves_flags));
+    }
+}
+
+#[inline(always)]
+unsafe fn amx_extry(operand: u64) {
+    unsafe {
+        asm!(".word 0x00201120", in("x0") operand, options(nostack, preserves_flags));
+    }
+}
+
+#[inline(always)]
 unsafe fn amx_ldz(operand: u64) {
     unsafe {
         asm!(".word 0x00201080", in("x0") operand, options(nostack, preserves_flags));
@@ -204,128 +218,159 @@ fn transpose_4x4_f32(a0: [f32; 4], a1: [f32; 4], a2: [f32; 4], a3: [f32; 4]) -> 
 #[inline]
 fn pack_32_f32_neon(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
     assert!(rows.len() == 32 && dst.len() >= kc * 32);
-    for r in rows {
-        assert!(r.len() >= kc);
-    }
-    let dst_cols = dst[..kc * 32].as_chunks_mut::<32>().0;
-    let mut p_blk = 0;
-    while p_blk + 32 <= kc {
-        let dst_blk = dst_cols[p_blk..p_blk + 32].as_chunks_mut::<4>().0;
+    let r_quads: [&[[f32; 4]]; 32] = std::array::from_fn(|i| rows[i][..kc].as_chunks::<4>().0);
+    let (dst_quads, dst_rem) = dst[..kc * 32].as_chunks_mut::<32>().0.as_chunks_mut::<4>();
+    for (p, [d0, d1, d2, d3]) in dst_quads.iter_mut().enumerate() {
+        let d0c = d0.as_chunks_mut::<4>().0;
+        let d1c = d1.as_chunks_mut::<4>().0;
+        let d2c = d2.as_chunks_mut::<4>().0;
+        let d3c = d3.as_chunks_mut::<4>().0;
         for g in 0..8 {
             let r = g * 4;
-            let r0 = rows[r][p_blk..p_blk + 32].as_chunks::<4>().0;
-            let r1 = rows[r + 1][p_blk..p_blk + 32].as_chunks::<4>().0;
-            let r2 = rows[r + 2][p_blk..p_blk + 32].as_chunks::<4>().0;
-            let r3 = rows[r + 3][p_blk..p_blk + 32].as_chunks::<4>().0;
-            for (d, (((&a0, &a1), &a2), &a3)) in
-                dst_blk.iter_mut().zip(r0.iter().zip(r1).zip(r2).zip(r3))
-            {
-                let [c0, c1, c2, c3] = transpose_4x4_f32(a0, a1, a2, a3);
-                d[0][r..r + 4].copy_from_slice(&c0);
-                d[1][r..r + 4].copy_from_slice(&c1);
-                d[2][r..r + 4].copy_from_slice(&c2);
-                d[3][r..r + 4].copy_from_slice(&c3);
-            }
+            let [c0, c1, c2, c3] = transpose_4x4_f32(
+                r_quads[r][p],
+                r_quads[r + 1][p],
+                r_quads[r + 2][p],
+                r_quads[r + 3][p],
+            );
+            d0c[g] = c0;
+            d1c[g] = c1;
+            d2c[g] = c2;
+            d3c[g] = c3;
         }
-        p_blk += 32;
     }
-    if p_blk < kc {
-        let (dst_quads, dst_rem) = dst_cols[p_blk..kc].as_chunks_mut::<4>();
-        for g in 0..8 {
-            let r = g * 4;
-            let (r0_q, r0_rem) = rows[r][p_blk..kc].as_chunks::<4>();
-            let (r1_q, r1_rem) = rows[r + 1][p_blk..kc].as_chunks::<4>();
-            let (r2_q, r2_rem) = rows[r + 2][p_blk..kc].as_chunks::<4>();
-            let (r3_q, r3_rem) = rows[r + 3][p_blk..kc].as_chunks::<4>();
-            for (d, (((&a0, &a1), &a2), &a3)) in dst_quads
-                .iter_mut()
-                .zip(r0_q.iter().zip(r1_q).zip(r2_q).zip(r3_q))
-            {
-                let [c0, c1, c2, c3] = transpose_4x4_f32(a0, a1, a2, a3);
-                d[0][r..r + 4].copy_from_slice(&c0);
-                d[1][r..r + 4].copy_from_slice(&c1);
-                d[2][r..r + 4].copy_from_slice(&c2);
-                d[3][r..r + 4].copy_from_slice(&c3);
-            }
-            for (d, (((&a0, &a1), &a2), &a3)) in dst_rem
-                .iter_mut()
-                .zip(r0_rem.iter().zip(r1_rem).zip(r2_rem).zip(r3_rem))
-            {
-                d[r] = a0;
-                d[r + 1] = a1;
-                d[r + 2] = a2;
-                d[r + 3] = a3;
-            }
+    let rem_start = dst_quads.len() * 4;
+    for (k, d) in dst_rem.iter_mut().enumerate() {
+        let col = rem_start + k;
+        for r in 0..32 {
+            d[r] = rows[r][col];
         }
     }
 }
 
 /// Packs 32 rows × `kc` columns of `f32` into `kc` contiguous columns of height 32
-/// using pointer-free safe NEON value intrinsics.
-/// L1-blocks `p` in chunks of 32 columns (4 KiB of destination cache lines) and processes 4 rows
-/// at a time so both source streams (4 rows) and destination cache lines (32 lines) stay L1d-hot.
+/// using Apple AMX `LDZ` + `EXTRY` + `STY` hardware 32×32 transpose for full 32-column
+/// blocks and pointer-free safe NEON for any `< 32`-column remainder.
 #[inline]
 pub(crate) fn pack_32_f32(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
-    // SAFETY: `src/amx.rs` is compiled only on `aarch64-apple-darwin` where NEON is mandatory.
-    unsafe { pack_32_f32_neon(rows, kc, dst) }
+    assert!(rows.len() == 32 && dst.len() >= kc * 32);
+    for r in rows {
+        assert!(r.len() >= kc);
+    }
+    let full_blks = if kc <= 128 { kc / 32 } else { 0 };
+    if full_blks > 0 {
+        // SAFETY: `src/amx.rs` is compiled only on `aarch64-apple-darwin`; lengths verified above.
+        let _amx = unsafe { AmxGuard::enter() };
+        let dst_ptr = dst.as_mut_ptr();
+        unsafe {
+            for blk in 0..full_blks {
+                let p_off = blk * 32;
+                let d_base = dst_ptr.add(p_off * 32);
+                for (r, row) in rows.iter().enumerate().take(16) {
+                    let ptr = row.as_ptr().add(p_off) as u64;
+                    let z = (r as u64) * 4;
+                    amx_ldz((1u64 << 62) | (z << 56) | (ptr & PTR_MASK));
+                }
+                for (r, row) in rows[16..32].iter().enumerate() {
+                    let ptr = row.as_ptr().add(p_off) as u64;
+                    let z = (r as u64) * 4 + 2;
+                    amx_ldz((1u64 << 62) | (z << 56) | (ptr & PTR_MASK));
+                }
+                for c in 0..16usize {
+                    let base = (1u64 << 28) | (((c as u64) << 2) << 20);
+                    amx_extry(base);
+                    amx_extry(base | (2u64 << 20) | 0x40);
+                    amx_extry(base | (1u64 << 20) | 0x80);
+                    amx_extry(base | (3u64 << 20) | 0xc0);
+                    let d0 = d_base.add(c * 32) as u64;
+                    let d1 = d_base.add((c + 16) * 32) as u64;
+                    amx_sty((1u64 << 62) | (d0 & PTR_MASK));
+                    amx_sty((1u64 << 62) | (2u64 << 56) | (d1 & PTR_MASK));
+                }
+            }
+        }
+    }
+    let done = full_blks * 32;
+    if done < kc {
+        let tail_rows: [&[f32]; 32] = std::array::from_fn(|i| &rows[i][done..kc]);
+        // SAFETY: `src/amx.rs` is compiled only on `aarch64-apple-darwin` where NEON is mandatory.
+        unsafe { pack_32_f32_neon(&tail_rows, kc - done, &mut dst[done * 32..]) }
+    }
 }
 
-/// Packs `N` rows (multiple of 2) × `kc` columns of `f64` into `kc` contiguous columns of height `N`
-/// using 100% safe L1-blocked Rust.
-/// L1-blocks `p` in chunks of 16 columns so both source streams and destination cache lines stay L1d-hot.
+/// Packs `N` rows (multiple of 2) × `kc` columns of `f64` into `kc` contiguous columns of height `N`.
+/// Uses Apple AMX `LDZ` + `EXTRY` + `STY` hardware 16×16 transpose for `N == 16` full blocks,
+/// and 100% safe single-pass Rust for remainders and other widths.
 #[inline]
 pub(crate) fn pack_f64_panel<const N: usize>(rows: &[&[f64]], kc: usize, dst: &mut [f64]) {
     assert!(rows.len() == N && dst.len() >= kc * N);
     for r in rows {
         assert!(r.len() >= kc);
     }
-    let dst_cols = dst[..kc * N].as_chunks_mut::<N>().0;
-    let mut p_blk = 0;
-    while p_blk + 16 <= kc {
-        let dst_blk = &mut dst_cols[p_blk..p_blk + 16];
-        let mut r = 0;
-        while r + 2 <= N {
-            let r0 = &rows[r][p_blk..p_blk + 16];
-            let r1 = &rows[r + 1][p_blk..p_blk + 16];
-            for (d, (a, b)) in dst_blk
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(r0.as_chunks::<4>().0.iter().zip(r1.as_chunks::<4>().0))
-            {
-                d[0][r] = a[0];
-                d[0][r + 1] = b[0];
-                d[1][r] = a[1];
-                d[1][r + 1] = b[1];
-                d[2][r] = a[2];
-                d[2][r + 1] = b[2];
-                d[3][r] = a[3];
-                d[3][r + 1] = b[3];
+    let mut done = 0usize;
+    if N == 16 && (16..=128).contains(&kc) {
+        let full_blks = kc / 16;
+        // SAFETY: `src/amx.rs` is compiled only on `aarch64-apple-darwin`; lengths verified above.
+        let _amx = unsafe { AmxGuard::enter() };
+        let dst_ptr = dst.as_mut_ptr();
+        unsafe {
+            for blk in 0..full_blks {
+                let p_off = blk * 16;
+                let d_base = dst_ptr.add(p_off * 16);
+                for (r, row) in rows.iter().enumerate().take(8) {
+                    let ptr = row.as_ptr().add(p_off) as u64;
+                    let z = (r as u64) * 8;
+                    amx_ldz((1u64 << 62) | (z << 56) | (ptr & PTR_MASK));
+                }
+                for (r, row) in rows[8..16].iter().enumerate() {
+                    let ptr = row.as_ptr().add(p_off) as u64;
+                    let z = (r as u64) * 8 + 2;
+                    amx_ldz((1u64 << 62) | (z << 56) | (ptr & PTR_MASK));
+                }
+                for c in 0..8usize {
+                    let base = ((c as u64) << 3) << 20;
+                    amx_extry(base);
+                    amx_extry(base | (2u64 << 20) | 0x40);
+                    amx_extry(base | (1u64 << 20) | 0x80);
+                    amx_extry(base | (3u64 << 20) | 0xc0);
+                    let d0 = d_base.add(c * 16) as u64;
+                    let d1 = d_base.add((c + 8) * 16) as u64;
+                    amx_sty((1u64 << 62) | (d0 & PTR_MASK));
+                    amx_sty((1u64 << 62) | (2u64 << 56) | (d1 & PTR_MASK));
+                }
             }
-            r += 2;
         }
-        p_blk += 16;
+        done = full_blks * 16;
     }
-    if p_blk < kc {
-        let dst_tail = &mut dst_cols[p_blk..kc];
-        let mut r = 0;
-        while r + 2 <= N {
-            let r0 = &rows[r][p_blk..kc];
-            let r1 = &rows[r + 1][p_blk..kc];
-            let (d2, drem) = dst_tail.as_chunks_mut::<2>();
-            let (a2, arem) = r0.as_chunks::<2>();
-            let (b2, brem) = r1.as_chunks::<2>();
-            for (d, (a, b)) in d2.iter_mut().zip(a2.iter().zip(b2)) {
-                d[0][r] = a[0];
-                d[0][r + 1] = b[0];
-                d[1][r] = a[1];
-                d[1][r + 1] = b[1];
-            }
-            if let (Some(d), Some(&a), Some(&b)) = (drem.first_mut(), arem.first(), brem.first()) {
-                d[r] = a;
-                d[r + 1] = b;
-            }
-            r += 2;
+    if done == kc {
+        return;
+    }
+    let rem_kc = kc - done;
+    let r_quads: [&[[f64; 4]]; N] = std::array::from_fn(|i| rows[i][done..kc].as_chunks::<4>().0);
+    let (dst_quads, dst_rem) = dst[done * N..kc * N]
+        .as_chunks_mut::<N>()
+        .0
+        .as_chunks_mut::<4>();
+    for (p, [d0, d1, d2, d3]) in dst_quads.iter_mut().enumerate() {
+        let d0c = d0.as_chunks_mut::<2>().0;
+        let d1c = d1.as_chunks_mut::<2>().0;
+        let d2c = d2.as_chunks_mut::<2>().0;
+        let d3c = d3.as_chunks_mut::<2>().0;
+        for g in 0..N / 2 {
+            let a = r_quads[g * 2][p];
+            let b = r_quads[g * 2 + 1][p];
+            d0c[g] = [a[0], b[0]];
+            d1c[g] = [a[1], b[1]];
+            d2c[g] = [a[2], b[2]];
+            d3c[g] = [a[3], b[3]];
+        }
+    }
+    let rem_start = done + dst_quads.len() * 4;
+    debug_assert_eq!(rem_start + dst_rem.len(), done + rem_kc);
+    for (k, d) in dst_rem.iter_mut().enumerate() {
+        let col = rem_start + k;
+        for r in 0..N {
+            d[r] = rows[r][col];
         }
     }
 }

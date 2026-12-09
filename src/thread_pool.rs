@@ -504,7 +504,15 @@ impl<T> ChunkWriter<'_, T> {
     #[inline]
     pub(crate) fn write_mapped<U: Copy, F: Fn(U) -> T>(&mut self, src: &[U], f: F) {
         let end = self.written + src.len();
-        for (slot, &val) in self.buf[self.written..end].iter_mut().zip(src) {
+        let (dst_chunks, dst_rem) = self.buf[self.written..end].as_chunks_mut::<4>();
+        let (src_chunks, src_rem) = src.as_chunks::<4>();
+        for (d, s) in dst_chunks.iter_mut().zip(src_chunks) {
+            d[0].write(f(s[0]));
+            d[1].write(f(s[1]));
+            d[2].write(f(s[2]));
+            d[3].write(f(s[3]));
+        }
+        for (slot, &val) in dst_rem.iter_mut().zip(src_rem) {
             slot.write(f(val));
         }
         self.written = end;

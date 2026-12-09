@@ -9,6 +9,7 @@
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::matrix::Matrix;
 use crate::thread_pool::global_pool;
@@ -679,8 +680,12 @@ impl<'a, T> SubMatMut<'a, T> {
     /// Dispatches disjoint 2D tiles for guided BLIS parallel GEMM:
     /// `big_tasks` full-width slabs of `big_rows` rows, followed by `tail_panels` row slabs
     /// of `tail_rows` rows each split into `tail_col_tiles` columns of width `tail_cols`.
+    ///
+    /// `with_ctx` wraps each participating thread's tile-stealing loop so per-thread state
+    /// (such as Apple AMX context and A-pack scratch buffers) is acquired once per worker
+    /// rather than once per tile.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn par_for_guided_tiles_capped_mut<F>(
+    pub(crate) fn par_for_guided_tiles_capped_mut<S: ?Sized, C, F>(
         &mut self,
         max_threads: usize,
         big_tasks: usize,
@@ -689,10 +694,12 @@ impl<'a, T> SubMatMut<'a, T> {
         tail_rows: usize,
         tail_col_tiles: usize,
         tail_cols: usize,
+        with_ctx: C,
         f: F,
     ) where
         T: Send,
-        F: Fn(usize, SubMatMut<'_, T>) + Sync,
+        C: Fn(&mut dyn FnMut(&mut S)) + Sync,
+        F: Fn(&mut S, usize, SubMatMut<'_, T>) + Sync,
     {
         let total_tiles = big_tasks + tail_panels * tail_col_tiles;
         if total_tiles == 0 || self.rows == 0 || self.cols == 0 {
@@ -734,7 +741,13 @@ impl<'a, T> SubMatMut<'a, T> {
                 Some(row_slab)
             }
         };
-        dispatch_submat_chunks_capped(max_threads, total_tiles, &mut next_chunk, f);
+        dispatch_submat_chunks_capped_with_ctx(
+            max_threads,
+            total_tiles,
+            &mut next_chunk,
+            with_ctx,
+            f,
+        );
     }
 
     /// Dispatches disjoint column chunks of width `chunk_cols` in parallel across the global pool.
@@ -984,6 +997,83 @@ where
     F: Fn(usize, SubMatMut<'_, T>) + Sync,
 {
     dispatch_submat_chunks_capped(global_pool().num_threads(), num_chunks, next_chunk, f);
+}
+
+fn dispatch_submat_chunks_capped_with_ctx<'a, T, S: ?Sized, N, C, F>(
+    max_threads: usize,
+    num_chunks: usize,
+    next_chunk: &mut N,
+    with_ctx: C,
+    f: F,
+) where
+    T: Send + 'a,
+    N: FnMut() -> Option<SubMatMut<'a, T>>,
+    C: Fn(&mut dyn FnMut(&mut S)) + Sync,
+    F: Fn(&mut S, usize, SubMatMut<'_, T>) + Sync,
+{
+    let pool = global_pool();
+    let eff_threads = max_threads.min(pool.num_threads()).min(num_chunks).max(1);
+    let next_tile = AtomicUsize::new(0);
+    macro_rules! run_stack_ctx {
+        ($n:expr) => {{
+            let mut slots: [Mutex<Option<SubMatMut<'a, T>>>; $n] = [const { Mutex::new(None) }; $n];
+            for slot in slots.iter_mut().take(num_chunks) {
+                *slot
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = next_chunk();
+            }
+            pool.parallel_for_capped(eff_threads, eff_threads, |_| {
+                if next_tile.load(Ordering::Relaxed) >= num_chunks {
+                    return;
+                }
+                let mut body = |state: &mut S| loop {
+                    let tid = next_tile.fetch_add(1, Ordering::Relaxed);
+                    if tid >= num_chunks {
+                        break;
+                    }
+                    let sub = slots[tid]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(sub) = sub {
+                        f(state, tid, sub);
+                    }
+                };
+                with_ctx(&mut body);
+            });
+        }};
+    }
+    if num_chunks <= 8 {
+        run_stack_ctx!(8);
+    } else if num_chunks <= 16 {
+        run_stack_ctx!(16);
+    } else if num_chunks <= 64 {
+        run_stack_ctx!(64);
+    } else if num_chunks <= 128 {
+        run_stack_ctx!(128);
+    } else {
+        let slots: Vec<Mutex<Option<SubMatMut<'a, T>>>> =
+            (0..num_chunks).map(|_| Mutex::new(next_chunk())).collect();
+        pool.parallel_for_capped(eff_threads, eff_threads, |_| {
+            if next_tile.load(Ordering::Relaxed) >= num_chunks {
+                return;
+            }
+            let mut body = |state: &mut S| loop {
+                let tid = next_tile.fetch_add(1, Ordering::Relaxed);
+                if tid >= num_chunks {
+                    break;
+                }
+                let sub = slots[tid]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(sub) = sub {
+                    f(state, tid, sub);
+                }
+            };
+            with_ctx(&mut body);
+        });
+    }
 }
 
 fn dispatch_submat_chunks_capped<'a, T, N, F>(

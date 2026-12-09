@@ -102,12 +102,12 @@ pub fn kronecker_views<T: Ring>(lhs: MatrixView<'_, T>, rhs: MatrixView<'_, T>) 
         }
     };
 
-    // Cap participating threads to 4 with dynamic work-stealing slabs for memory-write-bound
-    // Kronecker products so P-cores saturate DRAM write bandwidth without E-core tail stalls.
+    // Cap participating threads to 2 for memory-write-bound Kronecker products so P-cores
+    // saturate DRAM write bandwidth while minimizing OS VM page-fault lock contention.
     let pool = global_pool();
     let out = if total >= 65_536 && lhs_rows >= 4 && pool.num_threads() > 1 {
-        let max_t = pool.num_threads().min(4);
-        let num_tasks = (max_t * 4).min(lhs_rows);
+        let max_t = pool.num_threads().min(2);
+        let num_tasks = (max_t * 2).min(lhs_rows);
         let rows_per_task = lhs_rows.div_ceil(num_tasks);
         let chunk_elems = rows_per_task * rhs_rows * out_cols;
         pool.parallel_init_vec_capped(max_t, total, chunk_elems, |tid, writer| {
