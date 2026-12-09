@@ -425,20 +425,31 @@ fn epilogue_f64_general(_amx: &AmxGuard, alpha: f64, beta: f64, mut c: MicroTile
 /// `32×32` Apple AMX `f32` GEMM micro-kernel accepting an arbitrary row stride `b_rs`
 /// for row-contiguous `B` (so row-major `B` needs zero packing when `nr_eff == 32`).
 #[allow(clippy::too_many_lines)]
-pub(crate) unsafe fn micro_f32_32x32_strided_b(
+pub(crate) fn micro_f32_32x32_strided_b(
     kc: usize,
     alpha: f32,
-    a_ptr: *const f32,
-    b_ptr: *const f32,
+    a_packed: &[f32],
+    b_slice: &[f32],
     b_rs: usize,
     beta: f32,
     mut c: MicroTileMut<'_, f32>,
 ) {
     let (c_rs, c_cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
+    assert!(mr_eff <= 32 && nr_eff <= 32);
+    assert_packed_len(a_packed.len(), kc, 32);
+    if kc > 0 {
+        let need = (kc - 1)
+            .checked_mul(b_rs)
+            .and_then(|o| o.checked_add(32))
+            .expect("strided B offset overflow");
+        assert!(b_slice.len() >= need, "strided B slice too short");
+    }
     if kc == 0 || mr_eff == 0 || nr_eff == 0 {
         return;
     }
 
+    let a_ptr = a_packed.as_ptr();
+    let b_ptr = b_slice.as_ptr();
     let amx = unsafe { AmxGuard::enter() };
 
     let full_row_major = mr_eff == 32 && nr_eff == 32 && c_cs == 1;
@@ -613,32 +624,37 @@ pub(crate) fn micro_f32_32x32(
     beta: f32,
     c: MicroTileMut<'_, f32>,
 ) {
-    assert!(c.rows() <= 32 && c.cols() <= 32);
-    assert_packed_len(a_packed.len(), kc, 32);
-    assert_packed_len(b_packed.len(), kc, 32);
-    // SAFETY: Panel lengths verified above and `MicroTileMut` guarantees exclusive in-bounds access.
-    unsafe {
-        micro_f32_32x32_strided_b(kc, alpha, a_packed.as_ptr(), b_packed.as_ptr(), 32, beta, c);
-    }
+    micro_f32_32x32_strided_b(kc, alpha, a_packed, b_packed, 32, beta, c);
 }
 
 /// `16×32` Apple AMX `f64` GEMM micro-kernel accepting an arbitrary row stride `b_rs`
 /// for row-contiguous `B`.
 #[allow(clippy::too_many_lines)]
-pub(crate) unsafe fn micro_f64_16x32_strided_b(
+pub(crate) fn micro_f64_16x32_strided_b(
     kc: usize,
     alpha: f64,
-    a_ptr: *const f64,
-    b_ptr: *const f64,
+    a_packed: &[f64],
+    b_slice: &[f64],
     b_rs: usize,
     beta: f64,
     mut c: MicroTileMut<'_, f64>,
 ) {
     let (c_rs, c_cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
+    assert!(mr_eff <= 16 && nr_eff <= 32);
+    assert_packed_len(a_packed.len(), kc, 16);
+    if kc > 0 {
+        let need = (kc - 1)
+            .checked_mul(b_rs)
+            .and_then(|o| o.checked_add(32))
+            .expect("strided B offset overflow");
+        assert!(b_slice.len() >= need, "strided B slice too short");
+    }
     if kc == 0 || mr_eff == 0 || nr_eff == 0 {
         return;
     }
 
+    let a_ptr = a_packed.as_ptr();
+    let b_ptr = b_slice.as_ptr();
     let amx = unsafe { AmxGuard::enter() };
 
     let full_row_major = mr_eff == 16 && nr_eff == 32 && c_cs == 1;
@@ -818,11 +834,5 @@ pub(crate) fn micro_f64_16x32(
     beta: f64,
     c: MicroTileMut<'_, f64>,
 ) {
-    assert!(c.rows() <= 16 && c.cols() <= 32);
-    assert_packed_len(a_packed.len(), kc, 16);
-    assert_packed_len(b_packed.len(), kc, 32);
-    // SAFETY: Panel lengths verified above and `MicroTileMut` guarantees exclusive in-bounds access.
-    unsafe {
-        micro_f64_16x32_strided_b(kc, alpha, a_packed.as_ptr(), b_packed.as_ptr(), 32, beta, c);
-    }
+    micro_f64_16x32_strided_b(kc, alpha, a_packed, b_packed, 32, beta, c);
 }

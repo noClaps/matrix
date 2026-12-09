@@ -232,17 +232,20 @@ impl<'a, T> SubMatRef<'a, T> {
     /// Returns the shared slice spanning from `(0, c0)` through `(rows - 1, cols - 1)`
     /// (requires `col_stride == 1`). Used by strided-B micro-kernels for bounds checking.
     ///
-    /// Note: callers must only invoke this on a `SubMatRef` whose inter-row gaps (when
-    /// `rs > cols`) are not concurrently mutably borrowed via a sibling column-split `SubMatMut`.
+    /// # Safety
+    /// Callers must ensure that when `self.row_stride() > self.cols()`, none of the inter-row
+    /// gap elements between `(0, c0)` and `(rows - 1, cols - 1)` are concurrently mutably
+    /// borrowed via a sibling column-split `SubMatMut`.
     #[inline]
-    pub(crate) fn strided_tail_slice(&self, c0: usize) -> &'a [T] {
+    pub(crate) unsafe fn strided_tail_slice(&self, c0: usize) -> &'a [T] {
         assert!(self.cs == 1 && c0 <= self.cols);
         if self.rows == 0 || c0 == self.cols {
             return &[];
         }
         let len = (self.rows - 1) * self.rs + (self.cols - c0);
         // SAFETY: All elements from `(0, c0)` through `(rows - 1, cols - 1)` lie within the
-        // backing slice from which `SubMatRef` was constructed (validated on construction).
+        // backing allocation from which `SubMatRef` was constructed (validated on construction),
+        // and the caller guarantees no sibling mutable borrow overlaps the inter-row gaps.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(c0), len) }
     }
 }
@@ -638,7 +641,10 @@ impl<'a, T> SubMatMut<'a, T> {
         if mr_eff == 0 || nr_eff == 0 || kc == 0 {
             return;
         }
-        let b_slice = b_block.strided_tail_slice(b_col);
+        // SAFETY: `gemm_microkernel_strided_b_at` is only called on `B` blocks whose row range
+        // is disjoint from any concurrently mutably borrowed `C` output matrix (no sibling
+        // column-split `SubMatMut` aliases `b_block`'s inter-row gaps).
+        let b_slice = unsafe { b_block.strided_tail_slice(b_col) };
         T::gemm_microkernel_tile_strided_b(
             kc,
             alpha,

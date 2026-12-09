@@ -169,7 +169,7 @@ mod neon {
     };
 
     use crate::complex::Complex;
-    use crate::traits::assert_packed_len;
+    use crate::traits::{MicroTileMut, assert_packed_len};
 
     /// NEON 4×4 f32 matrix transpose storing into `dst` with row stride `dst_stride`.
     #[inline(always)]
@@ -289,21 +289,20 @@ mod neon {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
-    pub unsafe fn micro_f32_8x12(
+    pub fn micro_f32_8x12(
         kc: usize,
         alpha: f32,
         a_packed: &[f32],
         b_packed: &[f32],
         beta: f32,
-        cp: *mut f32,
-        c_row_stride: usize,
-        c_col_stride: usize,
-        mr_eff: usize,
-        nr_eff: usize,
+        mut c: MicroTileMut<'_, f32>,
     ) {
+        let (c_row_stride, c_col_stride, mr_eff, nr_eff) =
+            (c.row_stride(), c.col_stride(), c.rows(), c.cols());
         assert!(mr_eff <= 8 && nr_eff <= 12);
         assert_packed_len(a_packed.len(), kc, 8);
         assert_packed_len(b_packed.len(), kc, 12);
+        let cp = c.as_mut_ptr();
 
         unsafe {
             let zero = vdupq_n_f32(0.0);
@@ -488,20 +487,18 @@ mod neon {
                     vst1q_f32(tmp.as_mut_ptr(), row.0);
                     vst1q_f32(tmp.as_mut_ptr().add(4), row.1);
                     vst1q_f32(tmp.as_mut_ptr().add(8), row.2);
-                    let row_ptr = cp.add(r * c_row_stride);
                     if beta == 0.0 {
                         for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                            *row_ptr.add(col * c_col_stride) = val;
+                            *c.get_mut(r, col) = val;
                         }
                     } else if beta == 1.0 {
                         for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                            let ptr = row_ptr.add(col * c_col_stride);
-                            *ptr += val;
+                            *c.get_mut(r, col) += val;
                         }
                     } else {
                         for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                            let ptr = row_ptr.add(col * c_col_stride);
-                            *ptr = beta.mul_add(*ptr, val);
+                            let cell = c.get_mut(r, col);
+                            *cell = beta.mul_add(*cell, val);
                         }
                     }
                 }
@@ -512,21 +509,20 @@ mod neon {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
-    pub unsafe fn micro_f64_8x6(
+    pub fn micro_f64_8x6(
         kc: usize,
         alpha: f64,
         a_packed: &[f64],
         b_packed: &[f64],
         beta: f64,
-        cp: *mut f64,
-        c_row_stride: usize,
-        c_col_stride: usize,
-        mr_eff: usize,
-        nr_eff: usize,
+        mut c: MicroTileMut<'_, f64>,
     ) {
+        let (c_row_stride, c_col_stride, mr_eff, nr_eff) =
+            (c.row_stride(), c.col_stride(), c.rows(), c.cols());
         assert!(mr_eff <= 8 && nr_eff <= 6);
         assert_packed_len(a_packed.len(), kc, 8);
         assert_packed_len(b_packed.len(), kc, 6);
+        let cp = c.as_mut_ptr();
 
         unsafe {
             let zero = vdupq_n_f64(0.0);
@@ -715,20 +711,18 @@ mod neon {
                     vst1q_f64(tmp.as_mut_ptr(), row.0);
                     vst1q_f64(tmp.as_mut_ptr().add(2), row.1);
                     vst1q_f64(tmp.as_mut_ptr().add(4), row.2);
-                    let row_ptr = cp.add(r * c_row_stride);
                     if beta == 0.0 {
                         for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                            *row_ptr.add(col * c_col_stride) = val;
+                            *c.get_mut(r, col) = val;
                         }
                     } else if beta == 1.0 {
                         for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                            let ptr = row_ptr.add(col * c_col_stride);
-                            *ptr += val;
+                            *c.get_mut(r, col) += val;
                         }
                     } else {
                         for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                            let ptr = row_ptr.add(col * c_col_stride);
-                            *ptr = beta.mul_add(*ptr, val);
+                            let cell = c.get_mut(r, col);
+                            *cell = beta.mul_add(*cell, val);
                         }
                     }
                 }
@@ -851,21 +845,20 @@ mod neon {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub unsafe fn micro_i32_8x12(
+    pub fn micro_i32_8x12(
         kc: usize,
         alpha: i32,
         a_packed: &[i32],
         b_packed: &[i32],
         beta: i32,
-        cp: *mut i32,
-        c_row_stride: usize,
-        c_col_stride: usize,
-        mr_eff: usize,
-        nr_eff: usize,
+        mut c: MicroTileMut<'_, i32>,
     ) {
+        let (c_row_stride, c_col_stride, mr_eff, nr_eff) =
+            (c.row_stride(), c.col_stride(), c.rows(), c.cols());
         assert!(mr_eff <= 8 && nr_eff <= 12);
         assert_packed_len(a_packed.len(), kc, 8);
         assert_packed_len(b_packed.len(), kc, 12);
+        let cp = c.as_mut_ptr();
 
         unsafe {
             let zero = vdupq_n_s32(0);
@@ -1050,13 +1043,12 @@ mod neon {
                     vst1q_s32(tmp.as_mut_ptr(), row.0);
                     vst1q_s32(tmp.as_mut_ptr().add(4), row.1);
                     vst1q_s32(tmp.as_mut_ptr().add(8), row.2);
-                    let row_ptr = cp.add(r * c_row_stride);
                     for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                        let ptr = row_ptr.add(col * c_col_stride);
-                        *ptr = if beta == 0 {
+                        let cell = c.get_mut(r, col);
+                        *cell = if beta == 0 {
                             val
                         } else {
-                            beta.wrapping_mul(*ptr).wrapping_add(val)
+                            beta.wrapping_mul(*cell).wrapping_add(val)
                         };
                     }
                 }
@@ -1068,21 +1060,20 @@ mod neon {
     /// loads/stores and 24 accumulator registers (`4 rows × 3 col-pairs × {re, im}`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
-    pub unsafe fn micro_c64_4x6(
+    pub fn micro_c64_4x6(
         kc: usize,
         alpha: Complex<f64>,
         a_packed: &[Complex<f64>],
         b_packed: &[Complex<f64>],
         beta: Complex<f64>,
-        cp: *mut Complex<f64>,
-        c_row_stride: usize,
-        c_col_stride: usize,
-        mr_eff: usize,
-        nr_eff: usize,
+        mut c: MicroTileMut<'_, Complex<f64>>,
     ) {
+        let (c_row_stride, c_col_stride, mr_eff, nr_eff) =
+            (c.row_stride(), c.col_stride(), c.rows(), c.cols());
         assert!(mr_eff <= 4 && nr_eff <= 6);
         assert_packed_len(a_packed.len(), kc, 4);
         assert_packed_len(b_packed.len(), kc, 6);
+        let cp = c.as_mut_ptr();
 
         unsafe {
             let z = vdupq_n_f64(0.0);
@@ -1303,10 +1294,9 @@ mod neon {
                     vst2q_f64(tp, float64x2x2_t(row.0, row.1));
                     vst2q_f64(tp.add(4), float64x2x2_t(row.2, row.3));
                     vst2q_f64(tp.add(8), float64x2x2_t(row.4, row.5));
-                    let row_ptr = cp.add(r * c_row_stride);
                     for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                        let ptr = row_ptr.add(col * c_col_stride);
-                        *ptr = if beta_zero { val } else { beta * *ptr + val };
+                        let cell = c.get_mut(r, col);
+                        *cell = if beta_zero { val } else { beta * *cell + val };
                     }
                 }
             }
@@ -1436,25 +1426,24 @@ mod avx2 {
         _mm256_set1_ps, _mm256_setzero_pd, _mm256_setzero_ps, _mm256_storeu_pd, _mm256_storeu_ps,
     };
 
-    use crate::traits::assert_packed_len;
+    use crate::traits::{MicroTileMut, assert_packed_len};
 
     #[target_feature(enable = "avx2,fma")]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
-    pub unsafe fn micro_f32_6x16(
+    pub fn micro_f32_6x16(
         kc: usize,
         alpha: f32,
         a_packed: &[f32],
         b_packed: &[f32],
         beta: f32,
-        cp: *mut f32,
-        c_row_stride: usize,
-        c_col_stride: usize,
-        mr_eff: usize,
-        nr_eff: usize,
+        mut c: MicroTileMut<'_, f32>,
     ) {
+        let (c_row_stride, c_col_stride, mr_eff, nr_eff) =
+            (c.row_stride(), c.col_stride(), c.rows(), c.cols());
         assert!(mr_eff <= 6 && nr_eff <= 16);
         assert_packed_len(a_packed.len(), kc, 6);
         assert_packed_len(b_packed.len(), kc, 16);
+        let cp = c.as_mut_ptr();
         unsafe {
             let zero = _mm256_setzero_ps();
             let (mut c00, mut c01) = (zero, zero);
@@ -1531,13 +1520,12 @@ mod avx2 {
                 for (r, row) in rows.iter().take(mr_eff).enumerate() {
                     _mm256_storeu_ps(tmp.as_mut_ptr(), row.0);
                     _mm256_storeu_ps(tmp.as_mut_ptr().add(8), row.1);
-                    let row_ptr = cp.add(r * c_row_stride);
                     for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                        let ptr = row_ptr.add(col * c_col_stride);
-                        *ptr = if beta == 0.0 {
+                        let cell = c.get_mut(r, col);
+                        *cell = if beta == 0.0 {
                             val
                         } else {
-                            beta.mul_add(*ptr, val)
+                            beta.mul_add(*cell, val)
                         };
                     }
                 }
@@ -1547,21 +1535,20 @@ mod avx2 {
 
     #[target_feature(enable = "avx2,fma")]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
-    pub unsafe fn micro_f64_6x8(
+    pub fn micro_f64_6x8(
         kc: usize,
         alpha: f64,
         a_packed: &[f64],
         b_packed: &[f64],
         beta: f64,
-        cp: *mut f64,
-        c_row_stride: usize,
-        c_col_stride: usize,
-        mr_eff: usize,
-        nr_eff: usize,
+        mut c: MicroTileMut<'_, f64>,
     ) {
+        let (c_row_stride, c_col_stride, mr_eff, nr_eff) =
+            (c.row_stride(), c.col_stride(), c.rows(), c.cols());
         assert!(mr_eff <= 6 && nr_eff <= 8);
         assert_packed_len(a_packed.len(), kc, 6);
         assert_packed_len(b_packed.len(), kc, 8);
+        let cp = c.as_mut_ptr();
         unsafe {
             let zero = _mm256_setzero_pd();
             let (mut c00, mut c01) = (zero, zero);
@@ -1638,13 +1625,12 @@ mod avx2 {
                 for (r, row) in rows.iter().take(mr_eff).enumerate() {
                     _mm256_storeu_pd(tmp.as_mut_ptr(), row.0);
                     _mm256_storeu_pd(tmp.as_mut_ptr().add(4), row.1);
-                    let row_ptr = cp.add(r * c_row_stride);
                     for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                        let ptr = row_ptr.add(col * c_col_stride);
-                        *ptr = if beta == 0.0 {
+                        let cell = c.get_mut(r, col);
+                        *cell = if beta == 0.0 {
                             val
                         } else {
-                            beta.mul_add(*ptr, val)
+                            beta.mul_add(*cell, val)
                         };
                     }
                 }
@@ -1759,26 +1745,7 @@ impl Ring for f32 {
         beta: Self,
         c: MicroTileMut<'_, Self>,
     ) {
-        assert_packed_len(a_packed.len(), kc, 32);
-        if kc > 0 {
-            let need = (kc - 1)
-                .checked_mul(b_row_stride)
-                .and_then(|o| o.checked_add(32))
-                .expect("strided B offset overflow");
-            assert!(b_slice.len() >= need, "strided B slice too short");
-        }
-        // SAFETY: Bounds checked above and `MicroTileMut` guarantees exclusive in-bounds access.
-        unsafe {
-            crate::amx::micro_f32_32x32_strided_b(
-                kc,
-                alpha,
-                a_packed.as_ptr(),
-                b_slice.as_ptr(),
-                b_row_stride,
-                beta,
-                c,
-            );
-        }
+        crate::amx::micro_f32_32x32_strided_b(kc, alpha, a_packed, b_slice, b_row_stride, beta, c);
     }
 
     #[inline]
@@ -1870,8 +1837,7 @@ impl Ring for f32 {
         a_packed: &[Self],
         b_packed: &[Self],
         beta: Self,
-        #[cfg_attr(all(target_arch = "aarch64", target_os = "macos"), allow(unused_mut))]
-        mut c: MicroTileMut<'_, Self>,
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))] mut c: MicroTileMut<'_, Self>,
     ) {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         crate::amx::micro_f32_32x32(kc, alpha, a_packed, b_packed, beta, c);
@@ -1880,41 +1846,13 @@ impl Ring for f32 {
             target_feature = "neon",
             not(target_os = "macos")
         ))]
-        // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
-        unsafe {
-            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
-            neon::micro_f32_8x12(
-                kc,
-                alpha,
-                a_packed,
-                b_packed,
-                beta,
-                c.as_mut_ptr(),
-                rs,
-                cs,
-                mr_eff,
-                nr_eff,
-            );
-        }
+        neon::micro_f32_8x12(kc, alpha, a_packed, b_packed, beta, c);
         #[cfg(target_arch = "x86_64")]
         {
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                // SAFETY: AVX2+FMA verified above and `MicroTileMut` guarantees in-bounds access.
+                // SAFETY: AVX2+FMA verified above.
                 unsafe {
-                    let (rs, cs, mr_eff, nr_eff) =
-                        (c.row_stride(), c.col_stride(), c.rows(), c.cols());
-                    avx2::micro_f32_6x16(
-                        kc,
-                        alpha,
-                        a_packed,
-                        b_packed,
-                        beta,
-                        c.as_mut_ptr(),
-                        rs,
-                        cs,
-                        mr_eff,
-                        nr_eff,
-                    );
+                    avx2::micro_f32_6x16(kc, alpha, a_packed, b_packed, beta, c);
                 }
             } else {
                 let mr_eff = c.rows();
@@ -2034,26 +1972,7 @@ impl Ring for f64 {
         beta: Self,
         c: MicroTileMut<'_, Self>,
     ) {
-        assert_packed_len(a_packed.len(), kc, 16);
-        if kc > 0 {
-            let need = (kc - 1)
-                .checked_mul(b_row_stride)
-                .and_then(|o| o.checked_add(32))
-                .expect("strided B offset overflow");
-            assert!(b_slice.len() >= need, "strided B slice too short");
-        }
-        // SAFETY: Bounds checked above and `MicroTileMut` guarantees exclusive in-bounds access.
-        unsafe {
-            crate::amx::micro_f64_16x32_strided_b(
-                kc,
-                alpha,
-                a_packed.as_ptr(),
-                b_slice.as_ptr(),
-                b_row_stride,
-                beta,
-                c,
-            );
-        }
+        crate::amx::micro_f64_16x32_strided_b(kc, alpha, a_packed, b_slice, b_row_stride, beta, c);
     }
 
     #[inline]
@@ -2114,8 +2033,7 @@ impl Ring for f64 {
         a_packed: &[Self],
         b_packed: &[Self],
         beta: Self,
-        #[cfg_attr(all(target_arch = "aarch64", target_os = "macos"), allow(unused_mut))]
-        mut c: MicroTileMut<'_, Self>,
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))] mut c: MicroTileMut<'_, Self>,
     ) {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         crate::amx::micro_f64_16x32(kc, alpha, a_packed, b_packed, beta, c);
@@ -2124,41 +2042,13 @@ impl Ring for f64 {
             target_feature = "neon",
             not(target_os = "macos")
         ))]
-        // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
-        unsafe {
-            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
-            neon::micro_f64_8x6(
-                kc,
-                alpha,
-                a_packed,
-                b_packed,
-                beta,
-                c.as_mut_ptr(),
-                rs,
-                cs,
-                mr_eff,
-                nr_eff,
-            );
-        }
+        neon::micro_f64_8x6(kc, alpha, a_packed, b_packed, beta, c);
         #[cfg(target_arch = "x86_64")]
         {
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                // SAFETY: AVX2+FMA verified above and `MicroTileMut` guarantees in-bounds access.
+                // SAFETY: AVX2+FMA verified above.
                 unsafe {
-                    let (rs, cs, mr_eff, nr_eff) =
-                        (c.row_stride(), c.col_stride(), c.rows(), c.cols());
-                    avx2::micro_f64_6x8(
-                        kc,
-                        alpha,
-                        a_packed,
-                        b_packed,
-                        beta,
-                        c.as_mut_ptr(),
-                        rs,
-                        cs,
-                        mr_eff,
-                        nr_eff,
-                    );
+                    avx2::micro_f64_6x8(kc, alpha, a_packed, b_packed, beta, c);
                 }
             } else {
                 let mr_eff = c.rows();
@@ -2288,24 +2178,9 @@ impl Ring for f64 {
         a_packed: &[Complex<Self>],
         b_packed: &[Complex<Self>],
         beta: Complex<Self>,
-        mut c: MicroTileMut<'_, Complex<Self>>,
+        c: MicroTileMut<'_, Complex<Self>>,
     ) {
-        // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
-        unsafe {
-            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
-            neon::micro_c64_4x6(
-                kc,
-                alpha,
-                a_packed,
-                b_packed,
-                beta,
-                c.as_mut_ptr(),
-                rs,
-                cs,
-                mr_eff,
-                nr_eff,
-            );
-        }
+        neon::micro_c64_4x6(kc, alpha, a_packed, b_packed, beta, c);
     }
 }
 
@@ -2396,29 +2271,10 @@ impl Ring for i32 {
         a_packed: &[Self],
         b_packed: &[Self],
         beta: Self,
-        #[cfg_attr(
-            not(all(target_arch = "aarch64", target_feature = "neon")),
-            allow(unused_mut)
-        )]
-        mut c: MicroTileMut<'_, Self>,
+        c: MicroTileMut<'_, Self>,
     ) {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
-        unsafe {
-            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
-            neon::micro_i32_8x12(
-                kc,
-                alpha,
-                a_packed,
-                b_packed,
-                beta,
-                c.as_mut_ptr(),
-                rs,
-                cs,
-                mr_eff,
-                nr_eff,
-            );
-        }
+        neon::micro_i32_8x12(kc, alpha, a_packed, b_packed, beta, c);
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         micro_i32_scalar_8x8(kc, alpha, a_packed, b_packed, beta, c);
     }

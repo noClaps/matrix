@@ -443,48 +443,48 @@ pub trait Ring:
         let len = v.len();
         assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
         assert_eq!(y.len(), len);
-        let mut d0 = [Self::zero(); 8];
-        let mut d1 = [Self::zero(); 8];
-        let mut d2 = [Self::zero(); 8];
-        let mut d3 = [Self::zero(); 8];
-        let (cv, tv) = v.as_chunks::<8>();
-        let (cy, ty) = y.as_chunks_mut::<8>();
-        let (c0, t0) = r0.as_chunks::<8>();
-        let (c1, t1) = r1.as_chunks::<8>();
-        let (c2, t2) = r2.as_chunks::<8>();
-        let (c3, t3) = r3.as_chunks::<8>();
+        let mut d0 = [Self::zero(); 4];
+        let mut d1 = [Self::zero(); 4];
+        let mut d2 = [Self::zero(); 4];
+        let mut d3 = [Self::zero(); 4];
+        let (cv, tv) = v.as_chunks::<4>();
+        let (cy, ty) = y.as_chunks_mut::<4>();
+        let (c0, t0) = r0.as_chunks::<4>();
+        let (c1, t1) = r1.as_chunks::<4>();
+        let (c2, t2) = r2.as_chunks::<4>();
+        let (c3, t3) = r3.as_chunks::<4>();
         for (((((vc, yc), a0), a1), a2), a3) in cv.iter().zip(cy).zip(c0).zip(c1).zip(c2).zip(c3) {
             let mut yv = *yc;
-            for k in 0..8 {
+            for k in 0..4 {
                 d0[k] = a0[k].mul_add(vc[k], d0[k]);
             }
-            for k in 0..8 {
+            for k in 0..4 {
                 yv[k] = vr[0].mul_add(a0[k], yv[k]);
             }
-            for k in 0..8 {
+            for k in 0..4 {
                 d1[k] = a1[k].mul_add(vc[k], d1[k]);
             }
-            for k in 0..8 {
+            for k in 0..4 {
                 yv[k] = vr[1].mul_add(a1[k], yv[k]);
             }
-            for k in 0..8 {
+            for k in 0..4 {
                 d2[k] = a2[k].mul_add(vc[k], d2[k]);
             }
-            for k in 0..8 {
+            for k in 0..4 {
                 yv[k] = vr[2].mul_add(a2[k], yv[k]);
             }
-            for k in 0..8 {
+            for k in 0..4 {
                 d3[k] = a3[k].mul_add(vc[k], d3[k]);
             }
-            for k in 0..8 {
+            for k in 0..4 {
                 yv[k] = vr[3].mul_add(a3[k], yv[k]);
             }
             *yc = yv;
         }
-        let mut s0 = ((d0[0] + d0[2]) + (d0[4] + d0[6])) + ((d0[1] + d0[3]) + (d0[5] + d0[7]));
-        let mut s1 = ((d1[0] + d1[2]) + (d1[4] + d1[6])) + ((d1[1] + d1[3]) + (d1[5] + d1[7]));
-        let mut s2 = ((d2[0] + d2[2]) + (d2[4] + d2[6])) + ((d2[1] + d2[3]) + (d2[5] + d2[7]));
-        let mut s3 = ((d3[0] + d3[2]) + (d3[4] + d3[6])) + ((d3[1] + d3[3]) + (d3[5] + d3[7]));
+        let mut s0 = (d0[0] + d0[2]) + (d0[1] + d0[3]);
+        let mut s1 = (d1[0] + d1[2]) + (d1[1] + d1[3]);
+        let mut s2 = (d2[0] + d2[2]) + (d2[1] + d2[3]);
+        let mut s3 = (d3[0] + d3[2]) + (d3[1] + d3[3]);
         for (((((&vj, yj), &a0), &a1), &a2), &a3) in
             tv.iter().zip(ty).zip(t0).zip(t1).zip(t2).zip(t3)
         {
