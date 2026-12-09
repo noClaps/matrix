@@ -1384,3 +1384,37 @@ fn test_square_matrix_linalg() {
         }
     }
 }
+
+#[test]
+fn test_large_pivoted_inverse_and_trace_edge_cases() {
+    // Non-diagonally-dominant 80x80 matrix with reversed dominant anti-diagonal to force pivoting
+    let n = 80usize;
+    let a = SquareMatrix::from_fn(n, |r, c| {
+        let base = (((r * 31 + c * 17) % 89) as f64 - 44.0) * 0.02;
+        if r + c == n - 1 { base + 50.0 } else { base }
+    });
+    let lu = a.lu();
+    assert!(
+        lu.pivots().iter().enumerate().any(|(i, &p)| p != i),
+        "expected non-trivial pivoting"
+    );
+    let inv = lu.inverse().unwrap();
+    let prod_r = a.as_matrix().matmul(&inv).unwrap();
+    let prod_l = inv.matmul(a.as_matrix()).unwrap();
+    let eye = Matrix::<f64>::eye(n);
+    assert_close_f64(&prod_r, &eye, 1e-10);
+    assert_close_f64(&prod_l, &eye, 1e-10);
+
+    // Multi-RHS solve via Level-3 TRSM
+    let rhs = Matrix::from_fn(n, 48, |r, c| ((r * 11 + c * 7) % 23) as f64 * 0.1);
+    let x = lu.solve(&rhs).unwrap();
+    assert_close_f64(&a.as_matrix().matmul(&x).unwrap(), &rhs, 1e-10);
+
+    // Trace across all 8-way unroll remainder sizes
+    for dim in (0..=20).chain([63, 64, 65]) {
+        let m = SquareMatrix::from_fn(dim, |r, c| (r * 13 + c * 7 + 1) as f64);
+        let expected: f64 = (0..dim).map(|i| (i * 20 + 1) as f64).sum();
+        assert!((m.trace() - expected).abs() < 1e-10);
+        assert!((m.as_matrix().trace().unwrap() - expected).abs() < 1e-10);
+    }
+}

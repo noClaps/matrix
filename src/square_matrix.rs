@@ -528,10 +528,39 @@ impl<T: Ring> SquareMatrix<T> {
     #[must_use]
     pub fn trace(&self) -> T {
         let n = self.dim();
+        if n == 0 {
+            return T::zero();
+        }
         let data = self.as_slice();
-        let mut sum = T::zero();
-        for i in 0..n {
-            sum += data[i * n + i];
+        let stride = n + 1;
+        let mut s0 = T::zero();
+        let mut s1 = T::zero();
+        let mut s2 = T::zero();
+        let mut s3 = T::zero();
+        let mut s4 = T::zero();
+        let mut s5 = T::zero();
+        let mut s6 = T::zero();
+        let mut s7 = T::zero();
+        let chunks8 = data.chunks_exact(8 * stride);
+        let rem8 = chunks8.remainder();
+        for c in chunks8 {
+            s0 += c[0];
+            s1 += c[stride];
+            s2 += c[2 * stride];
+            s3 += c[3 * stride];
+            s4 += c[4 * stride];
+            s5 += c[5 * stride];
+            s6 += c[6 * stride];
+            s7 += c[7 * stride];
+        }
+        let mut sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+        let chunks1 = rem8.chunks_exact(stride);
+        let rem1 = chunks1.remainder();
+        for c in chunks1 {
+            sum += c[0];
+        }
+        if let Some(&last) = rem1.first() {
+            sum += last;
         }
         sum
     }

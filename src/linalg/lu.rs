@@ -135,6 +135,132 @@ fn trsm_left_unit_lower<T: PivotNorm>(l: SubMatRef<'_, T>, mut b: SubMatMut<'_, 
     trsm_left_unit_lower(l11, b1);
 }
 
+/// Solves `U * X = B` in place (`B <- U^{-1} * B`) where `U` is `k × k` upper-triangular
+/// (with non-zero diagonal) and `B` is `k × n` (both row-major, disjoint submatrices).
+#[allow(clippy::many_single_char_names)]
+fn trsm_left_upper<T: PivotNorm>(u: SubMatRef<'_, T>, mut b: SubMatMut<'_, T>) {
+    const BASE: usize = 32;
+    let k = b.rows();
+    let n = b.cols();
+    debug_assert_eq!((k, k), (u.rows(), u.cols()));
+    if k == 0 || n == 0 {
+        return;
+    }
+    if k <= BASE {
+        let mut inv_diag = [T::zero(); BASE];
+        for (i, slot) in inv_diag.iter_mut().enumerate().take(k) {
+            *slot = u.get(i, i).inv();
+        }
+
+        let solve_slab = |mut slab: SubMatMut<'_, T>| {
+            for i in (0..k).rev() {
+                let (mut top, bot) = slab.rb_mut().split_at_row_mut(i + 1);
+                let dst = top.row_mut(i);
+                let u_row = u.row(i);
+                let rem = k - (i + 1);
+                let mut p = 0;
+                while p + 4 <= rem {
+                    let a = [
+                        -u_row[i + 1 + p],
+                        -u_row[i + 1 + p + 1],
+                        -u_row[i + 1 + p + 2],
+                        -u_row[i + 1 + p + 3],
+                    ];
+                    T::axpy4_contiguous(
+                        a,
+                        bot.row(p),
+                        bot.row(p + 1),
+                        bot.row(p + 2),
+                        bot.row(p + 3),
+                        dst,
+                    );
+                    p += 4;
+                }
+                while p < rem {
+                    let uip = u_row[i + 1 + p];
+                    if !uip.is_zero() {
+                        T::axpy_contiguous(-uip, bot.row(p), dst);
+                    }
+                    p += 1;
+                }
+                let inv_d = inv_diag[i];
+                for v in dst {
+                    *v *= inv_d;
+                }
+            }
+        };
+
+        let pool = global_pool();
+        if n >= 64 && k * n >= 4096 && pool.num_threads() > 1 {
+            let num_tasks = (pool.num_threads() * 2).min(n.div_ceil(32));
+            let col_chunk = n.div_ceil(num_tasks);
+            b.par_for_col_chunks_mut(col_chunk, |_, slab| solve_slab(slab));
+        } else {
+            solve_slab(b);
+        }
+        return;
+    }
+
+    // Recursive Level-3 TRSM: split U into U00 (k1×k1), U01 (k1×k2), U11 (k2×k2)
+    let k1 = ((k / 2) & !7).max(8);
+    let (u_top, u_bot) = u.split_at_row(k1);
+    let (u00, u01) = u_top.split_at_col(k1);
+    let (_, u11) = u_bot.split_at_col(k1);
+    let (mut b0, mut b1) = b.split_at_row_mut(k1);
+
+    // 1. B1 = U11^{-1} * B1
+    trsm_left_upper(u11, b1.rb_mut());
+    // 2. B0 -= U01 * B1
+    gemm_sub(-T::one(), u01, b1.as_ref(), T::one(), b0.rb_mut());
+    // 3. B0 = U00^{-1} * B0
+    trsm_left_upper(u00, b0);
+}
+
+/// Computes `inv = L^{-1}` where `L` is `k × k` unit lower-triangular and `inv` is a
+/// zero-initialized `k × k` output submatrix (disjoint from `L`).
+#[allow(clippy::many_single_char_names)]
+fn trtri_unit_lower<T: PivotNorm>(l: SubMatRef<'_, T>, mut inv: SubMatMut<'_, T>) {
+    const BASE: usize = 32;
+    let k = l.rows();
+    debug_assert_eq!((k, k), (l.cols(), inv.rows()));
+    debug_assert_eq!(k, inv.cols());
+    if k == 0 {
+        return;
+    }
+    if k <= BASE {
+        for i in 0..k {
+            *inv.get_mut(i, i) = T::one();
+        }
+        for i in 1..k {
+            let (prev, mut rest) = inv.rb_mut().split_at_row_mut(i);
+            let dst = &mut rest.row_mut(0)[..i];
+            let l_row = l.row(i);
+            for p in 0..i {
+                let lip = l_row[p];
+                if !lip.is_zero() {
+                    T::axpy_contiguous(-lip, &prev.row(p)[..=p], &mut dst[..=p]);
+                }
+            }
+        }
+        return;
+    }
+
+    let k1 = ((k / 2) & !7).max(8);
+    let (l_top, l_bot) = l.split_at_row(k1);
+    let (l00, _) = l_top.split_at_col(k1);
+    let (l10, l11) = l_bot.split_at_col(k1);
+    let (mut y00, _, mut y10, y11) = inv.split_at_mut(k1, k1);
+
+    // 1. Y00 = L00^{-1}
+    trtri_unit_lower(l00, y00.rb_mut());
+    // 2. Y10 = -L10 * Y00
+    gemm_sub(-T::one(), l10, y00.as_ref(), T::zero(), y10.rb_mut());
+    // 3. Y10 = L11^{-1} * Y10
+    trsm_left_unit_lower(l11, y10);
+    // 4. Y11 = L11^{-1}
+    trtri_unit_lower(l11, y11);
+}
+
 /// Core unblocked LU panel factorization on an `m × n` row-major `SubMatMut`.
 fn lu_panel_core<T: PivotNorm>(
     mut panel: SubMatMut<'_, T>,
@@ -440,52 +566,85 @@ impl<T: PivotNorm> Lu<T> {
             return Err(MatrixError::SingularMatrix);
         }
         let nrhs = b.cols();
+        if n == 0 || nrhs == 0 {
+            return Ok(Matrix::zeros(n, nrhs));
+        }
+
         // Apply row permutation P * B
         let mut x = Matrix::zeros(n, nrhs);
         for (i, &piv) in self.pivots.iter().enumerate() {
             x.row_mut(i).copy_from_slice(b.row(piv));
         }
 
+        let factors = SubMatRef::from_row_major(self.factors.as_slice(), n, n, n);
+        let mut x_sub = SubMatMut::from_matrix(&mut x);
         // Forward substitution: L * Y = P * B
-        for i in 1..n {
-            for k in 0..i {
-                let lik = self.factors[(i, k)];
-                if !lik.is_zero() {
-                    let neg_lik = -lik;
-                    let data = x.as_mut_slice();
-                    let (top, bot) = data.split_at_mut(i * nrhs);
-                    T::axpy_contiguous(neg_lik, &top[k * nrhs..(k + 1) * nrhs], &mut bot[..nrhs]);
-                }
-            }
-        }
-
+        trsm_left_unit_lower(factors, x_sub.rb_mut());
         // Backward substitution: U * X = Y
-        for i in (0..n).rev() {
-            for k in (i + 1)..n {
-                let uik = self.factors[(i, k)];
-                if !uik.is_zero() {
-                    let neg_uik = -uik;
-                    let data = x.as_mut_slice();
-                    let (top, bot) = data.split_at_mut(k * nrhs);
-                    T::axpy_contiguous(neg_uik, &bot[..nrhs], &mut top[i * nrhs..(i + 1) * nrhs]);
-                }
-            }
-            let inv_diag = self.factors[(i, i)].inv();
-            for v in x.row_mut(i) {
-                *v *= inv_diag;
-            }
-        }
+        trsm_left_upper(factors, x_sub);
 
         Ok(x)
     }
 
     /// Computes the matrix inverse `A^{-1}`.
     ///
+    /// Uses recursive Level-3 unit-lower triangular inversion `Y = L^{-1}`,
+    /// recursive Level-3 upper-triangular solve `U * X = Y`, and column permutation
+    /// `A^{-1} = X * P`.
+    ///
     /// # Errors
     /// Returns [`MatrixError::SingularMatrix`] if the factored matrix is singular.
     pub fn inverse(&self) -> Result<Matrix<T>> {
+        if self.singular {
+            return Err(MatrixError::SingularMatrix);
+        }
         let n = self.factors.rows();
-        self.solve(&Matrix::eye(n))
+        if n == 0 {
+            return Ok(Matrix::zeros(0, 0));
+        }
+
+        let factors = SubMatRef::from_row_major(self.factors.as_slice(), n, n, n);
+        let mut x = Matrix::zeros(n, n);
+        // 1. Y = L^{-1} (unit lower-triangular)
+        trtri_unit_lower(factors, SubMatMut::from_matrix(&mut x));
+        // 2. X = U^{-1} * Y
+        trsm_left_upper(factors, SubMatMut::from_matrix(&mut x));
+
+        // 3. A^{-1} = X * P, where row k of P*A is row pivots[k] of A, so out[i, pivots[k]] = X[i, k].
+        if self.pivots.iter().enumerate().all(|(i, &p)| p == i) {
+            return Ok(x);
+        }
+
+        let mut inv_piv = vec![0usize; n];
+        for (k, &p) in self.pivots.iter().enumerate() {
+            inv_piv[p] = k;
+        }
+        let mut out = Matrix::zeros(n, n);
+        let x_slice = x.as_slice();
+        let pool = global_pool();
+        if n >= 64 && pool.num_threads() > 1 {
+            let chunk_rows = n.div_ceil(pool.num_threads() * 2).max(4);
+            pool.parallel_for_chunks_mut(out.as_mut_slice(), chunk_rows * n, |cid, chunk| {
+                let r_start = cid * chunk_rows;
+                let rows_in_chunk = chunk.len() / n;
+                for lr in 0..rows_in_chunk {
+                    let src_row = &x_slice[(r_start + lr) * n..(r_start + lr + 1) * n];
+                    let dst_row = &mut chunk[lr * n..(lr + 1) * n];
+                    for (dst, &src_col) in dst_row.iter_mut().zip(&inv_piv) {
+                        *dst = src_row[src_col];
+                    }
+                }
+            });
+        } else {
+            for r in 0..n {
+                let src_row = &x_slice[r * n..(r + 1) * n];
+                let dst_row = out.row_mut(r);
+                for (dst, &src_col) in dst_row.iter_mut().zip(&inv_piv) {
+                    *dst = src_row[src_col];
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
