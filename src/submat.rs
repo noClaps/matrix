@@ -891,6 +891,10 @@ impl<'a, T> MicroTileMut<'a, T> {
     }
 
     /// Returns row `r` as a mutable contiguous slice of length `cols` (requires `col_stride == 1`).
+    #[cfg_attr(
+        not(all(target_arch = "aarch64", target_feature = "neon")),
+        allow(dead_code)
+    )]
     #[inline]
     pub(crate) fn row_mut(&mut self, r: usize) -> &mut [T] {
         assert!(r < self.rows && self.cs == 1);
