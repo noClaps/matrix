@@ -8,29 +8,31 @@ All measurements were recorded on **Apple M2 (`aarch64`, 8 threads)** with `--re
 
 Run via the standalone [bench-compare](bench-compare/) crate (kept separate from the root `Cargo.toml` so `matrix` retains **0 dependencies**) comparing `matrix` against:
 - `faer 0.24.4` (multi-threaded Rayon + `spindle`, global parallelism `Par::rayon(0)`)
-- `ndarray 0.17.2` (`matrixmultiply-threading`, pre-allocated `linalg::general_mat_mul`)
+- `ndarray 0.17.2` (`blas` linked to Apple Accelerate / AMX + `matrixmultiply-threading`, pre-allocated `linalg::general_mat_mul`)
 - `nalgebra 0.34.2` (inherits `matrixmultiply/threading` via Cargo feature unification in `bench-compare`, pre-allocated `mul_to`)
 - `glam 0.30.10` (`fast-math`, NEON on `aarch64`)
 
 ### `f32` GEMM (GFLOP/s — higher is better)
 
-| Size | `matrix` (0 deps) | `faer` (MT) | `ndarray` (MT) | `nalgebra` |
+| Size | `matrix` (0 deps) | `faer` (MT) | `ndarray` (Accelerate) | `nalgebra` |
 |---|---:|---:|---:|---:|
-| `128×128` | **230.4 GF/s (0.02 ms)** | 85.7 GF/s (0.05 ms) | 140.4 GF/s (0.03 ms) | 150.5 GF/s (0.03 ms) |
-| `256×256` | **431.3 GF/s (0.08 ms)** | 234.4 GF/s (0.14 ms) | 267.9 GF/s (0.13 ms) | 247.8 GF/s (0.14 ms) |
-| `512×512` | **490.7 GF/s (0.55 ms)** | 393.5 GF/s (0.68 ms) | 327.8 GF/s (0.82 ms) | 304.6 GF/s (0.88 ms) |
-| `1024×1024` | **495.3 GF/s (4.34 ms)** | 446.9 GF/s (4.81 ms) | 349.5 GF/s (6.14 ms) | 341.4 GF/s (6.29 ms) |
-| `2048×2048` | **481.5 GF/s (35.68 ms)** | 432.8 GF/s (39.69 ms) | 336.5 GF/s (51.06 ms) | 328.7 GF/s (52.27 ms) |
+| `128×128` | 117.1 GF/s (0.04 ms) | 53.3 GF/s (0.08 ms) | **538.3 GF/s (0.01 ms)** | 66.2 GF/s (0.06 ms) |
+| `256×256` | 269.1 GF/s (0.12 ms) | 190.5 GF/s (0.18 ms) | **656.9 GF/s (0.05 ms)** | 163.0 GF/s (0.21 ms) |
+| `512×512` | 396.8 GF/s (0.68 ms) | 319.8 GF/s (0.84 ms) | **1064.7 GF/s (0.25 ms)** | 266.1 GF/s (1.01 ms) |
+| `1024×1024` | 478.4 GF/s (4.49 ms) | 421.9 GF/s (5.09 ms) | **1364.2 GF/s (1.57 ms)** | 330.9 GF/s (6.49 ms) |
+| `2048×2048` | 485.4 GF/s (35.39 ms) | 400.2 GF/s (42.93 ms) | **1222.4 GF/s (14.05 ms)** | 333.4 GF/s (51.53 ms) |
 
 ### `f64` GEMM (GFLOP/s — higher is better)
 
-| Size | `matrix` (0 deps) | `faer` (MT) | `ndarray` (MT) | `nalgebra` |
+| Size | `matrix` (0 deps) | `faer` (MT) | `ndarray` (Accelerate) | `nalgebra` |
 |---|---:|---:|---:|---:|
-| `128×128` | **110.0 GF/s (0.04 ms)** | 66.9 GF/s (0.06 ms) | 84.2 GF/s (0.05 ms) | 81.7 GF/s (0.05 ms) |
-| `256×256` | **231.3 GF/s (0.15 ms)** | 139.6 GF/s (0.24 ms) | 146.1 GF/s (0.23 ms) | 137.0 GF/s (0.24 ms) |
-| `512×512` | **237.9 GF/s (1.13 ms)** | 200.1 GF/s (1.34 ms) | 161.3 GF/s (1.66 ms) | 150.6 GF/s (1.78 ms) |
-| `1024×1024` | **231.1 GF/s (9.29 ms)** | 199.0 GF/s (10.79 ms) | 162.4 GF/s (13.23 ms) | 157.8 GF/s (13.61 ms) |
-| `2048×2048` | **216.8 GF/s (79.25 ms)** | 190.5 GF/s (90.16 ms) | 153.6 GF/s (111.82 ms) | 155.9 GF/s (110.22 ms) |
+| `128×128` | 108.8 GF/s (0.04 ms) | 61.0 GF/s (0.07 ms) | **323.7 GF/s (0.01 ms)** | 83.6 GF/s (0.05 ms) |
+| `256×256` | 235.1 GF/s (0.14 ms) | 139.8 GF/s (0.24 ms) | **340.2 GF/s (0.10 ms)** | 137.4 GF/s (0.24 ms) |
+| `512×512` | 239.2 GF/s (1.12 ms) | 202.8 GF/s (1.32 ms) | **344.6 GF/s (0.78 ms)** | 153.4 GF/s (1.75 ms) |
+| `1024×1024` | 235.6 GF/s (9.11 ms) | 204.4 GF/s (10.51 ms) | **342.8 GF/s (6.26 ms)** | 158.4 GF/s (13.56 ms) |
+| `2048×2048` | 231.0 GF/s (74.38 ms) | 198.8 GF/s (86.40 ms) | **303.8 GF/s (56.55 ms)** | 156.9 GF/s (109.52 ms) |
+
+> **Note:** On Apple Silicon, `ndarray` with `blas` + Apple Accelerate dispatches GEMM to Apple's proprietary **AMX** matrix coprocessor (~1.36 TFLOP/s `f32`, ~345 GFLOP/s `f64`), which exceeds the architectural NEON peak of Apple M2. Among pure-Rust NEON implementations (`matrix`, `faer`, `nalgebra`), `matrix` is fastest at every size.
 
 ### Fixed-Size `4×4` Matmul (1,000,000 iterations — higher is better)
 

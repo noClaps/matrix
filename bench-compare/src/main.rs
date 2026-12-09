@@ -1,6 +1,8 @@
 //! Head-to-head benchmark suite comparing `matrix` against `faer`, `nalgebra`,
 //! `ndarray` (with `matrixmultiply-threading`), and `glam`.
 
+extern crate blas_src;
+
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -41,7 +43,7 @@ fn bench_gemm_f32() {
     println!("=== [1] f32 GEMM (GFLOP/s & ms, multi-threaded where supported) ===");
     println!(
         "{:<10} | {:<21} | {:<21} | {:<21} | {:<21}",
-        "Size", "matrix (this)", "faer (MT)", "ndarray (MT)", "nalgebra"
+        "Size", "matrix (this)", "faer (MT)", "ndarray (Accelerate)", "nalgebra"
     );
     println!("{}", "-".repeat(104));
 
@@ -120,7 +122,7 @@ fn bench_gemm_f64() {
     println!("\n=== [2] f64 GEMM (GFLOP/s & ms, multi-threaded where supported) ===");
     println!(
         "{:<10} | {:<21} | {:<21} | {:<21} | {:<21}",
-        "Size", "matrix (this)", "faer (MT)", "ndarray (MT)", "nalgebra"
+        "Size", "matrix (this)", "faer (MT)", "ndarray (Accelerate)", "nalgebra"
     );
     println!("{}", "-".repeat(104));
 
