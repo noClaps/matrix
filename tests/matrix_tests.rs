@@ -1418,3 +1418,113 @@ fn test_large_pivoted_inverse_and_trace_edge_cases() {
         assert!((m.as_matrix().trace().unwrap() - expected).abs() < 1e-10);
     }
 }
+
+#[test]
+fn test_matrix_macro_square_and_rectangular() {
+    use ::matrix::matrix;
+
+    // 0x0 -> SquareMatrix
+    let empty1: SquareMatrix<f64> = matrix![];
+    assert_eq!(empty1.dim(), 0);
+    assert!(empty1.is_empty());
+
+    let empty2: SquareMatrix<i32> = matrix!([]);
+    assert_eq!(empty2.dim(), 0);
+
+    // 1x1 -> SquareMatrix (both forms)
+    let sq1: SquareMatrix<i32> = matrix![[42]];
+    assert_eq!(sq1.dim(), 1);
+    assert_eq!(sq1[(0, 0)], 42);
+    assert_eq!(sq1.trace(), 42);
+
+    let sq1_arr: SquareMatrix<i32> = matrix!([[42]]);
+    assert_eq!(sq1, sq1_arr);
+
+    // 2x2 -> SquareMatrix (both forms, with trailing commas)
+    let sq2: SquareMatrix<f64> = matrix![[4.0, 2.0,], [2.0, 3.0,],];
+    assert_eq!(sq2.dim(), 2);
+    assert!((sq2.trace() - 7.0).abs() < 1e-12);
+    assert!((sq2.det() - 8.0).abs() < 1e-12);
+
+    let sq2_arr: SquareMatrix<f64> = matrix!([[4.0, 2.0], [2.0, 3.0]]);
+    assert_eq!(sq2, sq2_arr);
+
+    // 5x5 -> SquareMatrix (exercises 4-at-a-time peeling + 1 remainder)
+    let sq5: SquareMatrix<i32> = matrix![
+        [1, 0, 0, 0, 0],
+        [0, 2, 0, 0, 0],
+        [0, 0, 3, 0, 0],
+        [0, 0, 0, 4, 0],
+        [0, 0, 0, 0, 5],
+    ];
+    assert_eq!(sq5.dim(), 5);
+    assert_eq!(sq5.trace(), 15);
+
+    // Rectangular 2x3 and 3x2 -> Matrix (both forms)
+    let rect23: Matrix<i32> = matrix![[1, 2, 3], [4, 5, 6],];
+    assert_eq!(rect23.shape(), (2, 3));
+    assert_eq!(rect23.as_slice(), &[1, 2, 3, 4, 5, 6]);
+
+    let rect23_arr: Matrix<i32> = matrix!([[1, 2, 3], [4, 5, 6]]);
+    assert_eq!(rect23, rect23_arr);
+
+    let rect32: Matrix<i32> = matrix![[1, 2], [3, 4], [5, 6],];
+    assert_eq!(rect32.shape(), (3, 2));
+    assert_eq!(rect32[(2, 1)], 6);
+
+    // 1x3 row and 3x1 column -> Matrix
+    let row: Matrix<i32> = matrix![[10, 20, 30]];
+    assert_eq!(row.shape(), (1, 3));
+    let row_arr: Matrix<i32> = matrix!([[10, 20, 30]]);
+    assert_eq!(row, row_arr);
+
+    let col: Matrix<i32> = matrix![[10], [20], [30]];
+    assert_eq!(col.shape(), (3, 1));
+    let col_arr: Matrix<i32> = matrix!([[10], [20], [30]]);
+    assert_eq!(col, col_arr);
+
+    // 5x3 and 3x5 -> Matrix (exercises 4-at-a-time peel mismatch)
+    let rect53: Matrix<i32> = matrix![[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12], [13, 14, 15],];
+    assert_eq!(rect53.shape(), (5, 3));
+
+    let rect35: Matrix<i32> = matrix![[1, 2, 3, 4, 5], [6, 7, 8, 9, 10], [11, 12, 13, 14, 15],];
+    assert_eq!(rect35.shape(), (3, 5));
+
+    // Zero-column non-square matrices -> Matrix
+    let r1c0: Matrix<i32> = matrix!([[]]);
+    assert_eq!(r1c0.shape(), (1, 0));
+    let r2c0: Matrix<i32> = matrix![[], []];
+    assert_eq!(r2c0.shape(), (2, 0));
+    let r2c0_arr: Matrix<i32> = matrix!([[], []]);
+    assert_eq!(r2c0, r2c0_arr);
+
+    // Each element expression is evaluated exactly once
+    let mut counter = 0;
+    let mut next = || {
+        counter += 1;
+        counter
+    };
+    let eval_sq: SquareMatrix<i32> = matrix![[next(), next()], [next(), next()]];
+    assert_eq!(counter, 4);
+    assert_eq!(eval_sq.as_slice(), &[1, 2, 3, 4]);
+
+    // Works with Complex, custom Ring, and non-Copy types
+    let cm: SquareMatrix<Complex<f64>> = matrix![
+        [Complex::new(1.0, 2.0), Complex::new(3.0, 4.0)],
+        [Complex::new(5.0, 6.0), Complex::new(7.0, 8.0)],
+    ];
+    assert_eq!(cm.dim(), 2);
+
+    let mod_m: SquareMatrix<Mod97> = matrix![
+        [Mod97::new(1), Mod97::new(2)],
+        [Mod97::new(3), Mod97::new(4)],
+    ];
+    assert_eq!(mod_m.trace(), Mod97::new(5));
+
+    let strings: Matrix<String> = matrix![
+        [String::from("a"), String::from("b"), String::from("c")],
+        [String::from("d"), String::from("e"), String::from("f")],
+    ];
+    assert_eq!(strings.shape(), (2, 3));
+    assert_eq!(strings[(1, 2)], "f");
+}

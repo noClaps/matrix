@@ -147,6 +147,7 @@ pub mod error;
 pub mod gemm;
 pub mod kernels;
 pub mod linalg;
+mod macros;
 pub mod matrix;
 pub mod ops;
 pub mod square_matrix;
@@ -160,6 +161,8 @@ pub use complex::Complex;
 pub use error::{MatrixError, Result};
 pub use gemm::{gemm_views, matmul_views};
 pub use linalg::{Cholesky, Lu, Qr, Svd, SymmetricEigen};
+#[doc(hidden)]
+pub use macros::__macro_support;
 pub use matrix::Matrix;
 pub use ops::{Axis, broadcast_shape, kronecker_views};
 pub use square_matrix::SquareMatrix;
