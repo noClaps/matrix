@@ -231,6 +231,9 @@ impl<'a, T> SubMatRef<'a, T> {
 
     /// Returns the shared slice spanning from `(0, c0)` through `(rows - 1, cols - 1)`
     /// (requires `col_stride == 1`). Used by strided-B micro-kernels for bounds checking.
+    ///
+    /// Note: callers must only invoke this on a `SubMatRef` whose inter-row gaps (when
+    /// `rs > cols`) are not concurrently mutably borrowed via a sibling column-split `SubMatMut`.
     #[inline]
     pub(crate) fn strided_tail_slice(&self, c0: usize) -> &'a [T] {
         assert!(self.cs == 1 && c0 <= self.cols);

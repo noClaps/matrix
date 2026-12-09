@@ -14,13 +14,13 @@
 )]
 
 use std::arch::aarch64::{
-    vld1q_f32, vld1q_f64, vreinterpretq_f32_f64, vreinterpretq_f64_f32, vst1q_f32, vst1q_f64,
-    vtrn1q_f32, vtrn1q_f64, vtrn2q_f32, vtrn2q_f64, vzip1q_f64, vzip2q_f64,
+    vld1q_f32, vreinterpretq_f32_f64, vreinterpretq_f64_f32, vst1q_f32, vtrn1q_f32, vtrn2q_f32,
+    vzip1q_f64, vzip2q_f64,
 };
 use std::arch::asm;
 use std::cell::Cell;
 
-use crate::traits::assert_packed_len;
+use crate::traits::{MicroTileMut, assert_packed_len};
 
 /// Mask for the 56-bit virtual address field in AMX memory operands.
 const PTR_MASK: u64 = (1u64 << 56) - 1;
@@ -252,7 +252,8 @@ pub(crate) fn pack_32_f32(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
     }
 }
 
-/// Packs `N` rows (multiple of 2) × `kc` columns of `f64` into `kc` contiguous columns of height `N`.
+/// Packs `N` rows (multiple of 2) × `kc` columns of `f64` into `kc` contiguous columns of height `N`
+/// using 100% safe L1-blocked Rust.
 /// L1-blocks `p` in chunks of 16 columns so both source streams and destination cache lines stay L1d-hot.
 #[inline]
 pub(crate) fn pack_f64_panel<const N: usize>(rows: &[&[f64]], kc: usize, dst: &mut [f64]) {
@@ -260,52 +261,51 @@ pub(crate) fn pack_f64_panel<const N: usize>(rows: &[&[f64]], kc: usize, dst: &m
     for r in rows {
         assert!(r.len() >= kc);
     }
-    let dst_ptr = dst.as_mut_ptr();
+    let dst_cols = dst[..kc * N].as_chunks_mut::<N>().0;
     let mut p_blk = 0;
     while p_blk + 16 <= kc {
+        let dst_blk = &mut dst_cols[p_blk..p_blk + 16];
         let mut r = 0;
         while r + 2 <= N {
-            let r0 = rows[r].as_ptr();
-            let r1 = rows[r + 1].as_ptr();
-            let mut p = p_blk;
-            while p < p_blk + 16 {
-                // SAFETY: Both row slices have length >= kc >= p + 4, and dst has >= kc * N elements.
-                unsafe {
-                    let v0a = vld1q_f64(r0.add(p));
-                    let v1a = vld1q_f64(r1.add(p));
-                    let v0b = vld1q_f64(r0.add(p + 2));
-                    let v1b = vld1q_f64(r1.add(p + 2));
-                    vst1q_f64(dst_ptr.add(p * N + r), vtrn1q_f64(v0a, v1a));
-                    vst1q_f64(dst_ptr.add((p + 1) * N + r), vtrn2q_f64(v0a, v1a));
-                    vst1q_f64(dst_ptr.add((p + 2) * N + r), vtrn1q_f64(v0b, v1b));
-                    vst1q_f64(dst_ptr.add((p + 3) * N + r), vtrn2q_f64(v0b, v1b));
-                }
-                p += 4;
+            let r0 = &rows[r][p_blk..p_blk + 16];
+            let r1 = &rows[r + 1][p_blk..p_blk + 16];
+            for (d, (a, b)) in dst_blk
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(r0.as_chunks::<4>().0.iter().zip(r1.as_chunks::<4>().0))
+            {
+                d[0][r] = a[0];
+                d[0][r + 1] = b[0];
+                d[1][r] = a[1];
+                d[1][r + 1] = b[1];
+                d[2][r] = a[2];
+                d[2][r + 1] = b[2];
+                d[3][r] = a[3];
+                d[3][r + 1] = b[3];
             }
             r += 2;
         }
         p_blk += 16;
     }
     if p_blk < kc {
+        let dst_tail = &mut dst_cols[p_blk..kc];
         let mut r = 0;
         while r + 2 <= N {
-            let r0 = rows[r].as_ptr();
-            let r1 = rows[r + 1].as_ptr();
-            let mut p = p_blk;
-            while p + 2 <= kc {
-                // SAFETY: Both row slices have length >= kc >= p + 2, and dst has >= kc * N elements.
-                unsafe {
-                    let v0 = vld1q_f64(r0.add(p));
-                    let v1 = vld1q_f64(r1.add(p));
-                    vst1q_f64(dst_ptr.add(p * N + r), vtrn1q_f64(v0, v1));
-                    vst1q_f64(dst_ptr.add((p + 1) * N + r), vtrn2q_f64(v0, v1));
-                }
-                p += 2;
+            let r0 = &rows[r][p_blk..kc];
+            let r1 = &rows[r + 1][p_blk..kc];
+            let (d2, drem) = dst_tail.as_chunks_mut::<2>();
+            let (a2, arem) = r0.as_chunks::<2>();
+            let (b2, brem) = r1.as_chunks::<2>();
+            for (d, (a, b)) in d2.iter_mut().zip(a2.iter().zip(b2)) {
+                d[0][r] = a[0];
+                d[0][r + 1] = b[0];
+                d[1][r] = a[1];
+                d[1][r + 1] = b[1];
             }
-            while p < kc {
-                dst[p * N + r] = rows[r][p];
-                dst[p * N + r + 1] = rows[r + 1][p];
-                p += 1;
+            if let (Some(d), Some(&a), Some(&b)) = (drem.first_mut(), arem.first(), brem.first()) {
+                d[r] = a;
+                d[r + 1] = b;
             }
             r += 2;
         }
@@ -314,19 +314,12 @@ pub(crate) fn pack_f64_panel<const N: usize>(rows: &[&[f64]], kc: usize, dst: &m
 
 #[cold]
 #[inline(never)]
-unsafe fn epilogue_f32_general(
-    alpha: f32,
-    beta: f32,
-    c: *mut f32,
-    c_rs: usize,
-    c_cs: usize,
-    mr_eff: usize,
-    nr_eff: usize,
-) {
+fn epilogue_f32_general(_amx: &AmxGuard, alpha: f32, beta: f32, mut c: MicroTileMut<'_, f32>) {
     #[repr(align(64))]
     struct Aligned32([f32; 32 * 32]);
     let mut tmp = Aligned32([0.0; 32 * 32]);
     let tp = tmp.0.as_mut_ptr();
+    // SAFETY: `_amx` guarantees AMX is enabled and `tmp.0` has 32×32 aligned elements.
     unsafe {
         for i in 0..16usize {
             let r_top = tp.add(i * 32);
@@ -335,50 +328,39 @@ unsafe fn epilogue_f32_general(
             amx_stz((1u64 << 62) | (base << 56) | ((r_top as u64) & PTR_MASK));
             amx_stz((1u64 << 62) | ((base + 2) << 56) | ((r_bot as u64) & PTR_MASK));
         }
-        if c_cs == 1 {
-            if beta == 0.0 {
-                if alpha == 1.0 {
-                    for r in 0..mr_eff {
-                        std::ptr::copy_nonoverlapping(tp.add(r * 32), c.add(r * c_rs), nr_eff);
-                    }
-                } else {
-                    for r in 0..mr_eff {
-                        let src = tp.add(r * 32);
-                        let dst = c.add(r * c_rs);
-                        for j in 0..nr_eff {
-                            *dst.add(j) = alpha * *src.add(j);
-                        }
-                    }
-                }
-            } else if beta == 1.0 {
-                for r in 0..mr_eff {
-                    let src = tp.add(r * 32);
-                    let dst = c.add(r * c_rs);
-                    for j in 0..nr_eff {
-                        *dst.add(j) = alpha.mul_add(*src.add(j), *dst.add(j));
-                    }
-                }
-            } else {
-                for r in 0..mr_eff {
-                    let src = tp.add(r * 32);
-                    let dst = c.add(r * c_rs);
-                    for j in 0..nr_eff {
-                        *dst.add(j) = alpha.mul_add(*src.add(j), beta * *dst.add(j));
-                    }
+    }
+    let mr_eff = c.rows();
+    let nr_eff = c.cols();
+    if beta == 0.0 {
+        if alpha == 1.0 {
+            for r in 0..mr_eff {
+                let src = &tmp.0[r * 32..r * 32 + nr_eff];
+                for (j, &val) in src.iter().enumerate() {
+                    *c.get_mut(r, j) = val;
                 }
             }
         } else {
             for r in 0..mr_eff {
-                let src = tp.add(r * 32);
-                for j in 0..nr_eff {
-                    let cell = c.add(r * c_rs + j * c_cs);
-                    let val = alpha * *src.add(j);
-                    *cell = if beta == 0.0 {
-                        val
-                    } else {
-                        beta.mul_add(*cell, val)
-                    };
+                let src = &tmp.0[r * 32..r * 32 + nr_eff];
+                for (j, &val) in src.iter().enumerate() {
+                    *c.get_mut(r, j) = alpha * val;
                 }
+            }
+        }
+    } else if beta == 1.0 {
+        for r in 0..mr_eff {
+            let src = &tmp.0[r * 32..r * 32 + nr_eff];
+            for (j, &val) in src.iter().enumerate() {
+                let cell = c.get_mut(r, j);
+                *cell = alpha.mul_add(val, *cell);
+            }
+        }
+    } else {
+        for r in 0..mr_eff {
+            let src = &tmp.0[r * 32..r * 32 + nr_eff];
+            for (j, &val) in src.iter().enumerate() {
+                let cell = c.get_mut(r, j);
+                *cell = alpha.mul_add(val, beta * *cell);
             }
         }
     }
@@ -386,19 +368,12 @@ unsafe fn epilogue_f32_general(
 
 #[cold]
 #[inline(never)]
-unsafe fn epilogue_f64_general(
-    alpha: f64,
-    beta: f64,
-    c: *mut f64,
-    c_rs: usize,
-    c_cs: usize,
-    mr_eff: usize,
-    nr_eff: usize,
-) {
+fn epilogue_f64_general(_amx: &AmxGuard, alpha: f64, beta: f64, mut c: MicroTileMut<'_, f64>) {
     #[repr(align(64))]
     struct Aligned64([f64; 16 * 32]);
     let mut tmp = Aligned64([0.0; 16 * 32]);
     let tp = tmp.0.as_mut_ptr();
+    // SAFETY: `_amx` guarantees AMX is enabled and `tmp.0` has 16×32 aligned elements.
     unsafe {
         for i in 0..8usize {
             let r_top = tp.add(i * 32);
@@ -409,50 +384,39 @@ unsafe fn epilogue_f64_general(
             amx_stz((1u64 << 62) | ((base + 4) << 56) | ((r_bot as u64) & PTR_MASK));
             amx_stz((1u64 << 62) | ((base + 6) << 56) | ((r_bot.add(16) as u64) & PTR_MASK));
         }
-        if c_cs == 1 {
-            if beta == 0.0 {
-                if alpha == 1.0 {
-                    for r in 0..mr_eff {
-                        std::ptr::copy_nonoverlapping(tp.add(r * 32), c.add(r * c_rs), nr_eff);
-                    }
-                } else {
-                    for r in 0..mr_eff {
-                        let src = tp.add(r * 32);
-                        let dst = c.add(r * c_rs);
-                        for j in 0..nr_eff {
-                            *dst.add(j) = alpha * *src.add(j);
-                        }
-                    }
-                }
-            } else if beta == 1.0 {
-                for r in 0..mr_eff {
-                    let src = tp.add(r * 32);
-                    let dst = c.add(r * c_rs);
-                    for j in 0..nr_eff {
-                        *dst.add(j) = alpha.mul_add(*src.add(j), *dst.add(j));
-                    }
-                }
-            } else {
-                for r in 0..mr_eff {
-                    let src = tp.add(r * 32);
-                    let dst = c.add(r * c_rs);
-                    for j in 0..nr_eff {
-                        *dst.add(j) = alpha.mul_add(*src.add(j), beta * *dst.add(j));
-                    }
+    }
+    let mr_eff = c.rows();
+    let nr_eff = c.cols();
+    if beta == 0.0 {
+        if alpha == 1.0 {
+            for r in 0..mr_eff {
+                let src = &tmp.0[r * 32..r * 32 + nr_eff];
+                for (j, &val) in src.iter().enumerate() {
+                    *c.get_mut(r, j) = val;
                 }
             }
         } else {
             for r in 0..mr_eff {
-                let src = tp.add(r * 32);
-                for j in 0..nr_eff {
-                    let cell = c.add(r * c_rs + j * c_cs);
-                    let val = alpha * *src.add(j);
-                    *cell = if beta == 0.0 {
-                        val
-                    } else {
-                        beta.mul_add(*cell, val)
-                    };
+                let src = &tmp.0[r * 32..r * 32 + nr_eff];
+                for (j, &val) in src.iter().enumerate() {
+                    *c.get_mut(r, j) = alpha * val;
                 }
+            }
+        }
+    } else if beta == 1.0 {
+        for r in 0..mr_eff {
+            let src = &tmp.0[r * 32..r * 32 + nr_eff];
+            for (j, &val) in src.iter().enumerate() {
+                let cell = c.get_mut(r, j);
+                *cell = alpha.mul_add(val, *cell);
+            }
+        }
+    } else {
+        for r in 0..mr_eff {
+            let src = &tmp.0[r * 32..r * 32 + nr_eff];
+            for (j, &val) in src.iter().enumerate() {
+                let cell = c.get_mut(r, j);
+                *cell = alpha.mul_add(val, beta * *cell);
             }
         }
     }
@@ -468,28 +432,26 @@ pub(crate) unsafe fn micro_f32_32x32_strided_b(
     b_ptr: *const f32,
     b_rs: usize,
     beta: f32,
-    c: *mut f32,
-    c_rs: usize,
-    c_cs: usize,
-    mr_eff: usize,
-    nr_eff: usize,
+    mut c: MicroTileMut<'_, f32>,
 ) {
+    let (c_rs, c_cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
     if kc == 0 || mr_eff == 0 || nr_eff == 0 {
         return;
     }
 
-    let _amx = unsafe { AmxGuard::enter() };
+    let amx = unsafe { AmxGuard::enter() };
 
     let full_row_major = mr_eff == 32 && nr_eff == 32 && c_cs == 1;
     let direct_overwrite = full_row_major && alpha == 1.0 && beta == 0.0;
     let direct_accum = full_row_major && alpha == 1.0 && beta == 1.0;
     let b_stride_bytes = (b_rs * std::mem::size_of::<f32>()) as u64;
+    let cp = c.as_mut_ptr();
 
     unsafe {
         if direct_accum {
             for i in 0..16usize {
-                let r_top = c.add(i * c_rs);
-                let r_bot = c.add((i + 16) * c_rs);
+                let r_top = cp.add(i * c_rs);
+                let r_bot = cp.add((i + 16) * c_rs);
                 let base = (i as u64) * 4;
                 amx_ldz((1u64 << 62) | (base << 56) | ((r_top as u64) & PTR_MASK));
                 amx_ldz((1u64 << 62) | ((base + 2) << 56) | ((r_bot as u64) & PTR_MASK));
@@ -628,49 +590,35 @@ pub(crate) unsafe fn micro_f32_32x32_strided_b(
         // Epilogue
         if direct_overwrite || direct_accum {
             for i in 0..16usize {
-                let r_top = c.add(i * c_rs);
-                let r_bot = c.add((i + 16) * c_rs);
+                let r_top = cp.add(i * c_rs);
+                let r_bot = cp.add((i + 16) * c_rs);
                 let base = (i as u64) * 4;
                 amx_stz((1u64 << 62) | (base << 56) | ((r_top as u64) & PTR_MASK));
                 amx_stz((1u64 << 62) | ((base + 2) << 56) | ((r_bot as u64) & PTR_MASK));
             }
-        } else {
-            epilogue_f32_general(alpha, beta, c, c_rs, c_cs, mr_eff, nr_eff);
         }
+    }
+    if !(direct_overwrite || direct_accum) {
+        epilogue_f32_general(&amx, alpha, beta, c);
     }
 }
 
 /// `32×32` Apple AMX `f32` GEMM micro-kernel for packed `A` and packed `B`.
 #[inline]
-pub(crate) unsafe fn micro_f32_32x32(
+pub(crate) fn micro_f32_32x32(
     kc: usize,
     alpha: f32,
     a_packed: &[f32],
     b_packed: &[f32],
     beta: f32,
-    c: *mut f32,
-    c_rs: usize,
-    c_cs: usize,
-    mr_eff: usize,
-    nr_eff: usize,
+    c: MicroTileMut<'_, f32>,
 ) {
-    assert!(mr_eff <= 32 && nr_eff <= 32);
+    assert!(c.rows() <= 32 && c.cols() <= 32);
     assert_packed_len(a_packed.len(), kc, 32);
     assert_packed_len(b_packed.len(), kc, 32);
+    // SAFETY: Panel lengths verified above and `MicroTileMut` guarantees exclusive in-bounds access.
     unsafe {
-        micro_f32_32x32_strided_b(
-            kc,
-            alpha,
-            a_packed.as_ptr(),
-            b_packed.as_ptr(),
-            32,
-            beta,
-            c,
-            c_rs,
-            c_cs,
-            mr_eff,
-            nr_eff,
-        );
+        micro_f32_32x32_strided_b(kc, alpha, a_packed.as_ptr(), b_packed.as_ptr(), 32, beta, c);
     }
 }
 
@@ -684,28 +632,26 @@ pub(crate) unsafe fn micro_f64_16x32_strided_b(
     b_ptr: *const f64,
     b_rs: usize,
     beta: f64,
-    c: *mut f64,
-    c_rs: usize,
-    c_cs: usize,
-    mr_eff: usize,
-    nr_eff: usize,
+    mut c: MicroTileMut<'_, f64>,
 ) {
+    let (c_rs, c_cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
     if kc == 0 || mr_eff == 0 || nr_eff == 0 {
         return;
     }
 
-    let _amx = unsafe { AmxGuard::enter() };
+    let amx = unsafe { AmxGuard::enter() };
 
     let full_row_major = mr_eff == 16 && nr_eff == 32 && c_cs == 1;
     let direct_overwrite = full_row_major && alpha == 1.0 && beta == 0.0;
     let direct_accum = full_row_major && alpha == 1.0 && beta == 1.0;
     let b_stride_bytes = (b_rs * std::mem::size_of::<f64>()) as u64;
+    let cp = c.as_mut_ptr();
 
     unsafe {
         if direct_accum {
             for i in 0..8usize {
-                let r_top = c.add(i * c_rs);
-                let r_bot = c.add((i + 8) * c_rs);
+                let r_top = cp.add(i * c_rs);
+                let r_bot = cp.add((i + 8) * c_rs);
                 let base = (i as u64) * 8;
                 amx_ldz((1u64 << 62) | (base << 56) | ((r_top as u64) & PTR_MASK));
                 amx_ldz((1u64 << 62) | ((base + 2) << 56) | ((r_top.add(16) as u64) & PTR_MASK));
@@ -847,50 +793,36 @@ pub(crate) unsafe fn micro_f64_16x32_strided_b(
         // Epilogue
         if direct_overwrite || direct_accum {
             for i in 0..8usize {
-                let r_top = c.add(i * c_rs);
-                let r_bot = c.add((i + 8) * c_rs);
+                let r_top = cp.add(i * c_rs);
+                let r_bot = cp.add((i + 8) * c_rs);
                 let base = (i as u64) * 8;
                 amx_stz((1u64 << 62) | (base << 56) | ((r_top as u64) & PTR_MASK));
                 amx_stz((1u64 << 62) | ((base + 2) << 56) | ((r_top.add(16) as u64) & PTR_MASK));
                 amx_stz((1u64 << 62) | ((base + 4) << 56) | ((r_bot as u64) & PTR_MASK));
                 amx_stz((1u64 << 62) | ((base + 6) << 56) | ((r_bot.add(16) as u64) & PTR_MASK));
             }
-        } else {
-            epilogue_f64_general(alpha, beta, c, c_rs, c_cs, mr_eff, nr_eff);
         }
+    }
+    if !(direct_overwrite || direct_accum) {
+        epilogue_f64_general(&amx, alpha, beta, c);
     }
 }
 
 /// `16×32` Apple AMX `f64` GEMM micro-kernel for packed `A` and packed `B`.
 #[inline]
-pub(crate) unsafe fn micro_f64_16x32(
+pub(crate) fn micro_f64_16x32(
     kc: usize,
     alpha: f64,
     a_packed: &[f64],
     b_packed: &[f64],
     beta: f64,
-    c: *mut f64,
-    c_rs: usize,
-    c_cs: usize,
-    mr_eff: usize,
-    nr_eff: usize,
+    c: MicroTileMut<'_, f64>,
 ) {
-    assert!(mr_eff <= 16 && nr_eff <= 32);
+    assert!(c.rows() <= 16 && c.cols() <= 32);
     assert_packed_len(a_packed.len(), kc, 16);
     assert_packed_len(b_packed.len(), kc, 32);
+    // SAFETY: Panel lengths verified above and `MicroTileMut` guarantees exclusive in-bounds access.
     unsafe {
-        micro_f64_16x32_strided_b(
-            kc,
-            alpha,
-            a_packed.as_ptr(),
-            b_packed.as_ptr(),
-            32,
-            beta,
-            c,
-            c_rs,
-            c_cs,
-            mr_eff,
-            nr_eff,
-        );
+        micro_f64_16x32_strided_b(kc, alpha, a_packed.as_ptr(), b_packed.as_ptr(), 32, beta, c);
     }
 }

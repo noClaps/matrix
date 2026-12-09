@@ -2,9 +2,9 @@
 //!
 //! Only kernels empirically verified to outperform safe Rust use `unsafe` SIMD intrinsics
 //! (GEMM micro-kernels for `f32`, `f64`, `i32`, `Complex<f64>`, and 32-bit 4×4 NEON packing).
-//! Elementwise ops (`add`, `sub`, `mul`, `scale`, `axpy`, `axpy4`), `dot`, `symv_lower_row`,
+//! Elementwise ops (`add`, `sub`, `mul`, `scale`, `axpy`, `axpy4`), `dot`, `dot4`, `symv_lower_row`,
 //! `matmul_4x4_flat`, `apply_givens_8_batch`, and all `f64` packing / strip unpacking use
-//! 100% portable safe Rust; `dot4_f64` and `symv_lower_4rows_f64` use pointer-free safe
+//! 100% portable safe Rust; `symv_lower_4rows_f64` uses pointer-free safe
 //! `#[target_feature(enable = "neon")]` value intrinsics over slice chunks.
 
 use crate::complex::Complex;
@@ -1422,53 +1422,6 @@ mod neon {
         }
         [s0, s1, s2, s3]
     }
-
-    /// Four-row fused NEON dot product for `f64` (loads `x` once for 4 rows),
-    /// with zero raw pointers or `unsafe` blocks inside the function body.
-    #[target_feature(enable = "neon")]
-    #[inline]
-    pub fn dot4_f64(r0: &[f64], r1: &[f64], r2: &[f64], r3: &[f64], x: &[f64]) -> [f64; 4] {
-        let len = x.len();
-        assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
-
-        let z = vdupq_n_f64(0.0);
-        let (mut d0a, mut d0b) = (z, z);
-        let (mut d1a, mut d1b) = (z, z);
-        let (mut d2a, mut d2b) = (z, z);
-        let (mut d3a, mut d3b) = (z, z);
-
-        let (cx, tx) = x.as_chunks::<4>();
-        let (c0, t0) = r0.as_chunks::<4>();
-        let (c1, t1) = r1.as_chunks::<4>();
-        let (c2, t2) = r2.as_chunks::<4>();
-        let (c3, t3) = r3.as_chunks::<4>();
-
-        for ((((xc, a0), a1), a2), a3) in cx.iter().zip(c0).zip(c1).zip(c2).zip(c3) {
-            let xa = load2_f64([xc[0], xc[1]]);
-            let xb = load2_f64([xc[2], xc[3]]);
-            d0a = vfmaq_f64(d0a, load2_f64([a0[0], a0[1]]), xa);
-            d0b = vfmaq_f64(d0b, load2_f64([a0[2], a0[3]]), xb);
-            d1a = vfmaq_f64(d1a, load2_f64([a1[0], a1[1]]), xa);
-            d1b = vfmaq_f64(d1b, load2_f64([a1[2], a1[3]]), xb);
-            d2a = vfmaq_f64(d2a, load2_f64([a2[0], a2[1]]), xa);
-            d2b = vfmaq_f64(d2b, load2_f64([a2[2], a2[3]]), xb);
-            d3a = vfmaq_f64(d3a, load2_f64([a3[0], a3[1]]), xa);
-            d3b = vfmaq_f64(d3b, load2_f64([a3[2], a3[3]]), xb);
-        }
-
-        let mut s0 = vaddvq_f64(vaddq_f64(d0a, d0b));
-        let mut s1 = vaddvq_f64(vaddq_f64(d1a, d1b));
-        let mut s2 = vaddvq_f64(vaddq_f64(d2a, d2b));
-        let mut s3 = vaddvq_f64(vaddq_f64(d3a, d3b));
-
-        for ((((&xj, &a0), &a1), &a2), &a3) in tx.iter().zip(t0).zip(t1).zip(t2).zip(t3) {
-            s0 = a0.mul_add(xj, s0);
-            s1 = a1.mul_add(xj, s1);
-            s2 = a2.mul_add(xj, s2);
-            s3 = a3.mul_add(xj, s3);
-        }
-        [s0, s1, s2, s3]
-    }
 }
 
 // ============================================================================
@@ -1804,7 +1757,7 @@ impl Ring for f32 {
         b_slice: &[Self],
         b_row_stride: usize,
         beta: Self,
-        mut c: MicroTileMut<'_, Self>,
+        c: MicroTileMut<'_, Self>,
     ) {
         assert_packed_len(a_packed.len(), kc, 32);
         if kc > 0 {
@@ -1816,7 +1769,6 @@ impl Ring for f32 {
         }
         // SAFETY: Bounds checked above and `MicroTileMut` guarantees exclusive in-bounds access.
         unsafe {
-            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
             crate::amx::micro_f32_32x32_strided_b(
                 kc,
                 alpha,
@@ -1824,11 +1776,7 @@ impl Ring for f32 {
                 b_slice.as_ptr(),
                 b_row_stride,
                 beta,
-                c.as_mut_ptr(),
-                rs,
-                cs,
-                mr_eff,
-                nr_eff,
+                c,
             );
         }
     }
@@ -1845,44 +1793,30 @@ impl Ring for f32 {
     #[inline]
     fn with_gemm_a_scratch<R, F: FnOnce(&mut [Self]) -> R>(a_len: usize, f: F) -> R {
         use std::cell::RefCell;
-        #[repr(C, align(128))]
-        #[derive(Copy, Clone)]
-        struct Block([f32; 32]);
         thread_local! {
-            static BUF_A: RefCell<Vec<Block>> = const { RefCell::new(Vec::new()) };
+            static BUF_A: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
         }
         BUF_A.with(|cell| {
             let mut guard = cell.borrow_mut();
-            let blocks = a_len.div_ceil(32);
-            if guard.len() < blocks {
-                guard.resize(blocks, Block([0.0; 32]));
+            if guard.len() < a_len {
+                guard.resize(a_len, 0.0);
             }
-            // SAFETY: `Block` has size 128 and no padding (`[f32; 32]`), and `blocks * 32 >= a_len`.
-            let slice =
-                unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f32>(), a_len) };
-            f(slice)
+            f(&mut guard[..a_len])
         })
     }
 
     #[inline]
     fn with_gemm_b_scratch<R, F: FnOnce(&mut [Self]) -> R>(b_len: usize, f: F) -> R {
         use std::cell::RefCell;
-        #[repr(C, align(128))]
-        #[derive(Copy, Clone)]
-        struct Block([f32; 32]);
         thread_local! {
-            static BUF_B: RefCell<Vec<Block>> = const { RefCell::new(Vec::new()) };
+            static BUF_B: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
         }
         BUF_B.with(|cell| {
             let mut guard = cell.borrow_mut();
-            let blocks = b_len.div_ceil(32);
-            if guard.len() < blocks {
-                guard.resize(blocks, Block([0.0; 32]));
+            if guard.len() < b_len {
+                guard.resize(b_len, 0.0);
             }
-            // SAFETY: `Block` has size 128 and no padding (`[f32; 32]`), and `blocks * 32 >= b_len`.
-            let slice =
-                unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f32>(), b_len) };
-            f(slice)
+            f(&mut guard[..b_len])
         })
     }
 
@@ -1936,25 +1870,11 @@ impl Ring for f32 {
         a_packed: &[Self],
         b_packed: &[Self],
         beta: Self,
+        #[cfg_attr(all(target_arch = "aarch64", target_os = "macos"), allow(unused_mut))]
         mut c: MicroTileMut<'_, Self>,
     ) {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
-        unsafe {
-            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
-            crate::amx::micro_f32_32x32(
-                kc,
-                alpha,
-                a_packed,
-                b_packed,
-                beta,
-                c.as_mut_ptr(),
-                rs,
-                cs,
-                mr_eff,
-                nr_eff,
-            );
-        }
+        crate::amx::micro_f32_32x32(kc, alpha, a_packed, b_packed, beta, c);
         #[cfg(all(
             target_arch = "aarch64",
             target_feature = "neon",
@@ -2112,7 +2032,7 @@ impl Ring for f64 {
         b_slice: &[Self],
         b_row_stride: usize,
         beta: Self,
-        mut c: MicroTileMut<'_, Self>,
+        c: MicroTileMut<'_, Self>,
     ) {
         assert_packed_len(a_packed.len(), kc, 16);
         if kc > 0 {
@@ -2124,7 +2044,6 @@ impl Ring for f64 {
         }
         // SAFETY: Bounds checked above and `MicroTileMut` guarantees exclusive in-bounds access.
         unsafe {
-            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
             crate::amx::micro_f64_16x32_strided_b(
                 kc,
                 alpha,
@@ -2132,11 +2051,7 @@ impl Ring for f64 {
                 b_slice.as_ptr(),
                 b_row_stride,
                 beta,
-                c.as_mut_ptr(),
-                rs,
-                cs,
-                mr_eff,
-                nr_eff,
+                c,
             );
         }
     }
@@ -2153,44 +2068,30 @@ impl Ring for f64 {
     #[inline]
     fn with_gemm_a_scratch<R, F: FnOnce(&mut [Self]) -> R>(a_len: usize, f: F) -> R {
         use std::cell::RefCell;
-        #[repr(C, align(128))]
-        #[derive(Copy, Clone)]
-        struct Block([f64; 16]);
         thread_local! {
-            static BUF_A: RefCell<Vec<Block>> = const { RefCell::new(Vec::new()) };
+            static BUF_A: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
         }
         BUF_A.with(|cell| {
             let mut guard = cell.borrow_mut();
-            let blocks = a_len.div_ceil(16);
-            if guard.len() < blocks {
-                guard.resize(blocks, Block([0.0; 16]));
+            if guard.len() < a_len {
+                guard.resize(a_len, 0.0);
             }
-            // SAFETY: `Block` has size 128 and no padding (`[f64; 16]`), and `blocks * 16 >= a_len`.
-            let slice =
-                unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f64>(), a_len) };
-            f(slice)
+            f(&mut guard[..a_len])
         })
     }
 
     #[inline]
     fn with_gemm_b_scratch<R, F: FnOnce(&mut [Self]) -> R>(b_len: usize, f: F) -> R {
         use std::cell::RefCell;
-        #[repr(C, align(128))]
-        #[derive(Copy, Clone)]
-        struct Block([f64; 16]);
         thread_local! {
-            static BUF_B: RefCell<Vec<Block>> = const { RefCell::new(Vec::new()) };
+            static BUF_B: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
         }
         BUF_B.with(|cell| {
             let mut guard = cell.borrow_mut();
-            let blocks = b_len.div_ceil(16);
-            if guard.len() < blocks {
-                guard.resize(blocks, Block([0.0; 16]));
+            if guard.len() < b_len {
+                guard.resize(b_len, 0.0);
             }
-            // SAFETY: `Block` has size 128 and no padding (`[f64; 16]`), and `blocks * 16 >= b_len`.
-            let slice =
-                unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f64>(), b_len) };
-            f(slice)
+            f(&mut guard[..b_len])
         })
     }
 
@@ -2213,25 +2114,11 @@ impl Ring for f64 {
         a_packed: &[Self],
         b_packed: &[Self],
         beta: Self,
+        #[cfg_attr(all(target_arch = "aarch64", target_os = "macos"), allow(unused_mut))]
         mut c: MicroTileMut<'_, Self>,
     ) {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
-        unsafe {
-            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
-            crate::amx::micro_f64_16x32(
-                kc,
-                alpha,
-                a_packed,
-                b_packed,
-                beta,
-                c.as_mut_ptr(),
-                rs,
-                cs,
-                mr_eff,
-                nr_eff,
-            );
-        }
+        crate::amx::micro_f64_16x32(kc, alpha, a_packed, b_packed, beta, c);
         #[cfg(all(
             target_arch = "aarch64",
             target_feature = "neon",
@@ -2347,19 +2234,6 @@ impl Ring for f64 {
     }
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    #[inline]
-    fn dot4_contiguous(
-        r0: &[Self],
-        r1: &[Self],
-        r2: &[Self],
-        r3: &[Self],
-        x: &[Self],
-    ) -> [Self; 4] {
-        // SAFETY: `target_feature = "neon"` is enabled at compile time.
-        unsafe { neon::dot4_f64(r0, r1, r2, r3, x) }
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     const COMPLEX_GEMM_MR: usize = 4;
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     const COMPLEX_GEMM_NR: usize = 6;
@@ -2463,12 +2337,6 @@ impl Ring for i32 {
     const GEMM_NC: usize = 240;
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     const GEMM_NC: usize = 256;
-
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    #[inline]
-    fn with_gemm_kernel_ctx<R, F: FnOnce() -> R>(f: F) -> R {
-        crate::amx::with_amx_ctx(f)
-    }
 
     #[inline]
     fn with_gemm_scratch<R, F: FnOnce(&mut [Self], &mut [Self]) -> R>(
