@@ -72,10 +72,7 @@ impl<T: Float> Complex<T> {
 impl<T: Ring> From<T> for Complex<T> {
     #[inline]
     fn from(re: T) -> Self {
-        Self {
-            re,
-            im: T::zero(),
-        }
+        Self { re, im: T::zero() }
     }
 }
 

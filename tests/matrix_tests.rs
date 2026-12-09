@@ -1561,5 +1561,8 @@ fn test_complex_from_real_scalars() {
     assert_eq!(from_float, Complex::new(4.5f32, 0.0));
     let from_int: Complex<i64> = 42.into();
     assert_eq!(from_int, Complex::new(42i64, 0));
-    assert_eq!(Complex::from(Mod97::new(11)), Complex::new(Mod97::new(11), Mod97::zero()));
+    assert_eq!(
+        Complex::from(Mod97::new(11)),
+        Complex::new(Mod97::new(11), Mod97::zero())
+    );
 }
