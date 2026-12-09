@@ -228,6 +228,20 @@ impl<'a, T> SubMatRef<'a, T> {
         // `ptr + r * rs` are valid and readable for `'a`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(r * self.rs), self.cols) }
     }
+
+    /// Returns the shared slice spanning from `(0, c0)` through `(rows - 1, cols - 1)`
+    /// (requires `col_stride == 1`). Used by strided-B micro-kernels for bounds checking.
+    #[inline]
+    pub(crate) fn strided_tail_slice(&self, c0: usize) -> &'a [T] {
+        assert!(self.cs == 1 && c0 <= self.cols);
+        if self.rows == 0 || c0 == self.cols {
+            return &[];
+        }
+        let len = (self.rows - 1) * self.rs + (self.cols - c0);
+        // SAFETY: All elements from `(0, c0)` through `(rows - 1, cols - 1)` lie within the
+        // backing slice from which `SubMatRef` was constructed (validated on construction).
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(c0), len) }
+    }
 }
 
 /// Exclusive mutable 2D strided submatrix view backed by `NonNull<T>`.
@@ -596,6 +610,43 @@ impl<'a, T> SubMatMut<'a, T> {
         T::gemm_microkernel_tile(kc, alpha, a_panel, b_panel, beta, tile);
     }
 
+    /// Executes `T::gemm_microkernel_tile_strided_b` on `(r0..r0+mr_eff, c0..c0+nr_eff)` reading
+    /// directly from row-contiguous `b_block` (with `b_block.col_stride() == 1` and `c0_b + nr_eff <= b_block.cols()`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_microkernel_strided_b_at(
+        &mut self,
+        r0: usize,
+        c0: usize,
+        kc: usize,
+        alpha: T,
+        a_panel: &[T],
+        b_block: SubMatRef<'_, T>,
+        b_col: usize,
+        beta: T,
+        mr_eff: usize,
+        nr_eff: usize,
+    ) where
+        T: crate::traits::Ring,
+    {
+        debug_assert_eq!(b_block.col_stride(), 1);
+        debug_assert!(b_block.rows() >= kc && b_col + nr_eff <= b_block.cols());
+        let tile = MicroTileMut::from_submat(self.rb_mut().submatrix_mut(r0, c0, mr_eff, nr_eff));
+        if mr_eff == 0 || nr_eff == 0 || kc == 0 {
+            return;
+        }
+        let b_slice = b_block.strided_tail_slice(b_col);
+        T::gemm_microkernel_tile_strided_b(
+            kc,
+            alpha,
+            a_panel,
+            b_slice,
+            b_block.row_stride(),
+            beta,
+            tile,
+        );
+    }
+
     /// Dispatches disjoint row chunks of height `chunk_rows` in parallel across the global pool.
     pub(crate) fn par_for_row_chunks_mut<F>(&mut self, chunk_rows: usize, f: F)
     where
@@ -651,8 +702,9 @@ impl<'a, T> SubMatMut<'a, T> {
     /// `big_tasks` full-width slabs of `big_rows` rows, followed by `tail_panels` row slabs
     /// of `tail_rows` rows each split into `tail_col_tiles` columns of width `tail_cols`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn par_for_guided_tiles_mut<F>(
+    pub(crate) fn par_for_guided_tiles_capped_mut<F>(
         &mut self,
+        max_threads: usize,
         big_tasks: usize,
         big_rows: usize,
         tail_panels: usize,
@@ -704,7 +756,7 @@ impl<'a, T> SubMatMut<'a, T> {
                 Some(row_slab)
             }
         };
-        dispatch_submat_chunks(total_tiles, &mut next_chunk, f);
+        dispatch_submat_chunks_capped(max_threads, total_tiles, &mut next_chunk, f);
     }
 
     /// Dispatches disjoint column chunks of width `chunk_cols` in parallel across the global pool.
@@ -844,6 +896,19 @@ where
     N: FnMut() -> Option<SubMatMut<'a, T>>,
     F: Fn(usize, SubMatMut<'_, T>) + Sync,
 {
+    dispatch_submat_chunks_capped(global_pool().num_threads(), num_chunks, next_chunk, f);
+}
+
+fn dispatch_submat_chunks_capped<'a, T, N, F>(
+    max_threads: usize,
+    num_chunks: usize,
+    next_chunk: &mut N,
+    f: F,
+) where
+    T: Send + 'a,
+    N: FnMut() -> Option<SubMatMut<'a, T>>,
+    F: Fn(usize, SubMatMut<'_, T>) + Sync,
+{
     macro_rules! run_stack {
         ($n:expr) => {{
             let mut slots: [Mutex<Option<SubMatMut<'a, T>>>; $n] = [const { Mutex::new(None) }; $n];
@@ -852,7 +917,7 @@ where
                     .get_mut()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = next_chunk();
             }
-            global_pool().parallel_for(num_chunks, |tid| {
+            global_pool().parallel_for_capped(max_threads, num_chunks, |tid| {
                 let sub = slots[tid]
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -874,7 +939,7 @@ where
     } else {
         let slots: Vec<Mutex<Option<SubMatMut<'a, T>>>> =
             (0..num_chunks).map(|_| Mutex::new(next_chunk())).collect();
-        global_pool().parallel_for(num_chunks, |tid| {
+        global_pool().parallel_for_capped(max_threads, num_chunks, |tid| {
             let sub = slots[tid]
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

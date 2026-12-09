@@ -138,6 +138,8 @@
 //! 3. Scoped reusable thread-pool dispatch and uninitialized parallel `Vec` initialization
 //!    ([`thread_pool`], used by [`ops::kronecker_views`]).
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) mod amx;
 pub mod complex;
 pub mod error;
 pub mod gemm;

@@ -241,6 +241,7 @@ mod neon {
         }
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     #[inline]
     pub fn pack_b_12_f32(cols: &[&[f32]], kc: usize, dst: &mut [f32]) {
         assert_eq!(cols.len(), 12);
@@ -285,6 +286,7 @@ mod neon {
         }
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
     pub unsafe fn micro_f32_8x12(
@@ -507,6 +509,7 @@ mod neon {
         }
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
     pub unsafe fn micro_f64_8x6(
@@ -1742,14 +1745,24 @@ impl Ring for f32 {
         f32::mul_add(self, a, b)
     }
 
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    const GEMM_MR: usize = 32;
     #[cfg(target_arch = "x86_64")]
     const GEMM_MR: usize = 6;
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_os = "macos")
+    )))]
     const GEMM_MR: usize = 8;
 
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    const GEMM_NR: usize = 32;
     #[cfg(target_arch = "x86_64")]
     const GEMM_NR: usize = 16;
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_os = "macos")
+    )))]
     const GEMM_NR: usize = 12;
 
     #[cfg(target_arch = "x86_64")]
@@ -1762,10 +1775,63 @@ impl Ring for f32 {
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     const GEMM_KC: usize = 256;
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_os = "macos")
+    ))]
     const GEMM_NC: usize = 256;
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_os = "macos")
+    )))]
     const GEMM_NC: usize = 240;
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    const GEMM_DIRECT_B: bool = true;
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    fn with_gemm_kernel_ctx<R, F: FnOnce() -> R>(f: F) -> R {
+        crate::amx::with_amx_ctx(f)
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    fn gemm_microkernel_tile_strided_b(
+        kc: usize,
+        alpha: Self,
+        a_packed: &[Self],
+        b_slice: &[Self],
+        b_row_stride: usize,
+        beta: Self,
+        mut c: MicroTileMut<'_, Self>,
+    ) {
+        assert_packed_len(a_packed.len(), kc, 32);
+        if kc > 0 {
+            let need = (kc - 1)
+                .checked_mul(b_row_stride)
+                .and_then(|o| o.checked_add(32))
+                .expect("strided B offset overflow");
+            assert!(b_slice.len() >= need, "strided B slice too short");
+        }
+        // SAFETY: Bounds checked above and `MicroTileMut` guarantees exclusive in-bounds access.
+        unsafe {
+            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
+            crate::amx::micro_f32_32x32_strided_b(
+                kc,
+                alpha,
+                a_packed.as_ptr(),
+                b_slice.as_ptr(),
+                b_row_stride,
+                beta,
+                c.as_mut_ptr(),
+                rs,
+                cs,
+                mr_eff,
+                nr_eff,
+            );
+        }
+    }
 
     #[inline]
     fn with_gemm_scratch<R, F: FnOnce(&mut [Self], &mut [Self]) -> R>(
@@ -1779,40 +1845,64 @@ impl Ring for f32 {
     #[inline]
     fn with_gemm_a_scratch<R, F: FnOnce(&mut [Self]) -> R>(a_len: usize, f: F) -> R {
         use std::cell::RefCell;
+        #[repr(C, align(128))]
+        #[derive(Copy, Clone)]
+        struct Block([f32; 32]);
         thread_local! {
-            static BUF_A: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+            static BUF_A: RefCell<Vec<Block>> = const { RefCell::new(Vec::new()) };
         }
         BUF_A.with(|cell| {
             let mut guard = cell.borrow_mut();
-            if guard.len() < a_len {
-                guard.resize(a_len, 0.0);
+            let blocks = a_len.div_ceil(32);
+            if guard.len() < blocks {
+                guard.resize(blocks, Block([0.0; 32]));
             }
-            f(&mut guard[..a_len])
+            // SAFETY: `Block` has size 128 and no padding (`[f32; 32]`), and `blocks * 32 >= a_len`.
+            let slice = unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f32>(), a_len) };
+            f(slice)
         })
     }
 
     #[inline]
     fn with_gemm_b_scratch<R, F: FnOnce(&mut [Self]) -> R>(b_len: usize, f: F) -> R {
         use std::cell::RefCell;
+        #[repr(C, align(128))]
+        #[derive(Copy, Clone)]
+        struct Block([f32; 32]);
         thread_local! {
-            static BUF_B: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+            static BUF_B: RefCell<Vec<Block>> = const { RefCell::new(Vec::new()) };
         }
         BUF_B.with(|cell| {
             let mut guard = cell.borrow_mut();
-            if guard.len() < b_len {
-                guard.resize(b_len, 0.0);
+            let blocks = b_len.div_ceil(32);
+            if guard.len() < blocks {
+                guard.resize(blocks, Block([0.0; 32]));
             }
-            f(&mut guard[..b_len])
+            // SAFETY: `Block` has size 128 and no padding (`[f32; 32]`), and `blocks * 32 >= b_len`.
+            let slice = unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f32>(), b_len) };
+            f(slice)
         })
     }
 
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    fn pack_a_panel(rows: &[&[Self]], kc: usize, dst: &mut [Self]) {
+        crate::amx::pack_32_f32(rows, kc, dst);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(target_os = "macos")))]
     #[inline]
     fn pack_a_panel(rows: &[&[Self]], kc: usize, dst: &mut [Self]) {
         neon::pack_a_8_f32(rows, kc, dst);
     }
 
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    fn pack_b_panel(cols: &[&[Self]], kc: usize, dst: &mut [Self]) {
+        crate::amx::pack_32_f32(cols, kc, dst);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(target_os = "macos")))]
     #[inline]
     fn pack_b_panel(cols: &[&[Self]], kc: usize, dst: &mut [Self]) {
         neon::pack_b_12_f32(cols, kc, dst);
@@ -1838,7 +1928,24 @@ impl Ring for f32 {
         beta: Self,
         mut c: MicroTileMut<'_, Self>,
     ) {
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
+        unsafe {
+            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
+            crate::amx::micro_f32_32x32(
+                kc,
+                alpha,
+                a_packed,
+                b_packed,
+                beta,
+                c.as_mut_ptr(),
+                rs,
+                cs,
+                mr_eff,
+                nr_eff,
+            );
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(target_os = "macos")))]
         // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
         unsafe {
             let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
@@ -1939,14 +2046,24 @@ impl Ring for f64 {
         f64::mul_add(self, a, b)
     }
 
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    const GEMM_MR: usize = 16;
     #[cfg(target_arch = "x86_64")]
     const GEMM_MR: usize = 6;
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_os = "macos")
+    )))]
     const GEMM_MR: usize = 8;
 
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    const GEMM_NR: usize = 32;
     #[cfg(target_arch = "x86_64")]
     const GEMM_NR: usize = 8;
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_os = "macos")
+    )))]
     const GEMM_NR: usize = 6;
 
     #[cfg(target_arch = "x86_64")]
@@ -1954,8 +2071,61 @@ impl Ring for f64 {
     #[cfg(not(target_arch = "x86_64"))]
     const GEMM_MC: usize = 128;
 
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    const GEMM_KC: usize = 512;
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
     const GEMM_KC: usize = 256;
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    const GEMM_NC: usize = 256;
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
     const GEMM_NC: usize = 192;
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    const GEMM_DIRECT_B: bool = true;
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    fn with_gemm_kernel_ctx<R, F: FnOnce() -> R>(f: F) -> R {
+        crate::amx::with_amx_ctx(f)
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    fn gemm_microkernel_tile_strided_b(
+        kc: usize,
+        alpha: Self,
+        a_packed: &[Self],
+        b_slice: &[Self],
+        b_row_stride: usize,
+        beta: Self,
+        mut c: MicroTileMut<'_, Self>,
+    ) {
+        assert_packed_len(a_packed.len(), kc, 16);
+        if kc > 0 {
+            let need = (kc - 1)
+                .checked_mul(b_row_stride)
+                .and_then(|o| o.checked_add(32))
+                .expect("strided B offset overflow");
+            assert!(b_slice.len() >= need, "strided B slice too short");
+        }
+        // SAFETY: Bounds checked above and `MicroTileMut` guarantees exclusive in-bounds access.
+        unsafe {
+            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
+            crate::amx::micro_f64_16x32_strided_b(
+                kc,
+                alpha,
+                a_packed.as_ptr(),
+                b_slice.as_ptr(),
+                b_row_stride,
+                beta,
+                c.as_mut_ptr(),
+                rs,
+                cs,
+                mr_eff,
+                nr_eff,
+            );
+        }
+    }
 
     #[inline]
     fn with_gemm_scratch<R, F: FnOnce(&mut [Self], &mut [Self]) -> R>(
@@ -1969,31 +2139,55 @@ impl Ring for f64 {
     #[inline]
     fn with_gemm_a_scratch<R, F: FnOnce(&mut [Self]) -> R>(a_len: usize, f: F) -> R {
         use std::cell::RefCell;
+        #[repr(C, align(128))]
+        #[derive(Copy, Clone)]
+        struct Block([f64; 16]);
         thread_local! {
-            static BUF_A: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+            static BUF_A: RefCell<Vec<Block>> = const { RefCell::new(Vec::new()) };
         }
         BUF_A.with(|cell| {
             let mut guard = cell.borrow_mut();
-            if guard.len() < a_len {
-                guard.resize(a_len, 0.0);
+            let blocks = a_len.div_ceil(16);
+            if guard.len() < blocks {
+                guard.resize(blocks, Block([0.0; 16]));
             }
-            f(&mut guard[..a_len])
+            // SAFETY: `Block` has size 128 and no padding (`[f64; 16]`), and `blocks * 16 >= a_len`.
+            let slice = unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f64>(), a_len) };
+            f(slice)
         })
     }
 
     #[inline]
     fn with_gemm_b_scratch<R, F: FnOnce(&mut [Self]) -> R>(b_len: usize, f: F) -> R {
         use std::cell::RefCell;
+        #[repr(C, align(128))]
+        #[derive(Copy, Clone)]
+        struct Block([f64; 16]);
         thread_local! {
-            static BUF_B: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+            static BUF_B: RefCell<Vec<Block>> = const { RefCell::new(Vec::new()) };
         }
         BUF_B.with(|cell| {
             let mut guard = cell.borrow_mut();
-            if guard.len() < b_len {
-                guard.resize(b_len, 0.0);
+            let blocks = b_len.div_ceil(16);
+            if guard.len() < blocks {
+                guard.resize(blocks, Block([0.0; 16]));
             }
-            f(&mut guard[..b_len])
+            // SAFETY: `Block` has size 128 and no padding (`[f64; 16]`), and `blocks * 16 >= b_len`.
+            let slice = unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f64>(), b_len) };
+            f(slice)
         })
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    fn pack_a_panel(rows: &[&[Self]], kc: usize, dst: &mut [Self]) {
+        crate::amx::pack_f64_panel::<16>(rows, kc, dst);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    fn pack_b_panel(cols: &[&[Self]], kc: usize, dst: &mut [Self]) {
+        crate::amx::pack_f64_panel::<32>(cols, kc, dst);
     }
 
     #[inline]
@@ -2005,7 +2199,24 @@ impl Ring for f64 {
         beta: Self,
         mut c: MicroTileMut<'_, Self>,
     ) {
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
+        unsafe {
+            let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
+            crate::amx::micro_f64_16x32(
+                kc,
+                alpha,
+                a_packed,
+                b_packed,
+                beta,
+                c.as_mut_ptr(),
+                rs,
+                cs,
+                mr_eff,
+                nr_eff,
+            );
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(target_os = "macos")))]
         // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
         unsafe {
             let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
@@ -2232,6 +2443,12 @@ impl Ring for i32 {
     const GEMM_NC: usize = 240;
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     const GEMM_NC: usize = 256;
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    fn with_gemm_kernel_ctx<R, F: FnOnce() -> R>(f: F) -> R {
+        crate::amx::with_amx_ctx(f)
+    }
 
     #[inline]
     fn with_gemm_scratch<R, F: FnOnce(&mut [Self], &mut [Self]) -> R>(

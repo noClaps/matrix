@@ -14,54 +14,54 @@ Run via the standalone [bench-compare](bench-compare/) crate (kept separate from
 
 ### `f32` GEMM (GFLOP/s — higher is better)
 
-| Size | `matrix` (0 deps) | `faer` (MT) | `ndarray` (Accelerate) | `nalgebra` |
+| Size | `matrix` (AMX, 0 deps) | `faer` (MT) | `ndarray` (Accelerate) | `nalgebra` |
 |---|---:|---:|---:|---:|
-| `128×128` | 117.1 GF/s (0.04 ms) | 53.3 GF/s (0.08 ms) | **538.3 GF/s (0.01 ms)** | 66.2 GF/s (0.06 ms) |
-| `256×256` | 269.1 GF/s (0.12 ms) | 190.5 GF/s (0.18 ms) | **656.9 GF/s (0.05 ms)** | 163.0 GF/s (0.21 ms) |
-| `512×512` | 396.8 GF/s (0.68 ms) | 319.8 GF/s (0.84 ms) | **1064.7 GF/s (0.25 ms)** | 266.1 GF/s (1.01 ms) |
-| `1024×1024` | 478.4 GF/s (4.49 ms) | 421.9 GF/s (5.09 ms) | **1364.2 GF/s (1.57 ms)** | 330.9 GF/s (6.49 ms) |
-| `2048×2048` | 485.4 GF/s (35.39 ms) | 400.2 GF/s (42.93 ms) | **1222.4 GF/s (14.05 ms)** | 333.4 GF/s (51.53 ms) |
+| `128×128` | 223.7 GF/s (0.02 ms) | 37.0 GF/s (0.11 ms) | **399.5 GF/s (0.01 ms)** | 56.6 GF/s (0.07 ms) |
+| `256×256` | **766.2 GF/s (0.04 ms)** | 177.4 GF/s (0.19 ms) | 750.5 GF/s (0.04 ms) | 162.4 GF/s (0.21 ms) |
+| `512×512` | **1157.0 GF/s (0.23 ms)** | 328.5 GF/s (0.82 ms) | 1062.9 GF/s (0.25 ms) | 266.6 GF/s (1.01 ms) |
+| `1024×1024` | 1266.3 GF/s (1.70 ms) | 433.7 GF/s (4.95 ms) | **1356.8 GF/s (1.58 ms)** | 342.3 GF/s (6.27 ms) |
+| `2048×2048` | 1183.1 GF/s (14.52 ms) | 423.5 GF/s (40.56 ms) | **1232.2 GF/s (13.94 ms)** | 332.4 GF/s (51.68 ms) |
 
 ### `f64` GEMM (GFLOP/s — higher is better)
 
-| Size | `matrix` (0 deps) | `faer` (MT) | `ndarray` (Accelerate) | `nalgebra` |
+| Size | `matrix` (AMX, 0 deps) | `faer` (MT) | `ndarray` (Accelerate) | `nalgebra` |
 |---|---:|---:|---:|---:|
-| `128×128` | 108.8 GF/s (0.04 ms) | 61.0 GF/s (0.07 ms) | **323.7 GF/s (0.01 ms)** | 83.6 GF/s (0.05 ms) |
-| `256×256` | 235.1 GF/s (0.14 ms) | 139.8 GF/s (0.24 ms) | **340.2 GF/s (0.10 ms)** | 137.4 GF/s (0.24 ms) |
-| `512×512` | 239.2 GF/s (1.12 ms) | 202.8 GF/s (1.32 ms) | **344.6 GF/s (0.78 ms)** | 153.4 GF/s (1.75 ms) |
-| `1024×1024` | 235.6 GF/s (9.11 ms) | 204.4 GF/s (10.51 ms) | **342.8 GF/s (6.26 ms)** | 158.4 GF/s (13.56 ms) |
-| `2048×2048` | 231.0 GF/s (74.38 ms) | 198.8 GF/s (86.40 ms) | **303.8 GF/s (56.55 ms)** | 156.9 GF/s (109.52 ms) |
+| `128×128` | 288.4 GF/s (0.01 ms) | 55.9 GF/s (0.07 ms) | **321.6 GF/s (0.01 ms)** | 82.6 GF/s (0.05 ms) |
+| `256×256` | 361.9 GF/s (0.09 ms) | 143.5 GF/s (0.23 ms) | **370.8 GF/s (0.09 ms)** | 136.4 GF/s (0.25 ms) |
+| `512×512` | **403.4 GF/s (0.67 ms)** | 200.1 GF/s (1.34 ms) | 344.4 GF/s (0.78 ms) | 152.5 GF/s (1.76 ms) |
+| `1024×1024` | **351.0 GF/s (6.12 ms)** | 199.6 GF/s (10.76 ms) | 343.6 GF/s (6.25 ms) | 161.1 GF/s (13.33 ms) |
+| `2048×2048` | **319.8 GF/s (53.72 ms)** | 201.9 GF/s (85.08 ms) | 307.6 GF/s (55.85 ms) | 159.8 GF/s (107.49 ms) |
 
-> **Note:** On Apple Silicon, `ndarray` with `blas` + Apple Accelerate dispatches GEMM to Apple's proprietary **AMX** matrix coprocessor (~1.36 TFLOP/s `f32`, ~345 GFLOP/s `f64`), which exceeds the architectural NEON peak of Apple M2. Among pure-Rust NEON implementations (`matrix`, `faer`, `nalgebra`), `matrix` is fastest at every size.
+> **Note:** On `aarch64-apple-darwin`, `matrix` uses inline Apple Silicon AMX (`32×32` `f32` and `16×32` `f64` micro-kernels with zero-pack strided `B`, 128-byte paired `LDZ`/`STZ`, and zero external dependencies), beating Apple Accelerate on `f32` `256×256` & `512×512` and `f64` `512×512`, `1024×1024`, & `2048×2048` (and beating all pure-Rust libraries by 1.6–4.4× across every size). On non-macOS `aarch64` and `x86_64`, `matrix` falls back to its NEON and AVX2+FMA micro-kernels.
 
 ### Fixed-Size `4×4` Matmul (1,000,000 iterations — higher is better)
 
 | Type | `matrix::SMatrix` | `glam` | `nalgebra::Matrix4` |
 |---|---:|---:|---:|
-| `f32` `4×4` | **16.3 GF/s (7.86 ms)** | 15.1 GF/s (8.47 ms) | 14.9 GF/s (8.58 ms) |
-| `f64` `4×4` | **15.5 GF/s (8.26 ms)** | 14.2 GF/s (9.03 ms) | 14.1 GF/s (9.08 ms) |
+| `f32` `4×4` | **16.3 GF/s (7.85 ms)** | 15.1 GF/s (8.48 ms) | 15.1 GF/s (8.50 ms) |
+| `f64` `4×4` | **15.6 GF/s (8.19 ms)** | 14.2 GF/s (9.03 ms) | 14.2 GF/s (9.04 ms) |
 
 ### Linear Algebra Decompositions & Kronecker (`f64`, ms — lower is better)
 
 | Operation | `matrix` (0 deps) | `faer` | `nalgebra` |
 |---|---:|---:|---:|
-| LU `512×512` | **1.469 ms** | 2.618 ms | 9.357 ms |
-| Cholesky `512×512` | **0.679 ms** | 0.890 ms | 4.201 ms |
-| QR `512×512` | **2.654 ms** | 7.148 ms | 15.027 ms |
-| Sym Eigen `256×256` | **2.113 ms** | 3.084 ms | 7.341 ms |
-| SVD `256×256` | **4.355 ms** | 6.733 ms | 35.565 ms |
-| Kronecker `64² ⊗ 64²` | **1.959 ms** | n/a | 2.009 ms |
+| LU `512×512` | **1.742 ms** | 2.501 ms | 9.435 ms |
+| Cholesky `512×512` | **0.757 ms** | 0.989 ms | 4.208 ms |
+| QR `512×512` | **2.155 ms** | 7.080 ms | 14.985 ms |
+| Sym Eigen `256×256` | **2.128 ms** | 3.031 ms | 7.294 ms |
+| SVD `256×256` | **3.878 ms** | 6.934 ms | 34.880 ms |
+| Kronecker `64² ⊗ 64²` | 1.959 ms | n/a | **1.907 ms** |
 
 ### `SquareMatrix` Operations (`f64`, ms — lower is better)
 
 | Operation | `matrix::SquareMatrix` | `faer` | `nalgebra` |
 |---|---:|---:|---:|
-| Det `512×512` | **1.537 ms** | 2.495 ms | 9.389 ms |
-| Det `3×3` (1M iters) | **2.061 ms** | 111.114 ms | 2.103 ms |
-| Inverse `512×512` | **3.530 ms** | 5.335 ms | 34.295 ms |
-| `pow(10)` `256×256` | **0.634 ms** | n/a | 1.375 ms |
-| Transpose in-place `1024²` | **1.970 ms** | n/a | 3.240 ms |
-| Trace `1024²` (10k iters) | **3.115 ms** | 8.582 ms | 8.550 ms |
+| Det `512×512` | **1.716 ms** | 2.393 ms | 9.515 ms |
+| Det `3×3` (1M iters) | **2.064 ms** | 112.034 ms | 2.103 ms |
+| Inverse `512×512` | **3.627 ms** | 5.501 ms | 34.072 ms |
+| `pow(10)` `256×256` | **0.483 ms** | n/a | 1.378 ms |
+| Transpose in-place `1024²` | **1.884 ms** | n/a | 3.192 ms |
+| Trace `1024²` (10k iters) | **3.104 ms** | 8.560 ms | 8.559 ms |
 
 ---
 
@@ -71,32 +71,32 @@ Run with `cargo run --release --example bench` ([examples/bench.rs](examples/ben
 
 | Operation | Latency | Throughput |
 |---|---:|---:|
-| `f32` GEMM `512×512` | 0.796 ms | **337.23 GFLOP/s** |
-| `f32` GEMM `1024×1024` | 5.500 ms | **390.42 GFLOP/s** |
-| `f32` GEMM `2048×2048` | 36.807 ms | **466.75 GFLOP/s** |
-| `f64` GEMM `128×128` | 0.024 ms | **176.60 GFLOP/s** |
-| `f64` GEMM `512×512` | 1.132 ms | **237.04 GFLOP/s** |
-| `f64` GEMM `1024×1024` | 9.815 ms | **218.80 GFLOP/s** |
-| `f64` GEMM `2048×2048` | 77.999 ms | **220.26 GFLOP/s** |
-| `f64` GEMM `A.t() * B` `512×512` (zero-copy) | 1.174 ms | **228.59 GFLOP/s** |
-| `i32` GEMM `512×512` | 0.545 ms | **492.20 GFLOP/s** |
-| `Complex<f64>` GEMM `256×256` | 0.825 ms | **162.70 GFLOP/s** |
-| `SMatrix<f64, 4, 4>` × 1,000,000 | 8.351 ms | **15.33 GFLOP/s** |
-| `f64` Transpose `1024×1024` | 0.234 ms | — |
-| `f64` Dot `1024×1024` (1M elems) | 0.121 ms | **17.34 GFLOP/s** |
-| `f64` Kronecker `(64×64) ⊗ (64×64) → 4096²` | 2.014 ms | **8.33 GFLOP/s** (~67 GB/s) |
-| Recursive Cholesky `512×512` (`f64`) | 0.640 ms | **69.94 GFLOP/s** |
-| Recursive LU `512×512` (`f64`) | 1.523 ms | **58.74 GFLOP/s** |
-| Recursive Compact WY QR `512×512` (`f64`) | 2.660 ms | **67.29 GFLOP/s** |
-| Blocked Symmetric Eigen `256×256` (`f64`) | 2.084 ms | — |
-| Blocked SVD (Golub-Kahan) `256×256` (`f64`) | 4.244 ms | — |
-| `SquareMatrix` `f64` GEMM `512×512` | 1.134 ms | **236.74 GFLOP/s** |
-| `SquareMatrix::pow(10)` `256×256` (`f64`, 4 GEMMs) | 0.628 ms | **213.81 GFLOP/s** |
-| `SquareMatrix::transpose_in_place` `1024×1024` (`f64`) | 1.913 ms | — |
-| `SquareMatrix::is_symmetric` `1024×1024` (`f64`) | 0.533 ms | — |
-| `SquareMatrix::det` `3×3` × 1,000,000 (`f64`, closed-form) | 2.056 ms | — |
-| `SquareMatrix::det` `512×512` (`f64`, LU) | 1.514 ms | **59.10 GFLOP/s** |
-| `SquareMatrix::inverse` `512×512` (`f64`, LU) | 3.405 ms | **78.83 GFLOP/s** |
+| `f32` GEMM `512×512` | 0.348 ms | **770.54 GFLOP/s** |
+| `f32` GEMM `1024×1024` | 1.968 ms | **1090.95 GFLOP/s** |
+| `f32` GEMM `2048×2048` | 15.499 ms | **1108.46 GFLOP/s** |
+| `f64` GEMM `128×128` | 0.015 ms | **286.79 GFLOP/s** |
+| `f64` GEMM `512×512` | 0.671 ms | **399.90 GFLOP/s** |
+| `f64` GEMM `1024×1024` | 6.240 ms | **344.16 GFLOP/s** |
+| `f64` GEMM `2048×2048` | 55.506 ms | **309.51 GFLOP/s** |
+| `f64` GEMM `A.t() * B` `512×512` (zero-copy) | 0.684 ms | **392.28 GFLOP/s** |
+| `i32` GEMM `512×512` | 0.630 ms | **426.00 GFLOP/s** |
+| `Complex<f64>` GEMM `256×256` | 0.830 ms | **161.72 GFLOP/s** |
+| `SMatrix<f64, 4, 4>` × 1,000,000 | 8.527 ms | **15.01 GFLOP/s** |
+| `f64` Transpose `1024×1024` | 0.400 ms | — |
+| `f64` Dot `1024×1024` (1M elems) | 0.142 ms | **14.75 GFLOP/s** |
+| `f64` Kronecker `(64×64) ⊗ (64×64) → 4096²` | 2.132 ms | **7.87 GFLOP/s** (~63 GB/s) |
+| Recursive Cholesky `512×512` (`f64`) | 0.775 ms | **57.76 GFLOP/s** |
+| Recursive LU `512×512` (`f64`) | 1.754 ms | **51.02 GFLOP/s** |
+| Recursive Compact WY QR `512×512` (`f64`) | 2.151 ms | **83.21 GFLOP/s** |
+| Blocked Symmetric Eigen `256×256` (`f64`) | 2.177 ms | — |
+| Blocked SVD (Golub-Kahan) `256×256` (`f64`) | 3.902 ms | — |
+| `SquareMatrix` `f64` GEMM `512×512` | 0.663 ms | **404.70 GFLOP/s** |
+| `SquareMatrix::pow(10)` `256×256` (`f64`, 4 GEMMs) | 0.496 ms | **270.83 GFLOP/s** |
+| `SquareMatrix::transpose_in_place` `1024×1024` (`f64`) | 1.990 ms | — |
+| `SquareMatrix::is_symmetric` `1024×1024` (`f64`) | 0.554 ms | — |
+| `SquareMatrix::det` `3×3` × 1,000,000 (`f64`, closed-form) | 2.065 ms | — |
+| `SquareMatrix::det` `512×512` (`f64`, LU) | 1.700 ms | **52.64 GFLOP/s** |
+| `SquareMatrix::inverse` `512×512` (`f64`, LU) | 3.383 ms | **79.36 GFLOP/s** |
 
 ---
 

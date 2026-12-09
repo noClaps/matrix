@@ -88,6 +88,32 @@ pub trait Ring:
     /// GEMM L3 cache block width (`NC`, multiple of `GEMM_NR`).
     const GEMM_NC: usize = 128;
 
+    /// Whether this type supports reading row-major `B` directly without packing
+    /// (e.g., Apple Silicon AMX `NR = 32` strided-B kernels).
+    const GEMM_DIRECT_B: bool = false;
+
+    /// Runs `f` inside an optional architecture-specific GEMM kernel context
+    /// (e.g. keeping Apple AMX enabled across an entire tile loop instead of per micro-tile).
+    #[inline]
+    fn with_gemm_kernel_ctx<R, F: FnOnce() -> R>(f: F) -> R {
+        f()
+    }
+
+    /// Micro-kernel variant reading directly from row-contiguous `B` with row stride `b_row_stride`.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_microkernel_tile_strided_b(
+        _kc: usize,
+        _alpha: Self,
+        _a_packed: &[Self],
+        _b_slice: &[Self],
+        _b_row_stride: usize,
+        _beta: Self,
+        _c: MicroTileMut<'_, Self>,
+    ) {
+        unreachable!("gemm_microkernel_tile_strided_b called when GEMM_DIRECT_B is false");
+    }
+
     /// Provides reusable per-thread scratch buffers `(a_pack, b_pack)` of at least
     /// `(a_len, b_len)` elements for GEMM packing. Primitive types override this with
     /// zero-allocation `thread_local!` buffers.
