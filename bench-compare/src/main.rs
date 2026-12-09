@@ -86,9 +86,10 @@ fn bench_gemm_f32() {
         // ndarray
         let na = Array2::from_shape_vec((n, n), a_data.clone()).unwrap();
         let nb = Array2::from_shape_vec((n, n), b_data.clone()).unwrap();
+        let mut nc = Array2::<f32>::zeros((n, n));
         let t_nd = bench_best(iters, || {
-            let nc = na.dot(&nb);
-            black_box(nc);
+            ndarray::linalg::general_mat_mul(1.0f32, &na, &nb, 0.0f32, &mut nc);
+            black_box(&nc);
         });
 
         // nalgebra
@@ -161,9 +162,10 @@ fn bench_gemm_f64() {
 
         let na = Array2::from_shape_vec((n, n), a_data.clone()).unwrap();
         let nb = Array2::from_shape_vec((n, n), b_data.clone()).unwrap();
+        let mut nc = Array2::<f64>::zeros((n, n));
         let t_nd = bench_best(iters, || {
-            let nc = na.dot(&nb);
-            black_box(nc);
+            ndarray::linalg::general_mat_mul(1.0f64, &na, &nb, 0.0f64, &mut nc);
+            black_box(&nc);
         });
 
         let nla = DMatrix::from_row_slice(n, n, &a_data);

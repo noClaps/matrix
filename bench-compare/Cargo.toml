@@ -9,7 +9,7 @@ matrix = { path = ".." }
 faer = "0.24"
 nalgebra = "0.34"
 ndarray = { version = "0.17", features = ["matrixmultiply-threading"] }
-glam = "0.30"
+glam = { version = "0.30", features = ["fast-math"] }
 
 [profile.release]
 opt-level = 3
