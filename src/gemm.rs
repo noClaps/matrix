@@ -285,7 +285,8 @@ pub(crate) fn syrk_lower_sub<T: Ring>(
                                     let b_off = bp_idx * kc * nr;
                                     let b_panel = &b_pack_ro[b_off..b_off + kc * nr];
                                     c_row.gemm_microkernel_at(
-                                        0, jr, kc, alpha, a_panel, b_panel, beta_eff, mr_eff, nr_eff,
+                                        0, jr, kc, alpha, a_panel, b_panel, beta_eff, mr_eff,
+                                        nr_eff,
                                     );
                                 }
                             });
@@ -1178,7 +1179,11 @@ fn gemm_blis_parallel_shared_b<T: Ring>(
             let row_panels = rows.div_ceil(mr);
 
             // Max A-panels that keep `a_pack` L1d-hot (128 KiB P-core L1d on Apple Silicon).
-            let l1_budget = if T::GEMM_DIRECT_B { 128 * 1024 } else { 48 * 1024 };
+            let l1_budget = if T::GEMM_DIRECT_B {
+                128 * 1024
+            } else {
+                48 * 1024
+            };
             let max_p_l1 = (l1_budget / (kc_alloc.max(1) * mr * elem_bytes)).clamp(1, 4);
             let (big_p, big_tasks, tail_panels, tail_col_splits) =
                 if row_panels >= active_threads * 6 && max_p_l1 >= 2 {

@@ -1858,7 +1858,8 @@ impl Ring for f32 {
                 guard.resize(blocks, Block([0.0; 32]));
             }
             // SAFETY: `Block` has size 128 and no padding (`[f32; 32]`), and `blocks * 32 >= a_len`.
-            let slice = unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f32>(), a_len) };
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f32>(), a_len) };
             f(slice)
         })
     }
@@ -1879,7 +1880,8 @@ impl Ring for f32 {
                 guard.resize(blocks, Block([0.0; 32]));
             }
             // SAFETY: `Block` has size 128 and no padding (`[f32; 32]`), and `blocks * 32 >= b_len`.
-            let slice = unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f32>(), b_len) };
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f32>(), b_len) };
             f(slice)
         })
     }
@@ -1890,7 +1892,11 @@ impl Ring for f32 {
         crate::amx::pack_32_f32(rows, kc, dst);
     }
 
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(target_os = "macos")))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(target_os = "macos")
+    ))]
     #[inline]
     fn pack_a_panel(rows: &[&[Self]], kc: usize, dst: &mut [Self]) {
         neon::pack_a_8_f32(rows, kc, dst);
@@ -1902,7 +1908,11 @@ impl Ring for f32 {
         crate::amx::pack_32_f32(cols, kc, dst);
     }
 
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(target_os = "macos")))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(target_os = "macos")
+    ))]
     #[inline]
     fn pack_b_panel(cols: &[&[Self]], kc: usize, dst: &mut [Self]) {
         neon::pack_b_12_f32(cols, kc, dst);
@@ -1945,7 +1955,11 @@ impl Ring for f32 {
                 nr_eff,
             );
         }
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(target_os = "macos")))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(target_os = "macos")
+        ))]
         // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
         unsafe {
             let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
@@ -2152,7 +2166,8 @@ impl Ring for f64 {
                 guard.resize(blocks, Block([0.0; 16]));
             }
             // SAFETY: `Block` has size 128 and no padding (`[f64; 16]`), and `blocks * 16 >= a_len`.
-            let slice = unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f64>(), a_len) };
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f64>(), a_len) };
             f(slice)
         })
     }
@@ -2173,7 +2188,8 @@ impl Ring for f64 {
                 guard.resize(blocks, Block([0.0; 16]));
             }
             // SAFETY: `Block` has size 128 and no padding (`[f64; 16]`), and `blocks * 16 >= b_len`.
-            let slice = unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f64>(), b_len) };
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut(guard.as_mut_ptr().cast::<f64>(), b_len) };
             f(slice)
         })
     }
@@ -2216,7 +2232,11 @@ impl Ring for f64 {
                 nr_eff,
             );
         }
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(target_os = "macos")))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(target_os = "macos")
+        ))]
         // SAFETY: `MicroTileMut` guarantees exclusive in-bounds access to `0..rows × 0..cols`.
         unsafe {
             let (rs, cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
