@@ -137,7 +137,11 @@ pub(crate) fn gemm_sub<T: Ring>(
     // ~300+ GF/s f64, so 128×128 runs fastest single-threaded and 256×256+ runs on 4-8 cores.
     // Non-AMX types (i32, Complex<f64>, other architectures) keep the 64³ threshold.
     let par_thresh: u128 = if T::GEMM_DIRECT_B {
-        200 * 200 * 200
+        if std::mem::size_of::<T>() == 4 {
+            260 * 260 * 260
+        } else {
+            200 * 200 * 200
+        }
     } else {
         64 * 64 * 64
     };
@@ -1143,10 +1147,9 @@ fn gemm_blis_parallel_shared_b<T: Ring>(
         && cols.is_multiple_of(nr)
         && !(elem_bytes == 4 && b.row_stride() * elem_bytes >= 8192);
     let ops = (rows as u128) * (cols as u128) * (inner as u128);
-    // On heterogeneous Apple Silicon AMX, cap small f32 GEMMs (<= 256^3, 4-8 row panels)
-    // to 4 threads so E-cores don't stall tiny barriers; f64 uses all cores (P+E AMX clusters)
-    // with 2x column splitting on 128x128 to saturate both clusters.
-    let active_threads = if T::GEMM_DIRECT_B && elem_bytes == 4 && ops <= 256 * 256 * 256 {
+    // On heterogeneous Apple Silicon AMX, cap f32 GEMMs <= 512^3 to 4 P-cores so E-cores
+    // don't stall 0.18ms barriers; larger GEMMs and f64 saturate both P+E AMX clusters.
+    let active_threads = if T::GEMM_DIRECT_B && elem_bytes == 4 && ops <= 512 * 512 * 512 {
         n_threads.min(4)
     } else {
         n_threads
@@ -1206,11 +1209,10 @@ fn gemm_blis_parallel_shared_b<T: Ring>(
                         1
                     };
                     (bp, bt, tp, tcs)
-                } else if active_threads > 4 && row_panels >= active_threads * 2 && b_panels >= 8 {
+                } else if active_threads > 4 && row_panels >= active_threads * 3 && b_panels >= 8 {
                     // Guided tail splitting even when `big_p == 1`: prevents E-core tail stalls
-                    // on 512×512 and 1024×1024 f32 (16–32 row panels) without re-packing A for
-                    // the bulk 75%.
-                    let reserve = (row_panels / 4).max(active_threads / 2).min(row_panels);
+                    // on 1024×1024 f32 (32 row panels) without re-packing A for the bulk 75%.
+                    let reserve = (row_panels / 4).max(active_threads).min(row_panels);
                     let bt = row_panels - reserve;
                     let tcs = if b_panels >= 16 { 4 } else { 2 };
                     (1, bt, reserve, tcs)

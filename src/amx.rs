@@ -257,7 +257,7 @@ pub(crate) fn pack_32_f32(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
     for r in rows {
         assert!(r.len() >= kc);
     }
-    let full_blks = if kc <= 128 { kc / 32 } else { 0 };
+    let full_blks = if kc <= 256 { kc / 32 } else { 0 };
     if full_blks > 0 {
         // SAFETY: `src/amx.rs` is compiled only on `aarch64-apple-darwin`; lengths verified above.
         let _amx = unsafe { AmxGuard::enter() };

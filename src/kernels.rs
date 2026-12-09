@@ -1712,9 +1712,14 @@ impl Ring for f32 {
     )))]
     const GEMM_NR: usize = 12;
 
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    const GEMM_MC: usize = 64;
     #[cfg(target_arch = "x86_64")]
     const GEMM_MC: usize = 96;
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_os = "macos")
+    )))]
     const GEMM_MC: usize = 128;
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -1951,9 +1956,14 @@ impl Ring for f64 {
     )))]
     const GEMM_NR: usize = 6;
 
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    const GEMM_MC: usize = 64;
     #[cfg(target_arch = "x86_64")]
     const GEMM_MC: usize = 96;
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_os = "macos")
+    )))]
     const GEMM_MC: usize = 128;
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

@@ -735,23 +735,41 @@ impl<T: PivotNorm> SquareMatrix<T> {
         Lu::decompose(&self.inner).expect("SquareMatrix is always square")
     }
 
+    #[cold]
+    #[inline(never)]
+    fn det_lu(&self) -> T {
+        self.lu().det()
+    }
+
     /// Computes the determinant (closed-form for `n <= 3`, LU decomposition otherwise).
     ///
     /// Unlike [`Matrix::det`], this method is infallible because `SquareMatrix` enforces
     /// `rows == cols`.
+    #[inline]
     #[must_use]
     pub fn det(&self) -> T {
-        let n = self.dim();
         let d = self.as_slice();
-        match n {
+        match self.dim() {
             0 => T::one(),
             1 => d[0],
-            2 => d[0] * d[3] - d[1] * d[2],
-            3 => {
-                d[0] * (d[4] * d[8] - d[5] * d[7]) - d[1] * (d[3] * d[8] - d[5] * d[6])
-                    + d[2] * (d[3] * d[7] - d[4] * d[6])
+            2 => {
+                if let [a0, a1, a2, a3, ..] = *d {
+                    a0.mul_add(a3, -(a1 * a2))
+                } else {
+                    T::zero()
+                }
             }
-            _ => self.lu().det(),
+            3 => {
+                if let [a0, a1, a2, a3, a4, a5, a6, a7, a8, ..] = *d {
+                    let c0 = a4.mul_add(a8, -(a5 * a7));
+                    let c1 = a3.mul_add(a8, -(a5 * a6));
+                    let c2 = a3.mul_add(a7, -(a4 * a6));
+                    a2.mul_add(c2, a0.mul_add(c0, -(a1 * c1)))
+                } else {
+                    T::zero()
+                }
+            }
+            _ => self.det_lu(),
         }
     }
 
