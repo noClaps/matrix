@@ -14,7 +14,8 @@
 )]
 
 use std::arch::aarch64::{
-    vld1q_f32, vreinterpretq_f32_f64, vreinterpretq_f64_f32, vst1q_f32, vtrn1q_f32, vtrn2q_f32,
+    float32x4_t, vdupq_n_u64, vgetq_lane_u64, vreinterpretq_f32_f64, vreinterpretq_f32_u64,
+    vreinterpretq_f64_f32, vreinterpretq_u64_f32, vsetq_lane_u64, vtrn1q_f32, vtrn2q_f32,
     vzip1q_f64, vzip2q_f64,
 };
 use std::arch::asm;
@@ -137,119 +138,136 @@ const fn fma_op(y_off_bytes: u64, x_off_bytes: u64, z_row: u64, z_skip: bool) ->
     y_off_bytes | (x_off_bytes << 10) | (z_row << 20) | if z_skip { 1u64 << 27 } else { 0 }
 }
 
-/// 4×4 `f32` NEON transpose helper: loads 4 elements from `r0..r3` at offset `p`
-/// and writes them as 4 columns at `dst[0..4]`, `dst[stride..stride+4]`, etc.
-#[inline(always)]
-unsafe fn transpose_4x4_f32_to_strided(
-    r0: *const f32,
-    r1: *const f32,
-    r2: *const f32,
-    r3: *const f32,
-    dst: *mut f32,
-    dst_stride: usize,
-) {
-    unsafe {
-        let v0 = vld1q_f32(r0);
-        let v1 = vld1q_f32(r1);
-        let v2 = vld1q_f32(r2);
-        let v3 = vld1q_f32(r3);
-
-        let t0 = vtrn1q_f32(v0, v1);
-        let t1 = vtrn2q_f32(v0, v1);
-        let t2 = vtrn1q_f32(v2, v3);
-        let t3 = vtrn2q_f32(v2, v3);
-
-        let c0 = vreinterpretq_f32_f64(vzip1q_f64(
-            vreinterpretq_f64_f32(t0),
-            vreinterpretq_f64_f32(t2),
-        ));
-        let c1 = vreinterpretq_f32_f64(vzip1q_f64(
-            vreinterpretq_f64_f32(t1),
-            vreinterpretq_f64_f32(t3),
-        ));
-        let c2 = vreinterpretq_f32_f64(vzip2q_f64(
-            vreinterpretq_f64_f32(t0),
-            vreinterpretq_f64_f32(t2),
-        ));
-        let c3 = vreinterpretq_f32_f64(vzip2q_f64(
-            vreinterpretq_f64_f32(t1),
-            vreinterpretq_f64_f32(t3),
-        ));
-
-        vst1q_f32(dst, c0);
-        vst1q_f32(dst.add(dst_stride), c1);
-        vst1q_f32(dst.add(2 * dst_stride), c2);
-        vst1q_f32(dst.add(3 * dst_stride), c3);
-    }
+#[target_feature(enable = "neon")]
+#[inline]
+fn load4_f32(a: [f32; 4]) -> float32x4_t {
+    let lo = u64::from(a[0].to_bits()) | (u64::from(a[1].to_bits()) << 32);
+    let hi = u64::from(a[2].to_bits()) | (u64::from(a[3].to_bits()) << 32);
+    vreinterpretq_f32_u64(vsetq_lane_u64::<1>(hi, vdupq_n_u64(lo)))
 }
 
-/// Packs 32 rows × `kc` columns of `f32` into `kc` contiguous columns of height 32.
-/// L1-blocks `p` in chunks of 32 columns (4 KiB of destination cache lines) and processes 4 rows
-/// at a time so both source streams (4 rows) and destination cache lines (32 lines) stay L1d-hot.
+#[target_feature(enable = "neon")]
 #[inline]
-pub(crate) fn pack_32_f32(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
+#[allow(clippy::cast_possible_truncation)]
+fn store4_f32(v: float32x4_t) -> [f32; 4] {
+    let u = vreinterpretq_u64_f32(v);
+    let lo = vgetq_lane_u64::<0>(u);
+    let hi = vgetq_lane_u64::<1>(u);
+    [
+        f32::from_bits(lo as u32),
+        f32::from_bits((lo >> 32) as u32),
+        f32::from_bits(hi as u32),
+        f32::from_bits((hi >> 32) as u32),
+    ]
+}
+
+/// Pointer-free 4×4 `f32` NEON transpose helper using safe value intrinsics.
+#[target_feature(enable = "neon")]
+#[inline]
+fn transpose_4x4_f32(a0: [f32; 4], a1: [f32; 4], a2: [f32; 4], a3: [f32; 4]) -> [[f32; 4]; 4] {
+    let v0 = load4_f32(a0);
+    let v1 = load4_f32(a1);
+    let v2 = load4_f32(a2);
+    let v3 = load4_f32(a3);
+
+    let t0 = vtrn1q_f32(v0, v1);
+    let t1 = vtrn2q_f32(v0, v1);
+    let t2 = vtrn1q_f32(v2, v3);
+    let t3 = vtrn2q_f32(v2, v3);
+
+    let c0 = vreinterpretq_f32_f64(vzip1q_f64(
+        vreinterpretq_f64_f32(t0),
+        vreinterpretq_f64_f32(t2),
+    ));
+    let c1 = vreinterpretq_f32_f64(vzip1q_f64(
+        vreinterpretq_f64_f32(t1),
+        vreinterpretq_f64_f32(t3),
+    ));
+    let c2 = vreinterpretq_f32_f64(vzip2q_f64(
+        vreinterpretq_f64_f32(t0),
+        vreinterpretq_f64_f32(t2),
+    ));
+    let c3 = vreinterpretq_f32_f64(vzip2q_f64(
+        vreinterpretq_f64_f32(t1),
+        vreinterpretq_f64_f32(t3),
+    ));
+
+    [
+        store4_f32(c0),
+        store4_f32(c1),
+        store4_f32(c2),
+        store4_f32(c3),
+    ]
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn pack_32_f32_neon(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
     assert!(rows.len() == 32 && dst.len() >= kc * 32);
     for r in rows {
         assert!(r.len() >= kc);
     }
-    let dst_ptr = dst.as_mut_ptr();
+    let dst_cols = dst[..kc * 32].as_chunks_mut::<32>().0;
     let mut p_blk = 0;
     while p_blk + 32 <= kc {
+        let dst_blk = dst_cols[p_blk..p_blk + 32].as_chunks_mut::<4>().0;
         for g in 0..8 {
             let r = g * 4;
-            let r0 = rows[r].as_ptr();
-            let r1 = rows[r + 1].as_ptr();
-            let r2 = rows[r + 2].as_ptr();
-            let r3 = rows[r + 3].as_ptr();
-            let mut p = p_blk;
-            while p < p_blk + 32 {
-                // SAFETY: All 4 row slices have length >= kc >= p + 4, and dst has >= kc * 32 elements.
-                unsafe {
-                    transpose_4x4_f32_to_strided(
-                        r0.add(p),
-                        r1.add(p),
-                        r2.add(p),
-                        r3.add(p),
-                        dst_ptr.add(p * 32 + r),
-                        32,
-                    );
-                }
-                p += 4;
+            let r0 = rows[r][p_blk..p_blk + 32].as_chunks::<4>().0;
+            let r1 = rows[r + 1][p_blk..p_blk + 32].as_chunks::<4>().0;
+            let r2 = rows[r + 2][p_blk..p_blk + 32].as_chunks::<4>().0;
+            let r3 = rows[r + 3][p_blk..p_blk + 32].as_chunks::<4>().0;
+            for (d, (((&a0, &a1), &a2), &a3)) in
+                dst_blk.iter_mut().zip(r0.iter().zip(r1).zip(r2).zip(r3))
+            {
+                let [c0, c1, c2, c3] = transpose_4x4_f32(a0, a1, a2, a3);
+                d[0][r..r + 4].copy_from_slice(&c0);
+                d[1][r..r + 4].copy_from_slice(&c1);
+                d[2][r..r + 4].copy_from_slice(&c2);
+                d[3][r..r + 4].copy_from_slice(&c3);
             }
         }
         p_blk += 32;
     }
     if p_blk < kc {
+        let (dst_quads, dst_rem) = dst_cols[p_blk..kc].as_chunks_mut::<4>();
         for g in 0..8 {
             let r = g * 4;
-            let r0 = rows[r].as_ptr();
-            let r1 = rows[r + 1].as_ptr();
-            let r2 = rows[r + 2].as_ptr();
-            let r3 = rows[r + 3].as_ptr();
-            let mut p = p_blk;
-            while p + 4 <= kc {
-                // SAFETY: All 4 row slices have length >= kc >= p + 4, and dst has >= kc * 32 elements.
-                unsafe {
-                    transpose_4x4_f32_to_strided(
-                        r0.add(p),
-                        r1.add(p),
-                        r2.add(p),
-                        r3.add(p),
-                        dst_ptr.add(p * 32 + r),
-                        32,
-                    );
-                }
-                p += 4;
+            let (r0_q, r0_rem) = rows[r][p_blk..kc].as_chunks::<4>();
+            let (r1_q, r1_rem) = rows[r + 1][p_blk..kc].as_chunks::<4>();
+            let (r2_q, r2_rem) = rows[r + 2][p_blk..kc].as_chunks::<4>();
+            let (r3_q, r3_rem) = rows[r + 3][p_blk..kc].as_chunks::<4>();
+            for (d, (((&a0, &a1), &a2), &a3)) in dst_quads
+                .iter_mut()
+                .zip(r0_q.iter().zip(r1_q).zip(r2_q).zip(r3_q))
+            {
+                let [c0, c1, c2, c3] = transpose_4x4_f32(a0, a1, a2, a3);
+                d[0][r..r + 4].copy_from_slice(&c0);
+                d[1][r..r + 4].copy_from_slice(&c1);
+                d[2][r..r + 4].copy_from_slice(&c2);
+                d[3][r..r + 4].copy_from_slice(&c3);
             }
-            while p < kc {
-                dst[p * 32 + r] = rows[r][p];
-                dst[p * 32 + r + 1] = rows[r + 1][p];
-                dst[p * 32 + r + 2] = rows[r + 2][p];
-                dst[p * 32 + r + 3] = rows[r + 3][p];
-                p += 1;
+            for (d, (((&a0, &a1), &a2), &a3)) in dst_rem
+                .iter_mut()
+                .zip(r0_rem.iter().zip(r1_rem).zip(r2_rem).zip(r3_rem))
+            {
+                d[r] = a0;
+                d[r + 1] = a1;
+                d[r + 2] = a2;
+                d[r + 3] = a3;
             }
         }
     }
+}
+
+/// Packs 32 rows × `kc` columns of `f32` into `kc` contiguous columns of height 32
+/// using pointer-free safe NEON value intrinsics.
+/// L1-blocks `p` in chunks of 32 columns (4 KiB of destination cache lines) and processes 4 rows
+/// at a time so both source streams (4 rows) and destination cache lines (32 lines) stay L1d-hot.
+#[inline]
+pub(crate) fn pack_32_f32(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
+    // SAFETY: `src/amx.rs` is compiled only on `aarch64-apple-darwin` where NEON is mandatory.
+    unsafe { pack_32_f32_neon(rows, kc, dst) }
 }
 
 /// Packs `N` rows (multiple of 2) × `kc` columns of `f64` into `kc` contiguous columns of height `N`

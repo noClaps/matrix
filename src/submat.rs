@@ -890,6 +890,18 @@ impl<'a, T> MicroTileMut<'a, T> {
         unsafe { &mut *self.ptr.as_ptr().add(r * self.rs + c * self.cs) }
     }
 
+    /// Returns row `r` as a mutable contiguous slice of length `cols` (requires `col_stride == 1`).
+    #[inline]
+    pub(crate) fn row_mut(&mut self, r: usize) -> &mut [T] {
+        assert!(r < self.rows && self.cs == 1);
+        if self.cols == 0 {
+            return &mut [];
+        }
+        // SAFETY: `cs == 1` and `r < self.rows`, so `cols` contiguous elements starting at
+        // `ptr + r * rs` lie within bounds, and `&mut self` guarantees exclusive access.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(r * self.rs), self.cols) }
+    }
+
     /// Returns the raw base pointer for architecture-specific SIMD micro-kernels.
     #[inline]
     pub(crate) const fn as_mut_ptr(&mut self) -> *mut T {

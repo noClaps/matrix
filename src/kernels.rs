@@ -1,11 +1,12 @@
 //! Architecture-specialized SIMD micro-kernels and fused multi-row primitives for primitive types.
 //!
 //! Only kernels empirically verified to outperform safe Rust use `unsafe` SIMD intrinsics
-//! (GEMM micro-kernels for `f32`, `f64`, `i32`, `Complex<f64>`, and 32-bit 4×4 NEON packing).
-//! Elementwise ops (`add`, `sub`, `mul`, `scale`, `axpy`, `axpy4`), `dot`, `dot4`, `symv_lower_row`,
-//! `matmul_4x4_flat`, `apply_givens_8_batch`, and all `f64` packing / strip unpacking use
-//! 100% portable safe Rust; `symv_lower_4rows_f64` uses pointer-free safe
-//! `#[target_feature(enable = "neon")]` value intrinsics over slice chunks.
+//! (`x86_64` AVX2 micro-kernels and `i32` NEON GEMM/pack kernels). Elementwise ops (`add`, `sub`,
+//! `mul`, `scale`, `axpy`, `axpy4`), `dot`, `dot4`, `symv_lower_row`, `matmul_4x4_flat`,
+//! `apply_givens_8_batch`, and all `f64` packing / strip unpacking use 100% portable safe Rust;
+//! `AArch64` NEON `f32`/`f64`/`Complex<f64>` micro-kernels, `f32` 4×4 packing, and
+//! `symv_lower_4rows_f64` use pointer-free safe `#[target_feature(enable = "neon")]` value
+//! intrinsics over slice chunks with zero `unsafe` blocks inside their bodies.
 
 use crate::complex::Complex;
 use crate::traits::{MicroTileMut, Ring, assert_packed_len};
@@ -160,126 +161,162 @@ fn micro_i32_scalar_8x8(
 #[allow(clippy::inline_always)]
 mod neon {
     use std::arch::aarch64::{
-        float64x2_t, float64x2x2_t, vaddq_f32, vaddq_f64, vaddq_s32, vaddvq_f64, vcombine_f32,
-        vcombine_s32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vfmaq_f32, vfmaq_f64, vfmaq_laneq_f32,
-        vfmaq_laneq_f64, vfmsq_f64, vfmsq_laneq_f64, vget_high_f32, vget_high_s32, vget_low_f32,
-        vget_low_s32, vgetq_lane_f64, vld1q_f32, vld1q_f64, vld1q_s32, vld2q_f64, vmlaq_laneq_s32,
-        vmlaq_s32, vmulq_f32, vmulq_f64, vmulq_s32, vsetq_lane_f64, vst1q_f32, vst1q_f64,
-        vst1q_s32, vst2q_f64, vtrn1q_f32, vtrn1q_s32, vtrn2q_f32, vtrn2q_s32,
+        float32x4_t, float64x2_t, vaddq_f32, vaddq_f64, vaddq_s32, vaddvq_f64, vcombine_f32,
+        vcombine_s32, vdup_n_f32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vfmaq_f32, vfmaq_f64,
+        vfmaq_laneq_f32, vfmaq_laneq_f64, vfmsq_f64, vfmsq_laneq_f64, vget_high_f32, vget_high_s32,
+        vget_low_f32, vget_low_s32, vgetq_lane_f32, vgetq_lane_f64, vld1q_s32, vmlaq_laneq_s32,
+        vmlaq_s32, vmulq_f32, vmulq_f64, vmulq_s32, vset_lane_f32, vsetq_lane_f64, vst1q_s32,
+        vtrn1q_f32, vtrn1q_s32, vtrn2q_f32, vtrn2q_s32, vuzp1q_f64, vuzp2q_f64,
     };
 
     use crate::complex::Complex;
     use crate::traits::{MicroTileMut, assert_packed_len};
 
-    /// NEON 4×4 f32 matrix transpose storing into `dst` with row stride `dst_stride`.
-    #[inline(always)]
-    unsafe fn transpose_4x4_f32(
-        r0: *const f32,
-        r1: *const f32,
-        r2: *const f32,
-        r3: *const f32,
-        dst: *mut f32,
-        dst_stride: usize,
-    ) {
-        unsafe {
-            let v0 = vld1q_f32(r0);
-            let v1 = vld1q_f32(r1);
-            let v2 = vld1q_f32(r2);
-            let v3 = vld1q_f32(r3);
-
-            let t0 = vtrn1q_f32(v0, v1);
-            let t1 = vtrn2q_f32(v0, v1);
-            let t2 = vtrn1q_f32(v2, v3);
-            let t3 = vtrn2q_f32(v2, v3);
-
-            let c0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
-            let c1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
-            let c2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
-            let c3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
-
-            vst1q_f32(dst, c0);
-            vst1q_f32(dst.add(dst_stride), c1);
-            vst1q_f32(dst.add(2 * dst_stride), c2);
-            vst1q_f32(dst.add(3 * dst_stride), c3);
-        }
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn load2_f64(a: [f64; 2]) -> float64x2_t {
+        vsetq_lane_f64::<1>(a[1], vdupq_n_f64(a[0]))
     }
 
+    #[target_feature(enable = "neon")]
     #[inline]
-    pub fn pack_a_8_f32(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
+    fn store2_f64(v: float64x2_t) -> [f64; 2] {
+        [vgetq_lane_f64::<0>(v), vgetq_lane_f64::<1>(v)]
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn load4_f32(a: [f32; 4]) -> float32x4_t {
+        let lo = vset_lane_f32::<1>(a[1], vdup_n_f32(a[0]));
+        let hi = vset_lane_f32::<1>(a[3], vdup_n_f32(a[2]));
+        vcombine_f32(lo, hi)
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn store4_f32(v: float32x4_t) -> [f32; 4] {
+        [
+            vgetq_lane_f32::<0>(v),
+            vgetq_lane_f32::<1>(v),
+            vgetq_lane_f32::<2>(v),
+            vgetq_lane_f32::<3>(v),
+        ]
+    }
+
+    /// Pointer-free NEON 4×4 `f32` matrix transpose using safe value intrinsics.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn transpose_4x4_f32(a0: [f32; 4], a1: [f32; 4], a2: [f32; 4], a3: [f32; 4]) -> [[f32; 4]; 4] {
+        let v0 = load4_f32(a0);
+        let v1 = load4_f32(a1);
+        let v2 = load4_f32(a2);
+        let v3 = load4_f32(a3);
+
+        let t0 = vtrn1q_f32(v0, v1);
+        let t1 = vtrn2q_f32(v0, v1);
+        let t2 = vtrn1q_f32(v2, v3);
+        let t3 = vtrn2q_f32(v2, v3);
+
+        let c0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+        let c1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+        let c2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+        let c3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+
+        [
+            store4_f32(c0),
+            store4_f32(c1),
+            store4_f32(c2),
+            store4_f32(c3),
+        ]
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn pack_a_8_f32_neon(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
         assert_eq!(rows.len(), 8);
         for row in rows {
             assert!(row.len() >= kc);
         }
         assert_packed_len(dst.len(), kc, 8);
-        let vec_kc = kc & !3;
-        // SAFETY: Upfront assertions verify every row has `>= kc` elements and `dst` has
-        // `>= kc * 8` elements.
-        unsafe {
-            let r0 = rows[0].as_ptr();
-            let r1 = rows[1].as_ptr();
-            let r2 = rows[2].as_ptr();
-            let r3 = rows[3].as_ptr();
-            let r4 = rows[4].as_ptr();
-            let r5 = rows[5].as_ptr();
-            let r6 = rows[6].as_ptr();
-            let r7 = rows[7].as_ptr();
+        let (dst_quads, dst_rem) = dst[..kc * 8].as_chunks_mut::<8>().0.as_chunks_mut::<4>();
+        let (r0_q, r0_rem) = rows[0][..kc].as_chunks::<4>();
+        let (r1_q, r1_rem) = rows[1][..kc].as_chunks::<4>();
+        let (r2_q, r2_rem) = rows[2][..kc].as_chunks::<4>();
+        let (r3_q, r3_rem) = rows[3][..kc].as_chunks::<4>();
+        let (r4_q, r4_rem) = rows[4][..kc].as_chunks::<4>();
+        let (r5_q, r5_rem) = rows[5][..kc].as_chunks::<4>();
+        let (r6_q, r6_rem) = rows[6][..kc].as_chunks::<4>();
+        let (r7_q, r7_rem) = rows[7][..kc].as_chunks::<4>();
 
-            let mut p = 0;
-            let mut d = dst.as_mut_ptr();
-            while p < vec_kc {
-                transpose_4x4_f32(r0.add(p), r1.add(p), r2.add(p), r3.add(p), d, 8);
-                transpose_4x4_f32(r4.add(p), r5.add(p), r6.add(p), r7.add(p), d.add(4), 8);
-                d = d.add(32);
-                p += 4;
-            }
+        for (d, ((((&a0, &a1), (&a2, &a3)), ((&a4, &a5), (&a6, &a7))),)) in
+            dst_quads.iter_mut().zip(
+                r0_q.iter()
+                    .zip(r1_q)
+                    .zip(r2_q.iter().zip(r3_q))
+                    .zip(r4_q.iter().zip(r5_q).zip(r6_q.iter().zip(r7_q)))
+                    .map(|x| (x,)),
+            )
+        {
+            let [c0, c1, c2, c3] = transpose_4x4_f32(a0, a1, a2, a3);
+            let [c4, c5, c6, c7] = transpose_4x4_f32(a4, a5, a6, a7);
+            d[0][0..4].copy_from_slice(&c0);
+            d[0][4..8].copy_from_slice(&c4);
+            d[1][0..4].copy_from_slice(&c1);
+            d[1][4..8].copy_from_slice(&c5);
+            d[2][0..4].copy_from_slice(&c2);
+            d[2][4..8].copy_from_slice(&c6);
+            d[3][0..4].copy_from_slice(&c3);
+            d[3][4..8].copy_from_slice(&c7);
         }
-        for p in vec_kc..kc {
-            let d = &mut dst[p * 8..(p + 1) * 8];
-            for (slot, row) in d.iter_mut().zip(rows) {
-                *slot = row[p];
-            }
+        for (i, d) in dst_rem.iter_mut().enumerate() {
+            d[0] = r0_rem[i];
+            d[1] = r1_rem[i];
+            d[2] = r2_rem[i];
+            d[3] = r3_rem[i];
+            d[4] = r4_rem[i];
+            d[5] = r5_rem[i];
+            d[6] = r6_rem[i];
+            d[7] = r7_rem[i];
         }
     }
 
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     #[inline]
-    pub fn pack_b_12_f32(cols: &[&[f32]], kc: usize, dst: &mut [f32]) {
+    pub fn pack_a_8_f32(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
+        // SAFETY: `target_feature = "neon"` is enabled at compile time.
+        unsafe { pack_a_8_f32_neon(rows, kc, dst) }
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn pack_b_12_f32_neon(cols: &[&[f32]], kc: usize, dst: &mut [f32]) {
         assert_eq!(cols.len(), 12);
         for col in cols {
             assert!(col.len() >= kc);
         }
         assert_packed_len(dst.len(), kc, 12);
-        let vec_kc = kc & !3;
-        // SAFETY: Upfront assertions verify every column has `>= kc` elements and `dst` has
-        // `>= kc * 12` elements.
-        unsafe {
-            let c: [*const f32; 12] = std::array::from_fn(|i| cols[i].as_ptr());
-            let mut p = 0;
-            let mut d = dst.as_mut_ptr();
-            while p < vec_kc {
-                transpose_4x4_f32(c[0].add(p), c[1].add(p), c[2].add(p), c[3].add(p), d, 12);
-                transpose_4x4_f32(
-                    c[4].add(p),
-                    c[5].add(p),
-                    c[6].add(p),
-                    c[7].add(p),
-                    d.add(4),
-                    12,
-                );
-                transpose_4x4_f32(
-                    c[8].add(p),
-                    c[9].add(p),
-                    c[10].add(p),
-                    c[11].add(p),
-                    d.add(8),
-                    12,
-                );
-                d = d.add(48);
-                p += 4;
-            }
+        let (dst_quads, dst_rem) = dst[..kc * 12].as_chunks_mut::<12>().0.as_chunks_mut::<4>();
+        let q: [&[[f32; 4]]; 12] = std::array::from_fn(|i| cols[i][..kc].as_chunks::<4>().0);
+        for (k, d) in dst_quads.iter_mut().enumerate() {
+            let [c0, c1, c2, c3] = transpose_4x4_f32(q[0][k], q[1][k], q[2][k], q[3][k]);
+            let [c4, c5, c6, c7] = transpose_4x4_f32(q[4][k], q[5][k], q[6][k], q[7][k]);
+            let [c8, c9, c10, c11] = transpose_4x4_f32(q[8][k], q[9][k], q[10][k], q[11][k]);
+            d[0][0..4].copy_from_slice(&c0);
+            d[0][4..8].copy_from_slice(&c4);
+            d[0][8..12].copy_from_slice(&c8);
+            d[1][0..4].copy_from_slice(&c1);
+            d[1][4..8].copy_from_slice(&c5);
+            d[1][8..12].copy_from_slice(&c9);
+            d[2][0..4].copy_from_slice(&c2);
+            d[2][4..8].copy_from_slice(&c6);
+            d[2][8..12].copy_from_slice(&c10);
+            d[3][0..4].copy_from_slice(&c3);
+            d[3][4..8].copy_from_slice(&c7);
+            d[3][8..12].copy_from_slice(&c11);
         }
-        for p in vec_kc..kc {
-            let d = &mut dst[p * 12..(p + 1) * 12];
+        let vec_kc = kc & !3;
+        for (i, d) in dst_rem.iter_mut().enumerate() {
+            let p = vec_kc + i;
             for (slot, col) in d.iter_mut().zip(cols) {
                 *slot = col[p];
             }
@@ -287,9 +324,17 @@ mod neon {
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[inline]
+    pub fn pack_b_12_f32(cols: &[&[f32]], kc: usize, dst: &mut [f32]) {
+        // SAFETY: `target_feature = "neon"` is enabled at compile time.
+        unsafe { pack_b_12_f32_neon(cols, kc, dst) }
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[target_feature(enable = "neon")]
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
-    pub fn micro_f32_8x12(
+    fn micro_f32_8x12_neon(
         kc: usize,
         alpha: f32,
         a_packed: &[f32],
@@ -297,209 +342,158 @@ mod neon {
         beta: f32,
         mut c: MicroTileMut<'_, f32>,
     ) {
-        let (c_row_stride, c_col_stride, mr_eff, nr_eff) =
-            (c.row_stride(), c.col_stride(), c.rows(), c.cols());
+        let (c_col_stride, mr_eff, nr_eff) = (c.col_stride(), c.rows(), c.cols());
         assert!(mr_eff <= 8 && nr_eff <= 12);
         assert_packed_len(a_packed.len(), kc, 8);
         assert_packed_len(b_packed.len(), kc, 12);
-        let cp = c.as_mut_ptr();
 
-        unsafe {
-            let zero = vdupq_n_f32(0.0);
-            let (mut c00, mut c01, mut c02) = (zero, zero, zero);
-            let (mut c10, mut c11, mut c12) = (zero, zero, zero);
-            let (mut c20, mut c21, mut c22) = (zero, zero, zero);
-            let (mut c30, mut c31, mut c32) = (zero, zero, zero);
-            let (mut c40, mut c41, mut c42) = (zero, zero, zero);
-            let (mut c50, mut c51, mut c52) = (zero, zero, zero);
-            let (mut c60, mut c61, mut c62) = (zero, zero, zero);
-            let (mut c70, mut c71, mut c72) = (zero, zero, zero);
+        let zero = vdupq_n_f32(0.0);
+        let (mut c00, mut c01, mut c02) = (zero, zero, zero);
+        let (mut c10, mut c11, mut c12) = (zero, zero, zero);
+        let (mut c20, mut c21, mut c22) = (zero, zero, zero);
+        let (mut c30, mut c31, mut c32) = (zero, zero, zero);
+        let (mut c40, mut c41, mut c42) = (zero, zero, zero);
+        let (mut c50, mut c51, mut c52) = (zero, zero, zero);
+        let (mut c60, mut c61, mut c62) = (zero, zero, zero);
+        let (mut c70, mut c71, mut c72) = (zero, zero, zero);
 
-            let mut ap = a_packed.as_ptr();
-            let mut bp = b_packed.as_ptr();
+        macro_rules! step_f32 {
+            ($ap:expr, $bp:expr, $ao:expr, $bo:expr) => {
+                let a0 = load4_f32([$ap[$ao], $ap[$ao + 1], $ap[$ao + 2], $ap[$ao + 3]]);
+                let a1 = load4_f32([$ap[$ao + 4], $ap[$ao + 5], $ap[$ao + 6], $ap[$ao + 7]]);
+                let b0 = load4_f32([$bp[$bo], $bp[$bo + 1], $bp[$bo + 2], $bp[$bo + 3]]);
+                let b1 = load4_f32([$bp[$bo + 4], $bp[$bo + 5], $bp[$bo + 6], $bp[$bo + 7]]);
+                let b2 = load4_f32([$bp[$bo + 8], $bp[$bo + 9], $bp[$bo + 10], $bp[$bo + 11]]);
 
-            macro_rules! step_f32 {
-                ($ao:expr, $bo:expr) => {
-                    let a0 = vld1q_f32(ap.add($ao));
-                    let a1 = vld1q_f32(ap.add($ao + 4));
-                    let b0 = vld1q_f32(bp.add($bo));
-                    let b1 = vld1q_f32(bp.add($bo + 4));
-                    let b2 = vld1q_f32(bp.add($bo + 8));
+                c00 = vfmaq_laneq_f32::<0>(c00, b0, a0);
+                c01 = vfmaq_laneq_f32::<0>(c01, b1, a0);
+                c02 = vfmaq_laneq_f32::<0>(c02, b2, a0);
 
-                    c00 = vfmaq_laneq_f32::<0>(c00, b0, a0);
-                    c01 = vfmaq_laneq_f32::<0>(c01, b1, a0);
-                    c02 = vfmaq_laneq_f32::<0>(c02, b2, a0);
+                c10 = vfmaq_laneq_f32::<1>(c10, b0, a0);
+                c11 = vfmaq_laneq_f32::<1>(c11, b1, a0);
+                c12 = vfmaq_laneq_f32::<1>(c12, b2, a0);
 
-                    c10 = vfmaq_laneq_f32::<1>(c10, b0, a0);
-                    c11 = vfmaq_laneq_f32::<1>(c11, b1, a0);
-                    c12 = vfmaq_laneq_f32::<1>(c12, b2, a0);
+                c20 = vfmaq_laneq_f32::<2>(c20, b0, a0);
+                c21 = vfmaq_laneq_f32::<2>(c21, b1, a0);
+                c22 = vfmaq_laneq_f32::<2>(c22, b2, a0);
 
-                    c20 = vfmaq_laneq_f32::<2>(c20, b0, a0);
-                    c21 = vfmaq_laneq_f32::<2>(c21, b1, a0);
-                    c22 = vfmaq_laneq_f32::<2>(c22, b2, a0);
+                c30 = vfmaq_laneq_f32::<3>(c30, b0, a0);
+                c31 = vfmaq_laneq_f32::<3>(c31, b1, a0);
+                c32 = vfmaq_laneq_f32::<3>(c32, b2, a0);
 
-                    c30 = vfmaq_laneq_f32::<3>(c30, b0, a0);
-                    c31 = vfmaq_laneq_f32::<3>(c31, b1, a0);
-                    c32 = vfmaq_laneq_f32::<3>(c32, b2, a0);
+                c40 = vfmaq_laneq_f32::<0>(c40, b0, a1);
+                c41 = vfmaq_laneq_f32::<0>(c41, b1, a1);
+                c42 = vfmaq_laneq_f32::<0>(c42, b2, a1);
 
-                    c40 = vfmaq_laneq_f32::<0>(c40, b0, a1);
-                    c41 = vfmaq_laneq_f32::<0>(c41, b1, a1);
-                    c42 = vfmaq_laneq_f32::<0>(c42, b2, a1);
+                c50 = vfmaq_laneq_f32::<1>(c50, b0, a1);
+                c51 = vfmaq_laneq_f32::<1>(c51, b1, a1);
+                c52 = vfmaq_laneq_f32::<1>(c52, b2, a1);
 
-                    c50 = vfmaq_laneq_f32::<1>(c50, b0, a1);
-                    c51 = vfmaq_laneq_f32::<1>(c51, b1, a1);
-                    c52 = vfmaq_laneq_f32::<1>(c52, b2, a1);
+                c60 = vfmaq_laneq_f32::<2>(c60, b0, a1);
+                c61 = vfmaq_laneq_f32::<2>(c61, b1, a1);
+                c62 = vfmaq_laneq_f32::<2>(c62, b2, a1);
 
-                    c60 = vfmaq_laneq_f32::<2>(c60, b0, a1);
-                    c61 = vfmaq_laneq_f32::<2>(c61, b1, a1);
-                    c62 = vfmaq_laneq_f32::<2>(c62, b2, a1);
+                c70 = vfmaq_laneq_f32::<3>(c70, b0, a1);
+                c71 = vfmaq_laneq_f32::<3>(c71, b1, a1);
+                c72 = vfmaq_laneq_f32::<3>(c72, b2, a1);
+            };
+        }
 
-                    c70 = vfmaq_laneq_f32::<3>(c70, b0, a1);
-                    c71 = vfmaq_laneq_f32::<3>(c71, b1, a1);
-                    c72 = vfmaq_laneq_f32::<3>(c72, b2, a1);
+        let (a4, a_rem) = a_packed[..kc * 8].as_chunks::<32>();
+        let (b4, b_rem) = b_packed[..kc * 12].as_chunks::<48>();
+        for (ap, bp) in a4.iter().zip(b4.iter()) {
+            step_f32!(ap, bp, 0, 0);
+            step_f32!(ap, bp, 8, 12);
+            step_f32!(ap, bp, 16, 24);
+            step_f32!(ap, bp, 24, 36);
+        }
+        for (ap, bp) in a_rem
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(b_rem.as_chunks::<12>().0.iter())
+        {
+            step_f32!(ap, bp, 0, 0);
+        }
+
+        if alpha != 1.0 {
+            let va = vdupq_n_f32(alpha);
+            macro_rules! scale_row_f32 {
+                ($r0:ident, $r1:ident, $r2:ident) => {
+                    $r0 = vmulq_f32($r0, va);
+                    $r1 = vmulq_f32($r1, va);
+                    $r2 = vmulq_f32($r2, va);
                 };
             }
+            scale_row_f32!(c00, c01, c02);
+            scale_row_f32!(c10, c11, c12);
+            scale_row_f32!(c20, c21, c22);
+            scale_row_f32!(c30, c31, c32);
+            scale_row_f32!(c40, c41, c42);
+            scale_row_f32!(c50, c51, c52);
+            scale_row_f32!(c60, c61, c62);
+            scale_row_f32!(c70, c71, c72);
+        }
 
-            let mut k = 0;
-            while k + 4 <= kc {
-                step_f32!(0, 0);
-                step_f32!(8, 12);
-                step_f32!(16, 24);
-                step_f32!(24, 36);
-                ap = ap.add(32);
-                bp = bp.add(48);
-                k += 4;
-            }
-            while k < kc {
-                step_f32!(0, 0);
-                ap = ap.add(8);
-                bp = bp.add(12);
-                k += 1;
-            }
+        let rows = [
+            (c00, c01, c02),
+            (c10, c11, c12),
+            (c20, c21, c22),
+            (c30, c31, c32),
+            (c40, c41, c42),
+            (c50, c51, c52),
+            (c60, c61, c62),
+            (c70, c71, c72),
+        ];
 
-            if alpha != 1.0 {
-                let va = vdupq_n_f32(alpha);
-                macro_rules! scale_row_f32 {
-                    ($r0:ident, $r1:ident, $r2:ident) => {
-                        $r0 = vmulq_f32($r0, va);
-                        $r1 = vmulq_f32($r1, va);
-                        $r2 = vmulq_f32($r2, va);
-                    };
+        if c_col_stride == 1 && mr_eff == 8 && nr_eff == 12 {
+            if beta == 0.0 {
+                for (r, (r0, r1, r2)) in rows.into_iter().enumerate() {
+                    let dst = c.row_mut(r);
+                    dst[0..4].copy_from_slice(&store4_f32(r0));
+                    dst[4..8].copy_from_slice(&store4_f32(r1));
+                    dst[8..12].copy_from_slice(&store4_f32(r2));
                 }
-                scale_row_f32!(c00, c01, c02);
-                scale_row_f32!(c10, c11, c12);
-                scale_row_f32!(c20, c21, c22);
-                scale_row_f32!(c30, c31, c32);
-                scale_row_f32!(c40, c41, c42);
-                scale_row_f32!(c50, c51, c52);
-                scale_row_f32!(c60, c61, c62);
-                scale_row_f32!(c70, c71, c72);
-            }
-
-            if c_col_stride == 1 && mr_eff == 8 && nr_eff == 12 {
-                if beta == 0.0 {
-                    macro_rules! store_z {
-                        ($dst:expr, $r0:expr, $r1:expr, $r2:expr) => {
-                            vst1q_f32($dst, $r0);
-                            vst1q_f32($dst.add(4), $r1);
-                            vst1q_f32($dst.add(8), $r2);
-                        };
-                    }
-                    let mut dst = cp;
-                    store_z!(dst, c00, c01, c02);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c10, c11, c12);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c20, c21, c22);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c30, c31, c32);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c40, c41, c42);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c50, c51, c52);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c60, c61, c62);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c70, c71, c72);
-                } else if beta == 1.0 {
-                    macro_rules! store_add {
-                        ($dst:expr, $r0:expr, $r1:expr, $r2:expr) => {
-                            vst1q_f32($dst, vaddq_f32(vld1q_f32($dst), $r0));
-                            vst1q_f32($dst.add(4), vaddq_f32(vld1q_f32($dst.add(4)), $r1));
-                            vst1q_f32($dst.add(8), vaddq_f32(vld1q_f32($dst.add(8)), $r2));
-                        };
-                    }
-                    let mut dst = cp;
-                    store_add!(dst, c00, c01, c02);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c10, c11, c12);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c20, c21, c22);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c30, c31, c32);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c40, c41, c42);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c50, c51, c52);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c60, c61, c62);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c70, c71, c72);
-                } else {
-                    let vb = vdupq_n_f32(beta);
-                    macro_rules! store_fma {
-                        ($dst:expr, $r0:expr, $r1:expr, $r2:expr) => {
-                            vst1q_f32($dst, vfmaq_f32($r0, vld1q_f32($dst), vb));
-                            vst1q_f32($dst.add(4), vfmaq_f32($r1, vld1q_f32($dst.add(4)), vb));
-                            vst1q_f32($dst.add(8), vfmaq_f32($r2, vld1q_f32($dst.add(8)), vb));
-                        };
-                    }
-                    let mut dst = cp;
-                    store_fma!(dst, c00, c01, c02);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c10, c11, c12);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c20, c21, c22);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c30, c31, c32);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c40, c41, c42);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c50, c51, c52);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c60, c61, c62);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c70, c71, c72);
+            } else if beta == 1.0 {
+                for (r, (r0, r1, r2)) in rows.into_iter().enumerate() {
+                    let dst = c.row_mut(r);
+                    let d0 = load4_f32([dst[0], dst[1], dst[2], dst[3]]);
+                    let d1 = load4_f32([dst[4], dst[5], dst[6], dst[7]]);
+                    let d2 = load4_f32([dst[8], dst[9], dst[10], dst[11]]);
+                    dst[0..4].copy_from_slice(&store4_f32(vaddq_f32(d0, r0)));
+                    dst[4..8].copy_from_slice(&store4_f32(vaddq_f32(d1, r1)));
+                    dst[8..12].copy_from_slice(&store4_f32(vaddq_f32(d2, r2)));
                 }
             } else {
-                let rows = [
-                    (c00, c01, c02),
-                    (c10, c11, c12),
-                    (c20, c21, c22),
-                    (c30, c31, c32),
-                    (c40, c41, c42),
-                    (c50, c51, c52),
-                    (c60, c61, c62),
-                    (c70, c71, c72),
-                ];
-                let mut tmp = [0.0f32; 12];
-                for (r, row) in rows.iter().take(mr_eff).enumerate() {
-                    vst1q_f32(tmp.as_mut_ptr(), row.0);
-                    vst1q_f32(tmp.as_mut_ptr().add(4), row.1);
-                    vst1q_f32(tmp.as_mut_ptr().add(8), row.2);
-                    if beta == 0.0 {
-                        for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                            *c.get_mut(r, col) = val;
-                        }
-                    } else if beta == 1.0 {
-                        for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                            *c.get_mut(r, col) += val;
-                        }
-                    } else {
-                        for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                            let cell = c.get_mut(r, col);
-                            *cell = beta.mul_add(*cell, val);
-                        }
+                let vb = vdupq_n_f32(beta);
+                for (r, (r0, r1, r2)) in rows.into_iter().enumerate() {
+                    let dst = c.row_mut(r);
+                    let d0 = load4_f32([dst[0], dst[1], dst[2], dst[3]]);
+                    let d1 = load4_f32([dst[4], dst[5], dst[6], dst[7]]);
+                    let d2 = load4_f32([dst[8], dst[9], dst[10], dst[11]]);
+                    dst[0..4].copy_from_slice(&store4_f32(vfmaq_f32(r0, d0, vb)));
+                    dst[4..8].copy_from_slice(&store4_f32(vfmaq_f32(r1, d1, vb)));
+                    dst[8..12].copy_from_slice(&store4_f32(vfmaq_f32(r2, d2, vb)));
+                }
+            }
+        } else {
+            let mut tmp = [0.0f32; 12];
+            for (r, (r0, r1, r2)) in rows.into_iter().take(mr_eff).enumerate() {
+                tmp[0..4].copy_from_slice(&store4_f32(r0));
+                tmp[4..8].copy_from_slice(&store4_f32(r1));
+                tmp[8..12].copy_from_slice(&store4_f32(r2));
+                if beta == 0.0 {
+                    for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                        *c.get_mut(r, col) = val;
+                    }
+                } else if beta == 1.0 {
+                    for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                        *c.get_mut(r, col) += val;
+                    }
+                } else {
+                    for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                        let cell = c.get_mut(r, col);
+                        *cell = beta.mul_add(*cell, val);
                     }
                 }
             }
@@ -507,9 +501,24 @@ mod neon {
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[inline]
+    pub fn micro_f32_8x12(
+        kc: usize,
+        alpha: f32,
+        a_packed: &[f32],
+        b_packed: &[f32],
+        beta: f32,
+        c: MicroTileMut<'_, f32>,
+    ) {
+        // SAFETY: `target_feature = "neon"` is enabled at compile time.
+        unsafe { micro_f32_8x12_neon(kc, alpha, a_packed, b_packed, beta, c) }
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[target_feature(enable = "neon")]
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
-    pub fn micro_f64_8x6(
+    fn micro_f64_8x6_neon(
         kc: usize,
         alpha: f64,
         a_packed: &[f64],
@@ -517,217 +526,180 @@ mod neon {
         beta: f64,
         mut c: MicroTileMut<'_, f64>,
     ) {
-        let (c_row_stride, c_col_stride, mr_eff, nr_eff) =
-            (c.row_stride(), c.col_stride(), c.rows(), c.cols());
+        let (c_col_stride, mr_eff, nr_eff) = (c.col_stride(), c.rows(), c.cols());
         assert!(mr_eff <= 8 && nr_eff <= 6);
         assert_packed_len(a_packed.len(), kc, 8);
         assert_packed_len(b_packed.len(), kc, 6);
-        let cp = c.as_mut_ptr();
 
-        unsafe {
-            let zero = vdupq_n_f64(0.0);
-            let (mut c00, mut c01, mut c02) = (zero, zero, zero);
-            let (mut c10, mut c11, mut c12) = (zero, zero, zero);
-            let (mut c20, mut c21, mut c22) = (zero, zero, zero);
-            let (mut c30, mut c31, mut c32) = (zero, zero, zero);
-            let (mut c40, mut c41, mut c42) = (zero, zero, zero);
-            let (mut c50, mut c51, mut c52) = (zero, zero, zero);
-            let (mut c60, mut c61, mut c62) = (zero, zero, zero);
-            let (mut c70, mut c71, mut c72) = (zero, zero, zero);
+        let zero = vdupq_n_f64(0.0);
+        let (mut c00, mut c01, mut c02) = (zero, zero, zero);
+        let (mut c10, mut c11, mut c12) = (zero, zero, zero);
+        let (mut c20, mut c21, mut c22) = (zero, zero, zero);
+        let (mut c30, mut c31, mut c32) = (zero, zero, zero);
+        let (mut c40, mut c41, mut c42) = (zero, zero, zero);
+        let (mut c50, mut c51, mut c52) = (zero, zero, zero);
+        let (mut c60, mut c61, mut c62) = (zero, zero, zero);
+        let (mut c70, mut c71, mut c72) = (zero, zero, zero);
 
-            let mut ap = a_packed.as_ptr();
-            let mut bp = b_packed.as_ptr();
+        macro_rules! step_f64 {
+            ($ap:expr, $bp:expr, $ao:expr, $bo:expr) => {
+                let b0 = load2_f64([$bp[$bo], $bp[$bo + 1]]);
+                let b1 = load2_f64([$bp[$bo + 2], $bp[$bo + 3]]);
+                let b2 = load2_f64([$bp[$bo + 4], $bp[$bo + 5]]);
 
-            macro_rules! step_f64 {
-                ($ao:expr, $bo:expr) => {
-                    let b0 = vld1q_f64(bp.add($bo));
-                    let b1 = vld1q_f64(bp.add($bo + 2));
-                    let b2 = vld1q_f64(bp.add($bo + 4));
+                let a0 = load2_f64([$ap[$ao], $ap[$ao + 1]]);
+                let a1 = load2_f64([$ap[$ao + 2], $ap[$ao + 3]]);
 
-                    let a0 = vld1q_f64(ap.add($ao));
-                    let a1 = vld1q_f64(ap.add($ao + 2));
+                c00 = vfmaq_laneq_f64::<0>(c00, b0, a0);
+                c01 = vfmaq_laneq_f64::<0>(c01, b1, a0);
+                c02 = vfmaq_laneq_f64::<0>(c02, b2, a0);
 
-                    c00 = vfmaq_laneq_f64::<0>(c00, b0, a0);
-                    c01 = vfmaq_laneq_f64::<0>(c01, b1, a0);
-                    c02 = vfmaq_laneq_f64::<0>(c02, b2, a0);
+                c10 = vfmaq_laneq_f64::<1>(c10, b0, a0);
+                c11 = vfmaq_laneq_f64::<1>(c11, b1, a0);
+                c12 = vfmaq_laneq_f64::<1>(c12, b2, a0);
 
-                    c10 = vfmaq_laneq_f64::<1>(c10, b0, a0);
-                    c11 = vfmaq_laneq_f64::<1>(c11, b1, a0);
-                    c12 = vfmaq_laneq_f64::<1>(c12, b2, a0);
+                c20 = vfmaq_laneq_f64::<0>(c20, b0, a1);
+                c21 = vfmaq_laneq_f64::<0>(c21, b1, a1);
+                c22 = vfmaq_laneq_f64::<0>(c22, b2, a1);
 
-                    c20 = vfmaq_laneq_f64::<0>(c20, b0, a1);
-                    c21 = vfmaq_laneq_f64::<0>(c21, b1, a1);
-                    c22 = vfmaq_laneq_f64::<0>(c22, b2, a1);
+                c30 = vfmaq_laneq_f64::<1>(c30, b0, a1);
+                c31 = vfmaq_laneq_f64::<1>(c31, b1, a1);
+                c32 = vfmaq_laneq_f64::<1>(c32, b2, a1);
 
-                    c30 = vfmaq_laneq_f64::<1>(c30, b0, a1);
-                    c31 = vfmaq_laneq_f64::<1>(c31, b1, a1);
-                    c32 = vfmaq_laneq_f64::<1>(c32, b2, a1);
+                let a2 = load2_f64([$ap[$ao + 4], $ap[$ao + 5]]);
+                let a3 = load2_f64([$ap[$ao + 6], $ap[$ao + 7]]);
 
-                    let a2 = vld1q_f64(ap.add($ao + 4));
-                    let a3 = vld1q_f64(ap.add($ao + 6));
+                c40 = vfmaq_laneq_f64::<0>(c40, b0, a2);
+                c41 = vfmaq_laneq_f64::<0>(c41, b1, a2);
+                c42 = vfmaq_laneq_f64::<0>(c42, b2, a2);
 
-                    c40 = vfmaq_laneq_f64::<0>(c40, b0, a2);
-                    c41 = vfmaq_laneq_f64::<0>(c41, b1, a2);
-                    c42 = vfmaq_laneq_f64::<0>(c42, b2, a2);
+                c50 = vfmaq_laneq_f64::<1>(c50, b0, a2);
+                c51 = vfmaq_laneq_f64::<1>(c51, b1, a2);
+                c52 = vfmaq_laneq_f64::<1>(c52, b2, a2);
 
-                    c50 = vfmaq_laneq_f64::<1>(c50, b0, a2);
-                    c51 = vfmaq_laneq_f64::<1>(c51, b1, a2);
-                    c52 = vfmaq_laneq_f64::<1>(c52, b2, a2);
+                c60 = vfmaq_laneq_f64::<0>(c60, b0, a3);
+                c61 = vfmaq_laneq_f64::<0>(c61, b1, a3);
+                c62 = vfmaq_laneq_f64::<0>(c62, b2, a3);
 
-                    c60 = vfmaq_laneq_f64::<0>(c60, b0, a3);
-                    c61 = vfmaq_laneq_f64::<0>(c61, b1, a3);
-                    c62 = vfmaq_laneq_f64::<0>(c62, b2, a3);
+                c70 = vfmaq_laneq_f64::<1>(c70, b0, a3);
+                c71 = vfmaq_laneq_f64::<1>(c71, b1, a3);
+                c72 = vfmaq_laneq_f64::<1>(c72, b2, a3);
+            };
+        }
 
-                    c70 = vfmaq_laneq_f64::<1>(c70, b0, a3);
-                    c71 = vfmaq_laneq_f64::<1>(c71, b1, a3);
-                    c72 = vfmaq_laneq_f64::<1>(c72, b2, a3);
+        let (a4, a_rem) = a_packed[..kc * 8].as_chunks::<32>();
+        let (b4, b_rem) = b_packed[..kc * 6].as_chunks::<24>();
+        for (ap, bp) in a4.iter().zip(b4.iter()) {
+            step_f64!(ap, bp, 0, 0);
+            step_f64!(ap, bp, 8, 6);
+            step_f64!(ap, bp, 16, 12);
+            step_f64!(ap, bp, 24, 18);
+        }
+        for (ap, bp) in a_rem
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(b_rem.as_chunks::<6>().0.iter())
+        {
+            step_f64!(ap, bp, 0, 0);
+        }
+
+        if alpha != 1.0 {
+            let va = vdupq_n_f64(alpha);
+            macro_rules! scale_row_f64 {
+                ($r0:ident, $r1:ident, $r2:ident) => {
+                    $r0 = vmulq_f64($r0, va);
+                    $r1 = vmulq_f64($r1, va);
+                    $r2 = vmulq_f64($r2, va);
                 };
             }
+            scale_row_f64!(c00, c01, c02);
+            scale_row_f64!(c10, c11, c12);
+            scale_row_f64!(c20, c21, c22);
+            scale_row_f64!(c30, c31, c32);
+            scale_row_f64!(c40, c41, c42);
+            scale_row_f64!(c50, c51, c52);
+            scale_row_f64!(c60, c61, c62);
+            scale_row_f64!(c70, c71, c72);
+        }
 
-            let mut k = 0;
-            while k + 4 <= kc {
-                step_f64!(0, 0);
-                step_f64!(8, 6);
-                step_f64!(16, 12);
-                step_f64!(24, 18);
-                ap = ap.add(32);
-                bp = bp.add(24);
-                k += 4;
-            }
-            while k < kc {
-                step_f64!(0, 0);
-                ap = ap.add(8);
-                bp = bp.add(6);
-                k += 1;
-            }
+        let rows = [
+            (c00, c01, c02),
+            (c10, c11, c12),
+            (c20, c21, c22),
+            (c30, c31, c32),
+            (c40, c41, c42),
+            (c50, c51, c52),
+            (c60, c61, c62),
+            (c70, c71, c72),
+        ];
 
-            if alpha != 1.0 {
-                let va = vdupq_n_f64(alpha);
-                macro_rules! scale_row_f64 {
-                    ($r0:ident, $r1:ident, $r2:ident) => {
-                        $r0 = vmulq_f64($r0, va);
-                        $r1 = vmulq_f64($r1, va);
-                        $r2 = vmulq_f64($r2, va);
-                    };
+        if c_col_stride == 1 && mr_eff == 8 && nr_eff == 6 {
+            if beta == 0.0 {
+                for (r, (r0, r1, r2)) in rows.into_iter().enumerate() {
+                    let dst = c.row_mut(r);
+                    dst[0..2].copy_from_slice(&store2_f64(r0));
+                    dst[2..4].copy_from_slice(&store2_f64(r1));
+                    dst[4..6].copy_from_slice(&store2_f64(r2));
                 }
-                scale_row_f64!(c00, c01, c02);
-                scale_row_f64!(c10, c11, c12);
-                scale_row_f64!(c20, c21, c22);
-                scale_row_f64!(c30, c31, c32);
-                scale_row_f64!(c40, c41, c42);
-                scale_row_f64!(c50, c51, c52);
-                scale_row_f64!(c60, c61, c62);
-                scale_row_f64!(c70, c71, c72);
-            }
-
-            if c_col_stride == 1 && mr_eff == 8 && nr_eff == 6 {
-                if beta == 0.0 {
-                    macro_rules! store_z {
-                        ($dst:expr, $r0:expr, $r1:expr, $r2:expr) => {
-                            vst1q_f64($dst, $r0);
-                            vst1q_f64($dst.add(2), $r1);
-                            vst1q_f64($dst.add(4), $r2);
-                        };
-                    }
-                    let mut dst = cp;
-                    store_z!(dst, c00, c01, c02);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c10, c11, c12);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c20, c21, c22);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c30, c31, c32);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c40, c41, c42);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c50, c51, c52);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c60, c61, c62);
-                    dst = dst.add(c_row_stride);
-                    store_z!(dst, c70, c71, c72);
-                } else if beta == 1.0 {
-                    macro_rules! store_add {
-                        ($dst:expr, $r0:expr, $r1:expr, $r2:expr) => {
-                            vst1q_f64($dst, vaddq_f64(vld1q_f64($dst), $r0));
-                            vst1q_f64($dst.add(2), vaddq_f64(vld1q_f64($dst.add(2)), $r1));
-                            vst1q_f64($dst.add(4), vaddq_f64(vld1q_f64($dst.add(4)), $r2));
-                        };
-                    }
-                    let mut dst = cp;
-                    store_add!(dst, c00, c01, c02);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c10, c11, c12);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c20, c21, c22);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c30, c31, c32);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c40, c41, c42);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c50, c51, c52);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c60, c61, c62);
-                    dst = dst.add(c_row_stride);
-                    store_add!(dst, c70, c71, c72);
-                } else {
-                    let vb = vdupq_n_f64(beta);
-                    macro_rules! store_fma {
-                        ($dst:expr, $r0:expr, $r1:expr, $r2:expr) => {
-                            vst1q_f64($dst, vfmaq_f64($r0, vld1q_f64($dst), vb));
-                            vst1q_f64($dst.add(2), vfmaq_f64($r1, vld1q_f64($dst.add(2)), vb));
-                            vst1q_f64($dst.add(4), vfmaq_f64($r2, vld1q_f64($dst.add(4)), vb));
-                        };
-                    }
-                    let mut dst = cp;
-                    store_fma!(dst, c00, c01, c02);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c10, c11, c12);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c20, c21, c22);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c30, c31, c32);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c40, c41, c42);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c50, c51, c52);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c60, c61, c62);
-                    dst = dst.add(c_row_stride);
-                    store_fma!(dst, c70, c71, c72);
+            } else if beta == 1.0 {
+                for (r, (r0, r1, r2)) in rows.into_iter().enumerate() {
+                    let dst = c.row_mut(r);
+                    let d0 = load2_f64([dst[0], dst[1]]);
+                    let d1 = load2_f64([dst[2], dst[3]]);
+                    let d2 = load2_f64([dst[4], dst[5]]);
+                    dst[0..2].copy_from_slice(&store2_f64(vaddq_f64(d0, r0)));
+                    dst[2..4].copy_from_slice(&store2_f64(vaddq_f64(d1, r1)));
+                    dst[4..6].copy_from_slice(&store2_f64(vaddq_f64(d2, r2)));
                 }
             } else {
-                let rows = [
-                    (c00, c01, c02),
-                    (c10, c11, c12),
-                    (c20, c21, c22),
-                    (c30, c31, c32),
-                    (c40, c41, c42),
-                    (c50, c51, c52),
-                    (c60, c61, c62),
-                    (c70, c71, c72),
-                ];
-                let mut tmp = [0.0f64; 6];
-                for (r, row) in rows.iter().take(mr_eff).enumerate() {
-                    vst1q_f64(tmp.as_mut_ptr(), row.0);
-                    vst1q_f64(tmp.as_mut_ptr().add(2), row.1);
-                    vst1q_f64(tmp.as_mut_ptr().add(4), row.2);
-                    if beta == 0.0 {
-                        for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                            *c.get_mut(r, col) = val;
-                        }
-                    } else if beta == 1.0 {
-                        for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                            *c.get_mut(r, col) += val;
-                        }
-                    } else {
-                        for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                            let cell = c.get_mut(r, col);
-                            *cell = beta.mul_add(*cell, val);
-                        }
+                let vb = vdupq_n_f64(beta);
+                for (r, (r0, r1, r2)) in rows.into_iter().enumerate() {
+                    let dst = c.row_mut(r);
+                    let d0 = load2_f64([dst[0], dst[1]]);
+                    let d1 = load2_f64([dst[2], dst[3]]);
+                    let d2 = load2_f64([dst[4], dst[5]]);
+                    dst[0..2].copy_from_slice(&store2_f64(vfmaq_f64(r0, d0, vb)));
+                    dst[2..4].copy_from_slice(&store2_f64(vfmaq_f64(r1, d1, vb)));
+                    dst[4..6].copy_from_slice(&store2_f64(vfmaq_f64(r2, d2, vb)));
+                }
+            }
+        } else {
+            let mut tmp = [0.0f64; 6];
+            for (r, (r0, r1, r2)) in rows.into_iter().take(mr_eff).enumerate() {
+                tmp[0..2].copy_from_slice(&store2_f64(r0));
+                tmp[2..4].copy_from_slice(&store2_f64(r1));
+                tmp[4..6].copy_from_slice(&store2_f64(r2));
+                if beta == 0.0 {
+                    for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                        *c.get_mut(r, col) = val;
+                    }
+                } else if beta == 1.0 {
+                    for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                        *c.get_mut(r, col) += val;
+                    }
+                } else {
+                    for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                        let cell = c.get_mut(r, col);
+                        *cell = beta.mul_add(*cell, val);
                     }
                 }
             }
         }
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[inline]
+    pub fn micro_f64_8x6(
+        kc: usize,
+        alpha: f64,
+        a_packed: &[f64],
+        b_packed: &[f64],
+        beta: f64,
+        c: MicroTileMut<'_, f64>,
+    ) {
+        // SAFETY: `target_feature = "neon"` is enabled at compile time.
+        unsafe { micro_f64_8x6_neon(kc, alpha, a_packed, b_packed, beta, c) }
     }
 
     #[inline(always)]
@@ -1056,11 +1028,12 @@ mod neon {
         }
     }
 
-    /// NEON 4×6 `Complex<f64>` micro-kernel using `vld2q_f64`/`vst2q_f64` de-interleaving
-    /// loads/stores and 24 accumulator registers (`4 rows × 3 col-pairs × {re, im}`).
+    /// Pointer-free NEON 4×6 `Complex<f64>` micro-kernel using safe value intrinsics
+    /// and 24 accumulator registers (`4 rows × 3 col-pairs × {re, im}`).
+    #[target_feature(enable = "neon")]
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::float_cmp)]
-    pub fn micro_c64_4x6(
+    fn micro_c64_4x6_neon(
         kc: usize,
         alpha: Complex<f64>,
         a_packed: &[Complex<f64>],
@@ -1068,251 +1041,235 @@ mod neon {
         beta: Complex<f64>,
         mut c: MicroTileMut<'_, Complex<f64>>,
     ) {
-        let (c_row_stride, c_col_stride, mr_eff, nr_eff) =
-            (c.row_stride(), c.col_stride(), c.rows(), c.cols());
+        let (c_col_stride, mr_eff, nr_eff) = (c.col_stride(), c.rows(), c.cols());
         assert!(mr_eff <= 4 && nr_eff <= 6);
         assert_packed_len(a_packed.len(), kc, 4);
         assert_packed_len(b_packed.len(), kc, 6);
-        let cp = c.as_mut_ptr();
 
-        unsafe {
-            let z = vdupq_n_f64(0.0);
-            let (mut r00, mut i00, mut r01, mut i01, mut r02, mut i02) = (z, z, z, z, z, z);
-            let (mut r10, mut i10, mut r11, mut i11, mut r12, mut i12) = (z, z, z, z, z, z);
-            let (mut r20, mut i20, mut r21, mut i21, mut r22, mut i22) = (z, z, z, z, z, z);
-            let (mut r30, mut i30, mut r31, mut i31, mut r32, mut i32) = (z, z, z, z, z, z);
+        let z = vdupq_n_f64(0.0);
+        let (mut r00, mut i00, mut r01, mut i01, mut r02, mut i02) = (z, z, z, z, z, z);
+        let (mut r10, mut i10, mut r11, mut i11, mut r12, mut i12) = (z, z, z, z, z, z);
+        let (mut r20, mut i20, mut r21, mut i21, mut r22, mut i22) = (z, z, z, z, z, z);
+        let (mut r30, mut i30, mut r31, mut i31, mut r32, mut i32) = (z, z, z, z, z, z);
 
-            let mut ap = a_packed.as_ptr().cast::<f64>();
-            let mut bp = b_packed.as_ptr().cast::<f64>();
+        macro_rules! step_c64 {
+            ($ap:expr, $bp:expr, $ao:expr, $bo:expr) => {
+                let a0 = load2_f64([$ap[$ao].re, $ap[$ao].im]);
+                let a1 = load2_f64([$ap[$ao + 1].re, $ap[$ao + 1].im]);
+                let a2 = load2_f64([$ap[$ao + 2].re, $ap[$ao + 2].im]);
+                let a3 = load2_f64([$ap[$ao + 3].re, $ap[$ao + 3].im]);
 
-            macro_rules! step_c64 {
-                ($ao:expr, $bo:expr) => {
-                    let a0 = vld1q_f64(ap.add($ao));
-                    let a1 = vld1q_f64(ap.add($ao + 2));
-                    let a2 = vld1q_f64(ap.add($ao + 4));
-                    let a3 = vld1q_f64(ap.add($ao + 6));
+                // Group all lane-0 (`a.re`) FMAs before lane-1 (`a.im`) FMAs per col-pair
+                // to put 8 independent vector FMAs between dependent updates of each accumulator.
+                let b0_0 = load2_f64([$bp[$bo].re, $bp[$bo].im]);
+                let b0_1 = load2_f64([$bp[$bo + 1].re, $bp[$bo + 1].im]);
+                let b0r = vuzp1q_f64(b0_0, b0_1);
+                let b0i = vuzp2q_f64(b0_0, b0_1);
+                r00 = vfmaq_laneq_f64::<0>(r00, b0r, a0);
+                i00 = vfmaq_laneq_f64::<0>(i00, b0i, a0);
+                r10 = vfmaq_laneq_f64::<0>(r10, b0r, a1);
+                i10 = vfmaq_laneq_f64::<0>(i10, b0i, a1);
+                r20 = vfmaq_laneq_f64::<0>(r20, b0r, a2);
+                i20 = vfmaq_laneq_f64::<0>(i20, b0i, a2);
+                r30 = vfmaq_laneq_f64::<0>(r30, b0r, a3);
+                i30 = vfmaq_laneq_f64::<0>(i30, b0i, a3);
 
-                    // Group all lane-0 (`a.re`) FMAs before lane-1 (`a.im`) FMAs per col-pair
-                    // to put 8 independent vector FMAs between dependent updates of each accumulator.
-                    let b0 = vld2q_f64(bp.add($bo));
-                    r00 = vfmaq_laneq_f64::<0>(r00, b0.0, a0);
-                    i00 = vfmaq_laneq_f64::<0>(i00, b0.1, a0);
-                    r10 = vfmaq_laneq_f64::<0>(r10, b0.0, a1);
-                    i10 = vfmaq_laneq_f64::<0>(i10, b0.1, a1);
-                    r20 = vfmaq_laneq_f64::<0>(r20, b0.0, a2);
-                    i20 = vfmaq_laneq_f64::<0>(i20, b0.1, a2);
-                    r30 = vfmaq_laneq_f64::<0>(r30, b0.0, a3);
-                    i30 = vfmaq_laneq_f64::<0>(i30, b0.1, a3);
+                r00 = vfmsq_laneq_f64::<1>(r00, b0i, a0);
+                i00 = vfmaq_laneq_f64::<1>(i00, b0r, a0);
+                r10 = vfmsq_laneq_f64::<1>(r10, b0i, a1);
+                i10 = vfmaq_laneq_f64::<1>(i10, b0r, a1);
+                r20 = vfmsq_laneq_f64::<1>(r20, b0i, a2);
+                i20 = vfmaq_laneq_f64::<1>(i20, b0r, a2);
+                r30 = vfmsq_laneq_f64::<1>(r30, b0i, a3);
+                i30 = vfmaq_laneq_f64::<1>(i30, b0r, a3);
 
-                    r00 = vfmsq_laneq_f64::<1>(r00, b0.1, a0);
-                    i00 = vfmaq_laneq_f64::<1>(i00, b0.0, a0);
-                    r10 = vfmsq_laneq_f64::<1>(r10, b0.1, a1);
-                    i10 = vfmaq_laneq_f64::<1>(i10, b0.0, a1);
-                    r20 = vfmsq_laneq_f64::<1>(r20, b0.1, a2);
-                    i20 = vfmaq_laneq_f64::<1>(i20, b0.0, a2);
-                    r30 = vfmsq_laneq_f64::<1>(r30, b0.1, a3);
-                    i30 = vfmaq_laneq_f64::<1>(i30, b0.0, a3);
+                let b1_0 = load2_f64([$bp[$bo + 2].re, $bp[$bo + 2].im]);
+                let b1_1 = load2_f64([$bp[$bo + 3].re, $bp[$bo + 3].im]);
+                let b1r = vuzp1q_f64(b1_0, b1_1);
+                let b1i = vuzp2q_f64(b1_0, b1_1);
+                r01 = vfmaq_laneq_f64::<0>(r01, b1r, a0);
+                i01 = vfmaq_laneq_f64::<0>(i01, b1i, a0);
+                r11 = vfmaq_laneq_f64::<0>(r11, b1r, a1);
+                i11 = vfmaq_laneq_f64::<0>(i11, b1i, a1);
+                r21 = vfmaq_laneq_f64::<0>(r21, b1r, a2);
+                i21 = vfmaq_laneq_f64::<0>(i21, b1i, a2);
+                r31 = vfmaq_laneq_f64::<0>(r31, b1r, a3);
+                i31 = vfmaq_laneq_f64::<0>(i31, b1i, a3);
 
-                    let b1 = vld2q_f64(bp.add($bo + 4));
-                    r01 = vfmaq_laneq_f64::<0>(r01, b1.0, a0);
-                    i01 = vfmaq_laneq_f64::<0>(i01, b1.1, a0);
-                    r11 = vfmaq_laneq_f64::<0>(r11, b1.0, a1);
-                    i11 = vfmaq_laneq_f64::<0>(i11, b1.1, a1);
-                    r21 = vfmaq_laneq_f64::<0>(r21, b1.0, a2);
-                    i21 = vfmaq_laneq_f64::<0>(i21, b1.1, a2);
-                    r31 = vfmaq_laneq_f64::<0>(r31, b1.0, a3);
-                    i31 = vfmaq_laneq_f64::<0>(i31, b1.1, a3);
+                r01 = vfmsq_laneq_f64::<1>(r01, b1i, a0);
+                i01 = vfmaq_laneq_f64::<1>(i01, b1r, a0);
+                r11 = vfmsq_laneq_f64::<1>(r11, b1i, a1);
+                i11 = vfmaq_laneq_f64::<1>(i11, b1r, a1);
+                r21 = vfmsq_laneq_f64::<1>(r21, b1i, a2);
+                i21 = vfmaq_laneq_f64::<1>(i21, b1r, a2);
+                r31 = vfmsq_laneq_f64::<1>(r31, b1i, a3);
+                i31 = vfmaq_laneq_f64::<1>(i31, b1r, a3);
 
-                    r01 = vfmsq_laneq_f64::<1>(r01, b1.1, a0);
-                    i01 = vfmaq_laneq_f64::<1>(i01, b1.0, a0);
-                    r11 = vfmsq_laneq_f64::<1>(r11, b1.1, a1);
-                    i11 = vfmaq_laneq_f64::<1>(i11, b1.0, a1);
-                    r21 = vfmsq_laneq_f64::<1>(r21, b1.1, a2);
-                    i21 = vfmaq_laneq_f64::<1>(i21, b1.0, a2);
-                    r31 = vfmsq_laneq_f64::<1>(r31, b1.1, a3);
-                    i31 = vfmaq_laneq_f64::<1>(i31, b1.0, a3);
+                let b2_0 = load2_f64([$bp[$bo + 4].re, $bp[$bo + 4].im]);
+                let b2_1 = load2_f64([$bp[$bo + 5].re, $bp[$bo + 5].im]);
+                let b2r = vuzp1q_f64(b2_0, b2_1);
+                let b2i = vuzp2q_f64(b2_0, b2_1);
+                r02 = vfmaq_laneq_f64::<0>(r02, b2r, a0);
+                i02 = vfmaq_laneq_f64::<0>(i02, b2i, a0);
+                r12 = vfmaq_laneq_f64::<0>(r12, b2r, a1);
+                i12 = vfmaq_laneq_f64::<0>(i12, b2i, a1);
+                r22 = vfmaq_laneq_f64::<0>(r22, b2r, a2);
+                i22 = vfmaq_laneq_f64::<0>(i22, b2i, a2);
+                r32 = vfmaq_laneq_f64::<0>(r32, b2r, a3);
+                i32 = vfmaq_laneq_f64::<0>(i32, b2i, a3);
 
-                    let b2 = vld2q_f64(bp.add($bo + 8));
-                    r02 = vfmaq_laneq_f64::<0>(r02, b2.0, a0);
-                    i02 = vfmaq_laneq_f64::<0>(i02, b2.1, a0);
-                    r12 = vfmaq_laneq_f64::<0>(r12, b2.0, a1);
-                    i12 = vfmaq_laneq_f64::<0>(i12, b2.1, a1);
-                    r22 = vfmaq_laneq_f64::<0>(r22, b2.0, a2);
-                    i22 = vfmaq_laneq_f64::<0>(i22, b2.1, a2);
-                    r32 = vfmaq_laneq_f64::<0>(r32, b2.0, a3);
-                    i32 = vfmaq_laneq_f64::<0>(i32, b2.1, a3);
+                r02 = vfmsq_laneq_f64::<1>(r02, b2i, a0);
+                i02 = vfmaq_laneq_f64::<1>(i02, b2r, a0);
+                r12 = vfmsq_laneq_f64::<1>(r12, b2i, a1);
+                i12 = vfmaq_laneq_f64::<1>(i12, b2r, a1);
+                r22 = vfmsq_laneq_f64::<1>(r22, b2i, a2);
+                i22 = vfmaq_laneq_f64::<1>(i22, b2r, a2);
+                r32 = vfmsq_laneq_f64::<1>(r32, b2i, a3);
+                i32 = vfmaq_laneq_f64::<1>(i32, b2r, a3);
+            };
+        }
 
-                    r02 = vfmsq_laneq_f64::<1>(r02, b2.1, a0);
-                    i02 = vfmaq_laneq_f64::<1>(i02, b2.0, a0);
-                    r12 = vfmsq_laneq_f64::<1>(r12, b2.1, a1);
-                    i12 = vfmaq_laneq_f64::<1>(i12, b2.0, a1);
-                    r22 = vfmsq_laneq_f64::<1>(r22, b2.1, a2);
-                    i22 = vfmaq_laneq_f64::<1>(i22, b2.0, a2);
-                    r32 = vfmsq_laneq_f64::<1>(r32, b2.1, a3);
-                    i32 = vfmaq_laneq_f64::<1>(i32, b2.0, a3);
+        let (a2, a_rem) = a_packed[..kc * 4].as_chunks::<8>();
+        let (b2, b_rem) = b_packed[..kc * 6].as_chunks::<12>();
+        for (ap, bp) in a2.iter().zip(b2.iter()) {
+            step_c64!(ap, bp, 0, 0);
+            step_c64!(ap, bp, 4, 6);
+        }
+        for (ap, bp) in a_rem
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b_rem.as_chunks::<6>().0.iter())
+        {
+            step_c64!(ap, bp, 0, 0);
+        }
+
+        if alpha.re != 1.0 || alpha.im != 0.0 {
+            let ar = vdupq_n_f64(alpha.re);
+            let ai = vdupq_n_f64(alpha.im);
+            macro_rules! scale_c64 {
+                ($re:ident, $im:ident) => {
+                    let nr = vfmsq_f64(vmulq_f64(ar, $re), ai, $im);
+                    let ni = vfmaq_f64(vmulq_f64(ar, $im), ai, $re);
+                    $re = nr;
+                    $im = ni;
                 };
             }
+            scale_c64!(r00, i00);
+            scale_c64!(r01, i01);
+            scale_c64!(r02, i02);
+            scale_c64!(r10, i10);
+            scale_c64!(r11, i11);
+            scale_c64!(r12, i12);
+            scale_c64!(r20, i20);
+            scale_c64!(r21, i21);
+            scale_c64!(r22, i22);
+            scale_c64!(r30, i30);
+            scale_c64!(r31, i31);
+            scale_c64!(r32, i32);
+        }
 
-            let mut k = 0;
-            while k + 2 <= kc {
-                step_c64!(0, 0);
-                step_c64!(8, 12);
-                ap = ap.add(16);
-                bp = bp.add(24);
-                k += 2;
-            }
-            while k < kc {
-                step_c64!(0, 0);
-                ap = ap.add(8);
-                bp = bp.add(12);
-                k += 1;
-            }
+        let rows = [
+            (r00, i00, r01, i01, r02, i02),
+            (r10, i10, r11, i11, r12, i12),
+            (r20, i20, r21, i21, r22, i22),
+            (r30, i30, r31, i31, r32, i32),
+        ];
 
-            if alpha.re != 1.0 || alpha.im != 0.0 {
-                let ar = vdupq_n_f64(alpha.re);
-                let ai = vdupq_n_f64(alpha.im);
-                macro_rules! scale_c64 {
-                    ($re:ident, $im:ident) => {
-                        let nr = vfmsq_f64(vmulq_f64(ar, $re), ai, $im);
-                        let ni = vfmaq_f64(vmulq_f64(ar, $im), ai, $re);
-                        $re = nr;
-                        $im = ni;
-                    };
+        if c_col_stride == 1 && mr_eff == 4 && nr_eff == 6 {
+            if beta.re == 0.0 && beta.im == 0.0 {
+                for (r, row) in rows.into_iter().enumerate() {
+                    let dst = c.row_mut(r);
+                    let [a0, a1] = store2_f64(row.0);
+                    let [b0, b1] = store2_f64(row.1);
+                    let [c0, c1] = store2_f64(row.2);
+                    let [d0, d1] = store2_f64(row.3);
+                    let [e0, e1] = store2_f64(row.4);
+                    let [f0, f1] = store2_f64(row.5);
+                    dst[0] = Complex::new(a0, b0);
+                    dst[1] = Complex::new(a1, b1);
+                    dst[2] = Complex::new(c0, d0);
+                    dst[3] = Complex::new(c1, d1);
+                    dst[4] = Complex::new(e0, f0);
+                    dst[5] = Complex::new(e1, f1);
                 }
-                scale_c64!(r00, i00);
-                scale_c64!(r01, i01);
-                scale_c64!(r02, i02);
-                scale_c64!(r10, i10);
-                scale_c64!(r11, i11);
-                scale_c64!(r12, i12);
-                scale_c64!(r20, i20);
-                scale_c64!(r21, i21);
-                scale_c64!(r22, i22);
-                scale_c64!(r30, i30);
-                scale_c64!(r31, i31);
-                scale_c64!(r32, i32);
-            }
-
-            if c_col_stride == 1 && mr_eff == 4 && nr_eff == 6 {
-                let cp_f = cp.cast::<f64>();
-                let rs_f = c_row_stride * 2;
-                if beta.re == 0.0 && beta.im == 0.0 {
-                    macro_rules! store_c64_z {
-                        ($dst:expr, $r0:expr, $i0:expr, $r1:expr, $i1:expr, $r2:expr, $i2:expr) => {
-                            vst2q_f64($dst, float64x2x2_t($r0, $i0));
-                            vst2q_f64($dst.add(4), float64x2x2_t($r1, $i1));
-                            vst2q_f64($dst.add(8), float64x2x2_t($r2, $i2));
-                        };
-                    }
-                    let mut dst = cp_f;
-                    store_c64_z!(dst, r00, i00, r01, i01, r02, i02);
-                    dst = dst.add(rs_f);
-                    store_c64_z!(dst, r10, i10, r11, i11, r12, i12);
-                    dst = dst.add(rs_f);
-                    store_c64_z!(dst, r20, i20, r21, i21, r22, i22);
-                    dst = dst.add(rs_f);
-                    store_c64_z!(dst, r30, i30, r31, i31, r32, i32);
-                } else if beta.re == 1.0 && beta.im == 0.0 {
-                    macro_rules! store_c64_add {
-                        ($dst:expr, $r0:expr, $i0:expr, $r1:expr, $i1:expr, $r2:expr, $i2:expr) => {
-                            let cur0 = vld2q_f64($dst);
-                            vst2q_f64(
-                                $dst,
-                                float64x2x2_t(vaddq_f64(cur0.0, $r0), vaddq_f64(cur0.1, $i0)),
-                            );
-                            let cur1 = vld2q_f64($dst.add(4));
-                            vst2q_f64(
-                                $dst.add(4),
-                                float64x2x2_t(vaddq_f64(cur1.0, $r1), vaddq_f64(cur1.1, $i1)),
-                            );
-                            let cur2 = vld2q_f64($dst.add(8));
-                            vst2q_f64(
-                                $dst.add(8),
-                                float64x2x2_t(vaddq_f64(cur2.0, $r2), vaddq_f64(cur2.1, $i2)),
-                            );
-                        };
-                    }
-                    let mut dst = cp_f;
-                    store_c64_add!(dst, r00, i00, r01, i01, r02, i02);
-                    dst = dst.add(rs_f);
-                    store_c64_add!(dst, r10, i10, r11, i11, r12, i12);
-                    dst = dst.add(rs_f);
-                    store_c64_add!(dst, r20, i20, r21, i21, r22, i22);
-                    dst = dst.add(rs_f);
-                    store_c64_add!(dst, r30, i30, r31, i31, r32, i32);
-                } else {
-                    let br = vdupq_n_f64(beta.re);
-                    let bi = vdupq_n_f64(beta.im);
-                    macro_rules! store_c64_beta {
-                        ($dst:expr, $r0:expr, $i0:expr, $r1:expr, $i1:expr, $r2:expr, $i2:expr) => {
-                            let cur0 = vld2q_f64($dst);
-                            vst2q_f64(
-                                $dst,
-                                float64x2x2_t(
-                                    vfmsq_f64(vfmaq_f64($r0, br, cur0.0), bi, cur0.1),
-                                    vfmaq_f64(vfmaq_f64($i0, br, cur0.1), bi, cur0.0),
-                                ),
-                            );
-                            let cur1 = vld2q_f64($dst.add(4));
-                            vst2q_f64(
-                                $dst.add(4),
-                                float64x2x2_t(
-                                    vfmsq_f64(vfmaq_f64($r1, br, cur1.0), bi, cur1.1),
-                                    vfmaq_f64(vfmaq_f64($i1, br, cur1.1), bi, cur1.0),
-                                ),
-                            );
-                            let cur2 = vld2q_f64($dst.add(8));
-                            vst2q_f64(
-                                $dst.add(8),
-                                float64x2x2_t(
-                                    vfmsq_f64(vfmaq_f64($r2, br, cur2.0), bi, cur2.1),
-                                    vfmaq_f64(vfmaq_f64($i2, br, cur2.1), bi, cur2.0),
-                                ),
-                            );
-                        };
-                    }
-                    let mut dst = cp_f;
-                    store_c64_beta!(dst, r00, i00, r01, i01, r02, i02);
-                    dst = dst.add(rs_f);
-                    store_c64_beta!(dst, r10, i10, r11, i11, r12, i12);
-                    dst = dst.add(rs_f);
-                    store_c64_beta!(dst, r20, i20, r21, i21, r22, i22);
-                    dst = dst.add(rs_f);
-                    store_c64_beta!(dst, r30, i30, r31, i31, r32, i32);
+            } else if beta.re == 1.0 && beta.im == 0.0 {
+                for (r, row) in rows.into_iter().enumerate() {
+                    let dst = c.row_mut(r);
+                    let [a0, a1] = store2_f64(vaddq_f64(load2_f64([dst[0].re, dst[1].re]), row.0));
+                    let [b0, b1] = store2_f64(vaddq_f64(load2_f64([dst[0].im, dst[1].im]), row.1));
+                    let [c0, c1] = store2_f64(vaddq_f64(load2_f64([dst[2].re, dst[3].re]), row.2));
+                    let [d0, d1] = store2_f64(vaddq_f64(load2_f64([dst[2].im, dst[3].im]), row.3));
+                    let [e0, e1] = store2_f64(vaddq_f64(load2_f64([dst[4].re, dst[5].re]), row.4));
+                    let [f0, f1] = store2_f64(vaddq_f64(load2_f64([dst[4].im, dst[5].im]), row.5));
+                    dst[0] = Complex::new(a0, b0);
+                    dst[1] = Complex::new(a1, b1);
+                    dst[2] = Complex::new(c0, d0);
+                    dst[3] = Complex::new(c1, d1);
+                    dst[4] = Complex::new(e0, f0);
+                    dst[5] = Complex::new(e1, f1);
                 }
             } else {
-                let rows = [
-                    (r00, i00, r01, i01, r02, i02),
-                    (r10, i10, r11, i11, r12, i12),
-                    (r20, i20, r21, i21, r22, i22),
-                    (r30, i30, r31, i31, r32, i32),
+                let br = vdupq_n_f64(beta.re);
+                let bi = vdupq_n_f64(beta.im);
+                for (r, row) in rows.into_iter().enumerate() {
+                    let dst = c.row_mut(r);
+                    let cr0 = load2_f64([dst[0].re, dst[1].re]);
+                    let ci0 = load2_f64([dst[0].im, dst[1].im]);
+                    let [a0, a1] = store2_f64(vfmsq_f64(vfmaq_f64(row.0, br, cr0), bi, ci0));
+                    let [b0, b1] = store2_f64(vfmaq_f64(vfmaq_f64(row.1, br, ci0), bi, cr0));
+                    let cr1 = load2_f64([dst[2].re, dst[3].re]);
+                    let ci1 = load2_f64([dst[2].im, dst[3].im]);
+                    let [c0, c1] = store2_f64(vfmsq_f64(vfmaq_f64(row.2, br, cr1), bi, ci1));
+                    let [d0, d1] = store2_f64(vfmaq_f64(vfmaq_f64(row.3, br, ci1), bi, cr1));
+                    let cr2 = load2_f64([dst[4].re, dst[5].re]);
+                    let ci2 = load2_f64([dst[4].im, dst[5].im]);
+                    let [e0, e1] = store2_f64(vfmsq_f64(vfmaq_f64(row.4, br, cr2), bi, ci2));
+                    let [f0, f1] = store2_f64(vfmaq_f64(vfmaq_f64(row.5, br, ci2), bi, cr2));
+                    dst[0] = Complex::new(a0, b0);
+                    dst[1] = Complex::new(a1, b1);
+                    dst[2] = Complex::new(c0, d0);
+                    dst[3] = Complex::new(c1, d1);
+                    dst[4] = Complex::new(e0, f0);
+                    dst[5] = Complex::new(e1, f1);
+                }
+            }
+        } else {
+            let beta_zero = beta.re == 0.0 && beta.im == 0.0;
+            for (r, row) in rows.into_iter().take(mr_eff).enumerate() {
+                let [a0, a1] = store2_f64(row.0);
+                let [b0, b1] = store2_f64(row.1);
+                let [c0, c1] = store2_f64(row.2);
+                let [d0, d1] = store2_f64(row.3);
+                let [e0, e1] = store2_f64(row.4);
+                let [f0, f1] = store2_f64(row.5);
+                let tmp = [
+                    Complex::new(a0, b0),
+                    Complex::new(a1, b1),
+                    Complex::new(c0, d0),
+                    Complex::new(c1, d1),
+                    Complex::new(e0, f0),
+                    Complex::new(e1, f1),
                 ];
-                let mut tmp = [Complex::new(0.0f64, 0.0f64); 6];
-                let tp = tmp.as_mut_ptr().cast::<f64>();
-                let beta_zero = beta.re == 0.0 && beta.im == 0.0;
-                for (r, row) in rows.iter().take(mr_eff).enumerate() {
-                    vst2q_f64(tp, float64x2x2_t(row.0, row.1));
-                    vst2q_f64(tp.add(4), float64x2x2_t(row.2, row.3));
-                    vst2q_f64(tp.add(8), float64x2x2_t(row.4, row.5));
-                    for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
-                        let cell = c.get_mut(r, col);
-                        *cell = if beta_zero { val } else { beta * *cell + val };
-                    }
+                for (col, &val) in tmp.iter().take(nr_eff).enumerate() {
+                    let cell = c.get_mut(r, col);
+                    *cell = if beta_zero { val } else { beta * *cell + val };
                 }
             }
         }
     }
 
-    #[target_feature(enable = "neon")]
     #[inline]
-    fn load2_f64(a: [f64; 2]) -> float64x2_t {
-        vsetq_lane_f64::<1>(a[1], vdupq_n_f64(a[0]))
-    }
-
-    #[target_feature(enable = "neon")]
-    #[inline]
-    fn store2_f64(v: float64x2_t) -> [f64; 2] {
-        [vgetq_lane_f64::<0>(v), vgetq_lane_f64::<1>(v)]
+    pub fn micro_c64_4x6(
+        kc: usize,
+        alpha: Complex<f64>,
+        a_packed: &[Complex<f64>],
+        b_packed: &[Complex<f64>],
+        beta: Complex<f64>,
+        c: MicroTileMut<'_, Complex<f64>>,
+    ) {
+        // SAFETY: `target_feature = "neon"` is enabled at compile time.
+        unsafe { micro_c64_4x6_neon(kc, alpha, a_packed, b_packed, beta, c) }
     }
 
     /// Four-row fused NEON symmetric lower-triangle matvec step for `f64`:
