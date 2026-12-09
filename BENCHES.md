@@ -98,24 +98,6 @@ Run with `cargo run --release --example bench` ([examples/bench.rs](examples/ben
 
 ---
 
-## 3. Safe vs. `unsafe` Empirical Ablation
-
-Run with `cargo run --release --example unsafe_ablation` ([examples/unsafe_ablation.rs](examples/unsafe_ablation.rs)). Every `unsafe` optimization was benchmarked against a best-effort safe Rust implementation and kept **only** when it delivered a verified speedup:
-
-| Optimization Candidate | Best Safe Rust | `unsafe` Implementation | Speedup | Decision |
-|---|---|---|---|---|
-| GEMM `f32` micro-kernel (`512³`, 1T) | 50.24 GFLOP/s | **73.84 GFLOP/s** | **+47%** | **Kept** (NEON / AVX2+FMA) |
-| GEMM `f64` micro-kernel (`512³`, 1T) | 15.68 GFLOP/s | **46.84 GFLOP/s** | **2.99×** | **Kept** (NEON / AVX2+FMA) |
-| GEMM `i32` micro-kernel (`512³`, 1T) | 64.45 GFLOP/s | **98.22 GFLOP/s** | **+52%** | **Kept** (NEON / AVX2) |
-| GEMM packing (`pack_a` / `pack_b`) | 73.84 (`f32`) / 46.84 (`f64`) | **94.11 (`f32`) / 50.64 (`f64`)** | **+27% / +8%** | **Kept** (NEON transpose + upfront bounds) |
-| `dot_f32` (4M elements) | 13.87 GFLOP/s | **15.97 GFLOP/s** | **+15%** | **Kept** (NEON / AVX2+FMA) |
-| Reusable `ThreadPool` vs `std::thread::scope` | 45.0 (`128²`) / 159.8 (`256²`) / 340.0 (`512²`) / 403.2 (`1024²`) | **160.8 (`128²`) / 244.2 (`256²`) / 382.8 (`512²`)** / 399.0 (`1024²`) | **3.57× / 1.53× / +13%** / 0.99× | **Kept** (lock-free pool + disjoint writes) |
-| 64-byte `AlignedBuf<T>` vs `Vec<T>` | **88.02 GFLOP/s** | 88.00 GFLOP/s | 1.00× | **Dropped** — 100% safe `Vec<T>` |
-| Elementwise `add` / `sub` / `mul` / `scale` | **5.93 GFLOP/s** | 5.78 GFLOP/s | 0.97× | **Dropped** — 100% safe iterators |
-| Blocked `transpose` (`1024²` `f64`) | **3.023 ms** | 3.358 ms | 0.90× | **Dropped** — 100% safe blocked loops |
-
----
-
 ## Reproducing Locally
 
 ```bash
@@ -124,7 +106,4 @@ cargo run --release --manifest-path bench-compare/Cargo.toml
 
 # Zero-dependency standalone benchmark suite
 cargo run --release --example bench
-
-# Safe vs. unsafe ablation benchmark
-cargo run --release --example unsafe_ablation
 ```
