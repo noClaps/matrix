@@ -105,8 +105,8 @@ Run with `cargo run --release --example bench` ([examples/bench.rs](examples/ben
 ## Reproducing Locally
 
 ```bash
-# Head-to-head comparison against faer, ndarray, nalgebra, and glam
-cargo run --release --manifest-path bench-compare/Cargo.toml
+# Head-to-head Criterion comparison against faer, ndarray, nalgebra, and glam
+cargo bench --manifest-path bench-compare/Cargo.toml
 
 # Standalone benchmark suite
 cargo run --release --example bench
