@@ -23,7 +23,9 @@
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
-use crate::traits::{Field, Float, PivotNorm, Ring, Scalar, SignedRing};
+use crate::traits::{
+    Field, Float, PivotNorm, Ring, RingConsts, Scalar, SignedRing, SignedRingConsts,
+};
 
 /// Generic complex number `re + im * i` stored with `#[repr(C)]` layout.
 #[derive(Copy, Clone, Default, PartialEq, Debug)]
@@ -41,6 +43,25 @@ impl<T> Complex<T> {
     pub const fn new(re: T, im: T) -> Self {
         Self { re, im }
     }
+}
+
+impl<T: RingConsts> Complex<T> {
+    /// Additive identity `0 + 0i`.
+    pub const ZERO: Self = Self::new(T::ZERO, T::ZERO);
+
+    /// Real multiplicative identity `1 + 0i`.
+    pub const ONE: Self = Self::new(T::ONE, T::ZERO);
+
+    /// Imaginary unit `0 + 1i`.
+    pub const I: Self = Self::new(T::ZERO, T::ONE);
+}
+
+impl<T: SignedRingConsts> Complex<T> {
+    /// Real negative unit `-1 + 0i`.
+    pub const NEG_ONE: Self = Self::new(T::NEG_ONE, T::ZERO);
+
+    /// Negative imaginary unit `0 - 1i`.
+    pub const NEG_I: Self = Self::new(T::ZERO, T::NEG_ONE);
 }
 
 impl<T: SignedRing> Complex<T> {
@@ -62,6 +83,14 @@ impl<T: SignedRing> Complex<T> {
 }
 
 impl<T: Float> Complex<T> {
+    /// Returns the unit complex number `cos(theta) + i * sin(theta)` (`e^(i * theta)`).
+    #[inline]
+    #[must_use]
+    pub fn cis(theta: T) -> Self {
+        let (im, re) = theta.sin_cos();
+        Self { re, im }
+    }
+
     /// Returns the Euclidean magnitude `sqrt(re^2 + im^2)` computed via `hypot`.
     #[inline]
     pub fn abs(self) -> T {
@@ -277,6 +306,15 @@ impl<T: Ring> Ring for Complex<T> {
 }
 
 impl<T: SignedRing> SignedRing for Complex<T> {}
+
+impl<T: RingConsts> RingConsts for Complex<T> {
+    const ZERO: Self = Self::ZERO;
+    const ONE: Self = Self::ONE;
+}
+
+impl<T: SignedRingConsts> SignedRingConsts for Complex<T> {
+    const NEG_ONE: Self = Self::NEG_ONE;
+}
 
 impl<T: Field> Field for Complex<T> {}
 

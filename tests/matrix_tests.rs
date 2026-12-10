@@ -1616,3 +1616,39 @@ fn test_complex_mul_real_scalars() {
     zm *= Mod97::new(5);
     assert_eq!(zm, Complex::new(Mod97::new(50), Mod97::new(3)));
 }
+
+#[test]
+fn test_complex_constants_and_cis() {
+    // Usable in const contexts across integer and float types.
+    const Z_F64: Complex<f64> = Complex::ZERO;
+    const ONE_F64: Complex<f64> = Complex::ONE;
+    const I_F64: Complex<f64> = Complex::I;
+    const NEG_ONE_F64: Complex<f64> = Complex::NEG_ONE;
+    const NEG_I_F64: Complex<f64> = Complex::NEG_I;
+
+    assert_eq!(Z_F64, Complex::new(0.0, 0.0));
+    assert_eq!(ONE_F64, Complex::new(1.0, 0.0));
+    assert_eq!(I_F64, Complex::new(0.0, 1.0));
+    assert_eq!(NEG_ONE_F64, Complex::new(-1.0, 0.0));
+    assert_eq!(NEG_I_F64, Complex::new(0.0, -1.0));
+
+    // Algebraic identities and type inference with unsuffixed/typed values.
+    assert_eq!(Complex::<f64>::I * Complex::I, Complex::NEG_ONE);
+    assert_eq!(Complex::<f32>::I * Complex::NEG_I, Complex::ONE);
+    assert_eq!(Complex::new(3i32, 4) + Complex::I, Complex::new(3, 5));
+    assert_eq!(Complex::new(3u16, 4) + Complex::ONE, Complex::new(4u16, 4));
+    assert_eq!(Complex::<u8>::ZERO, Complex::new(0u8, 0));
+    assert_eq!(Complex::<i64>::NEG_I, Complex::new(0i64, -1));
+
+    // Complex::cis(theta) = cos(theta) + i * sin(theta) for f64 and f32.
+    assert!((Complex::cis(0.0f64) - Complex::ONE).abs() < 1e-15);
+    assert!((Complex::cis(std::f64::consts::FRAC_PI_2) - Complex::I).abs() < 1e-15);
+    assert!((Complex::cis(std::f64::consts::PI) - Complex::NEG_ONE).abs() < 1e-15);
+    assert!((Complex::cis(-std::f64::consts::FRAC_PI_2) - Complex::NEG_I).abs() < 1e-15);
+
+    let c32 = Complex::cis(std::f32::consts::FRAC_PI_4);
+    let expected = std::f32::consts::FRAC_1_SQRT_2;
+    assert!((c32.re - expected).abs() < 1e-6);
+    assert!((c32.im - expected).abs() < 1e-6);
+    assert!((c32.abs() - 1.0f32).abs() < 1e-6);
+}

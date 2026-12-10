@@ -835,6 +835,20 @@ pub trait PivotNorm: Field {
     fn pivot_tol() -> f64;
 }
 
+/// Compile-time additive and multiplicative identity constants for [`Ring`] types.
+pub trait RingConsts: Ring {
+    /// Additive identity `0`.
+    const ZERO: Self;
+    /// Multiplicative identity `1`.
+    const ONE: Self;
+}
+
+/// Compile-time negative unit constant for [`SignedRing`] types.
+pub trait SignedRingConsts: SignedRing + RingConsts {
+    /// Negative multiplicative identity `-1`.
+    const NEG_ONE: Self;
+}
+
 /// Real floating-point field (`f32`, `f64`) supporting numerical linear algebra
 /// decompositions ([`crate::Cholesky`], [`crate::Qr`], [`crate::SymmetricEigen`], [`crate::Svd`]).
 pub trait Float: PivotNorm + PartialOrd {
@@ -856,6 +870,12 @@ pub trait Float: PivotNorm + PartialOrd {
     /// Cosine in radians.
     #[must_use]
     fn cos(self) -> Self;
+    /// Simultaneously computes `(sin(self), cos(self))` in radians.
+    #[inline]
+    #[must_use]
+    fn sin_cos(self) -> (Self, Self) {
+        (self.sin(), self.cos())
+    }
     /// Four-quadrant arctangent `atan2(self, other)`.
     #[must_use]
     fn atan2(self, other: Self) -> Self;
@@ -905,8 +925,48 @@ macro_rules! impl_signed_int {
     };
 }
 
+macro_rules! impl_ring_consts_int {
+    ($($t:ty),*) => {
+        $(
+            impl RingConsts for $t {
+                const ZERO: Self = 0;
+                const ONE: Self = 1;
+            }
+        )*
+    };
+}
+
+macro_rules! impl_signed_ring_consts_int {
+    ($($t:ty),*) => {
+        $(
+            impl SignedRingConsts for $t {
+                const NEG_ONE: Self = -1;
+            }
+        )*
+    };
+}
+
 impl_scalar_ring_int!(i8, i16, i128, isize, u8, u16, u32, u64, u128, usize);
 impl_signed_int!(i8, i16, i32, i64, i128, isize);
+impl_ring_consts_int!(
+    i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
+);
+impl_signed_ring_consts_int!(i8, i16, i32, i64, i128, isize);
+
+impl RingConsts for f32 {
+    const ZERO: Self = 0.0;
+    const ONE: Self = 1.0;
+}
+impl SignedRingConsts for f32 {
+    const NEG_ONE: Self = -1.0;
+}
+impl RingConsts for f64 {
+    const ZERO: Self = 0.0;
+    const ONE: Self = 1.0;
+}
+impl SignedRingConsts for f64 {
+    const NEG_ONE: Self = -1.0;
+}
 
 impl Scalar for i32 {}
 impl Scalar for i64 {}
@@ -964,6 +1024,10 @@ impl Float for f32 {
     #[inline]
     fn cos(self) -> Self {
         f32::cos(self)
+    }
+    #[inline]
+    fn sin_cos(self) -> (Self, Self) {
+        f32::sin_cos(self)
     }
     #[inline]
     fn atan2(self, other: Self) -> Self {
@@ -1033,6 +1097,10 @@ impl Float for f64 {
     #[inline]
     fn cos(self) -> Self {
         f64::cos(self)
+    }
+    #[inline]
+    fn sin_cos(self) -> (Self, Self) {
+        f64::sin_cos(self)
     }
     #[inline]
     fn atan2(self, other: Self) -> Self {
