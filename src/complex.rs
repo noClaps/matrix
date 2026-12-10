@@ -138,6 +138,25 @@ impl<T: Ring> MulAssign for Complex<T> {
     }
 }
 
+impl<T: Ring> Mul<T> for Complex<T> {
+    type Output = Self;
+    #[inline]
+    fn mul(self, rhs: T) -> Self::Output {
+        Self {
+            re: self.re * rhs,
+            im: self.im * rhs,
+        }
+    }
+}
+
+impl<T: Ring> MulAssign<T> for Complex<T> {
+    #[inline]
+    fn mul_assign(&mut self, rhs: T) {
+        self.re *= rhs;
+        self.im *= rhs;
+    }
+}
+
 impl<T: Neg<Output = T>> Neg for Complex<T> {
     type Output = Self;
     #[inline]

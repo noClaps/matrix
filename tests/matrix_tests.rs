@@ -1566,3 +1566,53 @@ fn test_complex_from_real_scalars() {
         Complex::new(Mod97::new(11), Mod97::zero())
     );
 }
+
+#[test]
+fn test_complex_mul_real_scalars() {
+    // Unsuffixed literals infer default integer (i32) and float (f64) types.
+    assert_eq!(Complex::new(2, -3) * 4, Complex::new(8i32, -12));
+    assert_eq!(Complex::new(1.5, -2.0) * 3.0, Complex::new(4.5f64, -6.0));
+
+    // Signed integer types.
+    assert_eq!(Complex::new(2i8, -3) * -2i8, Complex::new(-4i8, 6));
+    assert_eq!(Complex::new(2i16, -3) * -2i16, Complex::new(-4i16, 6));
+    assert_eq!(Complex::new(2i32, -3) * -2i32, Complex::new(-4i32, 6));
+    assert_eq!(Complex::new(2i64, -3) * -2i64, Complex::new(-4i64, 6));
+    assert_eq!(Complex::new(2i128, -3) * -2i128, Complex::new(-4i128, 6));
+    assert_eq!(Complex::new(2isize, -3) * -2isize, Complex::new(-4isize, 6));
+
+    // Unsigned integer types.
+    assert_eq!(Complex::new(2u8, 3) * 4u8, Complex::new(8u8, 12));
+    assert_eq!(Complex::new(2u16, 3) * 4u16, Complex::new(8u16, 12));
+    assert_eq!(Complex::new(2u32, 3) * 4u32, Complex::new(8u32, 12));
+    assert_eq!(Complex::new(2u64, 3) * 4u64, Complex::new(8u64, 12));
+    assert_eq!(Complex::new(2u128, 3) * 4u128, Complex::new(8u128, 12));
+    assert_eq!(Complex::new(2usize, 3) * 4usize, Complex::new(8usize, 12));
+
+    // Floating-point types.
+    assert_eq!(
+        Complex::new(1.5f32, -2.5) * 2.0f32,
+        Complex::new(3.0f32, -5.0)
+    );
+    assert_eq!(
+        Complex::new(1.5f64, -2.5) * -2.0f64,
+        Complex::new(-3.0f64, 5.0)
+    );
+
+    // MulAssign with integer, float, and custom Ring scalars.
+    let mut zi = Complex::new(3i32, -4);
+    zi *= -2;
+    assert_eq!(zi, Complex::new(-6, 8));
+
+    let mut zf = Complex::new(1.25f64, -0.5);
+    zf *= 4.0;
+    assert_eq!(zf, Complex::new(5.0, -2.0));
+
+    let mut zm = Complex::new(Mod97::new(10), Mod97::new(20));
+    assert_eq!(
+        zm * Mod97::new(5),
+        Complex::new(Mod97::new(50), Mod97::new(3))
+    );
+    zm *= Mod97::new(5);
+    assert_eq!(zm, Complex::new(Mod97::new(50), Mod97::new(3)));
+}
