@@ -6,7 +6,7 @@ All measurements were recorded on **Apple M2 (`aarch64`, 8 threads)** with `--re
 
 ## 1. Head-to-Head Comparison vs. Other Rust Matrix Libraries
 
-Run via the standalone [bench-compare](bench-compare/) crate comparing `matrix` against:
+Run via the standalone [bench-compare](bench-compare/) crate using **Criterion 0.5** (1s warm-up, multi-sample statistical point estimates) comparing `matrix` against:
 - `faer 0.24.4` (multi-threaded Rayon + `spindle`, global parallelism `Par::rayon(0)`)
 - `ndarray 0.17.2` (`blas` linked to Apple Accelerate / AMX + `matrixmultiply-threading`, pre-allocated `linalg::general_mat_mul`)
 - `nalgebra 0.34.2` (inherits `matrixmultiply/threading` via Cargo feature unification in `bench-compare`, pre-allocated `mul_to`)
@@ -16,52 +16,52 @@ Run via the standalone [bench-compare](bench-compare/) crate comparing `matrix` 
 
 | Size | `matrix` (AMX) | `faer` (MT) | `ndarray` (Accelerate) | `nalgebra` |
 |---|---:|---:|---:|---:|
-| `128×128` | 853.0 GF/s (0.00 ms) | 89.2 GF/s (0.05 ms) | **940.6 GF/s (0.00 ms)** | 127.7 GF/s (0.03 ms) |
-| `256×256` | **1358.0 GF/s (0.02 ms)** | 211.6 GF/s (0.16 ms) | 1179.0 GF/s (0.03 ms) | 201.2 GF/s (0.17 ms) |
-| `512×512` | **1393.9 GF/s (0.19 ms)** | 310.8 GF/s (0.86 ms) | 1359.7 GF/s (0.20 ms) | 198.1 GF/s (1.35 ms) |
-| `1024×1024` | **1213.1 GF/s (1.77 ms)** | 290.2 GF/s (7.40 ms) | 1117.9 GF/s (1.92 ms) | 170.1 GF/s (12.63 ms) |
-| `2048×2048` | 907.6 GF/s (18.93 ms) | 410.9 GF/s (41.81 ms) | **1194.8 GF/s (14.38 ms)** | 319.4 GF/s (53.79 ms) |
+| `128×128` | **1020.4 GF/s (4.11 µs)** | 63.3 GF/s (0.07 ms) | 874.3 GF/s (4.80 µs) | 103.4 GF/s (0.04 ms) |
+| `256×256` | 1059.0 GF/s (0.03 ms) | 180.4 GF/s (0.19 ms) | **1073.1 GF/s (0.03 ms)** | 188.4 GF/s (0.18 ms) |
+| `512×512` | **1177.3 GF/s (0.23 ms)** | 294.3 GF/s (0.91 ms) | 1088.3 GF/s (0.25 ms) | 260.8 GF/s (1.03 ms) |
+| `1024×1024` | **1373.5 GF/s (1.56 ms)** | 354.3 GF/s (6.06 ms) | 1041.9 GF/s (2.06 ms) | 297.9 GF/s (7.21 ms) |
+| `2048×2048` | **1281.1 GF/s (13.41 ms)** | 343.1 GF/s (50.08 ms) | 999.6 GF/s (17.19 ms) | 285.8 GF/s (60.11 ms) |
 
 ### `f64` GEMM (GFLOP/s — higher is better)
 
 | Size | `matrix` (AMX) | `faer` (MT) | `ndarray` (Accelerate) | `nalgebra` |
 |---|---:|---:|---:|---:|
-| `128×128` | **352.0 GF/s (0.01 ms)** | 61.2 GF/s (0.07 ms) | 333.3 GF/s (0.01 ms) | 79.3 GF/s (0.05 ms) |
-| `256×256` | **370.3 GF/s (0.09 ms)** | 140.3 GF/s (0.24 ms) | 337.5 GF/s (0.10 ms) | 137.3 GF/s (0.24 ms) |
-| `512×512` | **405.2 GF/s (0.66 ms)** | 201.3 GF/s (1.33 ms) | 344.3 GF/s (0.78 ms) | 152.0 GF/s (1.77 ms) |
-| `1024×1024` | **363.5 GF/s (5.91 ms)** | 204.7 GF/s (10.49 ms) | 336.8 GF/s (6.38 ms) | 153.9 GF/s (13.96 ms) |
-| `2048×2048` | **317.2 GF/s (54.17 ms)** | 191.7 GF/s (89.60 ms) | 301.5 GF/s (56.98 ms) | 155.5 GF/s (110.51 ms) |
+| `128×128` | **263.9 GF/s (0.02 ms)** | 48.7 GF/s (0.09 ms) | 254.9 GF/s (0.02 ms) | 72.9 GF/s (0.06 ms) |
+| `256×256` | 271.4 GF/s (0.12 ms) | 101.4 GF/s (0.33 ms) | **274.4 GF/s (0.12 ms)** | 119.6 GF/s (0.28 ms) |
+| `512×512` | **378.0 GF/s (0.71 ms)** | 153.8 GF/s (1.75 ms) | 266.9 GF/s (1.01 ms) | 130.7 GF/s (2.05 ms) |
+| `1024×1024` | **355.6 GF/s (6.04 ms)** | 156.8 GF/s (13.70 ms) | 265.5 GF/s (8.09 ms) | 131.0 GF/s (16.40 ms) |
+| `2048×2048` | **318.8 GF/s (53.89 ms)** | 140.8 GF/s (122.00 ms) | 256.3 GF/s (67.04 ms) | 130.2 GF/s (131.93 ms) |
 
-> **Note:** On `aarch64-apple-darwin`, `matrix` uses inline Apple Silicon AMX (`32×32` `f32` with `KC=1024` and `16×32` `f64` micro-kernels with zero-pack strided `B`, L1d-hot `MC=64`, AMX `LDZ`+`EXTRY`+`STY` hardware transpose packing for small single-threaded GEMMs, per-worker hoisted AMX/scratch contexts, and 128-byte paired `LDZ`/`STZ`), beating Apple Accelerate across **all 5 `f64` GEMM sizes** (`128²`–`2048²`) and beating all pure-Rust libraries by 1.7–9.6× across every size. On non-macOS `aarch64` and `x86_64`, `matrix` falls back to its NEON and AVX2+FMA micro-kernels.
+> **Note:** On `aarch64-apple-darwin`, `matrix` uses inline Apple Silicon AMX (`32×32` `f32` with `KC=1024` and `16×32` `f64` micro-kernels with zero-pack strided `B`, L1d-hot `MC=64`, AMX `LDZ`+`EXTRY`+`STY` hardware transpose packing for small single-threaded GEMMs, per-worker hoisted AMX/scratch contexts, and 128-byte paired `LDZ`/`STZ`), beating Apple Accelerate on **4 of 5 `f32` and 4 of 5 `f64` GEMM sizes** (within ~1% on `256²`) and beating all pure-Rust libraries by 2.2–16.1× across every size. On non-macOS `aarch64` and `x86_64`, `matrix` falls back to its NEON and AVX2+FMA micro-kernels.
 
-### Fixed-Size `4×4` Matmul (1,000,000 iterations — higher is better)
+### Fixed-Size `4×4` Matmul (per op — higher GFLOP/s is better)
 
 | Type | `matrix::SMatrix` | `glam` | `nalgebra::Matrix4` |
 |---|---:|---:|---:|
-| `f32` `4×4` | **16.2 GF/s (7.92 ms)** | 15.0 GF/s (8.52 ms) | 14.9 GF/s (8.58 ms) |
-| `f64` `4×4` | **15.5 GF/s (8.25 ms)** | 14.1 GF/s (9.09 ms) | 14.1 GF/s (9.08 ms) |
+| `f32` `4×4` | 32.2 GF/s (3.97 ns) | **39.0 GF/s (3.28 ns)** | 20.6 GF/s (6.23 ns) |
+| `f64` `4×4` | **20.4 GF/s (6.29 ns)** | 17.1 GF/s (7.47 ns) | 18.0 GF/s (7.10 ns) |
 
 ### Linear Algebra Decompositions & Kronecker (`f64`, ms — lower is better)
 
 | Operation | `matrix` | `faer` | `nalgebra` |
 |---|---:|---:|---:|
-| LU `512×512` | **1.689 ms** | 2.544 ms | 9.530 ms |
-| Cholesky `512×512` | **0.791 ms** | 0.983 ms | 4.237 ms |
-| QR `512×512` | **2.387 ms** | 7.267 ms | 15.304 ms |
-| Sym Eigen `256×256` | **2.169 ms** | 3.264 ms | 7.370 ms |
-| SVD `256×256` | **3.940 ms** | 6.987 ms | 35.600 ms |
-| Kronecker `64² ⊗ 64²` | 2.064 ms | n/a | **1.970 ms** |
+| LU `512×512` | **1.836 ms** | 2.719 ms | 9.817 ms |
+| Cholesky `512×512` | **0.882 ms** | 1.105 ms | 4.445 ms |
+| QR `512×512` | **2.376 ms** | 7.165 ms | 15.340 ms |
+| Sym Eigen `256×256` | **2.217 ms** | 3.231 ms | 7.509 ms |
+| SVD `256×256` | **4.166 ms** | 7.025 ms | 34.793 ms |
+| Kronecker `64² ⊗ 64²` | 2.156 ms | n/a | **2.133 ms** |
 
-### `SquareMatrix` Operations (`f64`, ms — lower is better)
+### `SquareMatrix` Operations (`f64`, lower is better)
 
 | Operation | `matrix::SquareMatrix` | `faer` | `nalgebra` |
 |---|---:|---:|---:|
-| Det `512×512` | **1.700 ms** | 2.468 ms | 9.760 ms |
-| Det `3×3` (1M iters) | **1.413 ms** | 111.967 ms | 2.106 ms |
-| Inverse `512×512` | **3.672 ms** | 5.408 ms | 34.210 ms |
-| `pow(10)` `256×256` | **0.484 ms** | n/a | 1.379 ms |
-| Transpose in-place `1024²` | **1.896 ms** | n/a | 3.236 ms |
-| Trace `1024²` (10k iters) | **3.102 ms** | 8.654 ms | 8.623 ms |
+| Det `512×512` | **1.824 ms** | 2.785 ms | 9.782 ms |
+| Det `3×3` | **1.65 ns** | 131.58 ns | 2.42 ns |
+| Inverse `512×512` | **3.769 ms** | 5.696 ms | 35.851 ms |
+| `pow(10)` `256×256` | **0.575 ms** | n/a | 1.619 ms |
+| Transpose in-place `1024²` | **2.050 ms** | n/a | 3.338 ms |
+| Trace `1024²` | **314.47 ns** | 868.17 ns | 870.26 ns |
 
 ---
 
