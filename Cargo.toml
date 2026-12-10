@@ -3,9 +3,10 @@ name = "matrix"
 version = "0.1.0"
 edition = "2024"
 readme = "README.md"
-description = "High-performance, zero-dependency generic matrix and linear algebra library in Rust"
+description = "High-performance generic matrix and linear algebra library in Rust"
 
 [dependencies]
+num-complex = "0.4"
 
 [profile.release]
 opt-level = 3

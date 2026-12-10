@@ -157,7 +157,7 @@ pub mod thread_pool;
 pub mod traits;
 pub mod view;
 
-pub use complex::Complex;
+pub use complex::*;
 pub use error::{MatrixError, Result};
 pub use gemm::{gemm_views, matmul_views};
 pub use linalg::{Cholesky, Lu, Qr, Svd, SymmetricEigen};
@@ -168,5 +168,5 @@ pub use ops::{Axis, broadcast_shape, kronecker_views};
 pub use square_matrix::SquareMatrix;
 pub use static_matrix::SMatrix;
 pub use thread_pool::{ThreadPool, global_pool};
-pub use traits::{Field, Float, PivotNorm, Ring, RingConsts, Scalar, SignedRing, SignedRingConsts};
+pub use traits::{Field, Float, PivotNorm, Ring, Scalar, SignedRing};
 pub use view::{MatrixView, MatrixViewMut};

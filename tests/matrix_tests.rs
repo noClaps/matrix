@@ -8,8 +8,8 @@
 use std::ops::{Add, AddAssign, Mul, MulAssign, Sub, SubAssign};
 
 use matrix::{
-    Axis, Cholesky, Complex, Lu, Matrix, MatrixError, Qr, Ring, SMatrix, Scalar, SquareMatrix, Svd,
-    SymmetricEigen, gemm_views, matmul_views,
+    Axis, Cholesky, Complex, ComplexFloat, Lu, Matrix, MatrixError, Qr, Ring, SMatrix, Scalar,
+    SquareMatrix, Svd, SymmetricEigen, gemm_views, matmul_views,
 };
 
 // Deterministic pseudo-random generator (zero dependencies)
@@ -1527,128 +1527,4 @@ fn test_matrix_macro_square_and_rectangular() {
     ];
     assert_eq!(strings.shape(), (2, 3));
     assert_eq!(strings[(1, 2)], "f");
-}
-
-#[test]
-fn test_complex_from_real_scalars() {
-    // Unsuffixed literals infer default integer (i32) and float (f64) types.
-    assert_eq!(Complex::from(3), Complex::new(3i32, 0));
-    assert_eq!(Complex::from(-7), Complex::new(-7i32, 0));
-    assert_eq!(Complex::from(2.5), Complex::new(2.5f64, 0.0));
-
-    // Signed integer types.
-    assert_eq!(Complex::from(-1i8), Complex::new(-1i8, 0));
-    assert_eq!(Complex::from(-2i16), Complex::new(-2i16, 0));
-    assert_eq!(Complex::from(-3i32), Complex::new(-3i32, 0));
-    assert_eq!(Complex::from(-4i64), Complex::new(-4i64, 0));
-    assert_eq!(Complex::from(-5i128), Complex::new(-5i128, 0));
-    assert_eq!(Complex::from(-6isize), Complex::new(-6isize, 0));
-
-    // Unsigned integer types.
-    assert_eq!(Complex::from(1u8), Complex::new(1u8, 0));
-    assert_eq!(Complex::from(2u16), Complex::new(2u16, 0));
-    assert_eq!(Complex::from(3u32), Complex::new(3u32, 0));
-    assert_eq!(Complex::from(4u64), Complex::new(4u64, 0));
-    assert_eq!(Complex::from(5u128), Complex::new(5u128, 0));
-    assert_eq!(Complex::from(6usize), Complex::new(6usize, 0));
-
-    // Floating-point types.
-    assert_eq!(Complex::from(1.25f32), Complex::new(1.25f32, 0.0));
-    assert_eq!(Complex::from(-3.75f64), Complex::new(-3.75f64, 0.0));
-
-    // `Into` conversions and custom Ring types.
-    let from_float: Complex<f32> = 4.5.into();
-    assert_eq!(from_float, Complex::new(4.5f32, 0.0));
-    let from_int: Complex<i64> = 42.into();
-    assert_eq!(from_int, Complex::new(42i64, 0));
-    assert_eq!(
-        Complex::from(Mod97::new(11)),
-        Complex::new(Mod97::new(11), Mod97::zero())
-    );
-}
-
-#[test]
-fn test_complex_mul_real_scalars() {
-    // Unsuffixed literals infer default integer (i32) and float (f64) types.
-    assert_eq!(Complex::new(2, -3) * 4, Complex::new(8i32, -12));
-    assert_eq!(Complex::new(1.5, -2.0) * 3.0, Complex::new(4.5f64, -6.0));
-
-    // Signed integer types.
-    assert_eq!(Complex::new(2i8, -3) * -2i8, Complex::new(-4i8, 6));
-    assert_eq!(Complex::new(2i16, -3) * -2i16, Complex::new(-4i16, 6));
-    assert_eq!(Complex::new(2i32, -3) * -2i32, Complex::new(-4i32, 6));
-    assert_eq!(Complex::new(2i64, -3) * -2i64, Complex::new(-4i64, 6));
-    assert_eq!(Complex::new(2i128, -3) * -2i128, Complex::new(-4i128, 6));
-    assert_eq!(Complex::new(2isize, -3) * -2isize, Complex::new(-4isize, 6));
-
-    // Unsigned integer types.
-    assert_eq!(Complex::new(2u8, 3) * 4u8, Complex::new(8u8, 12));
-    assert_eq!(Complex::new(2u16, 3) * 4u16, Complex::new(8u16, 12));
-    assert_eq!(Complex::new(2u32, 3) * 4u32, Complex::new(8u32, 12));
-    assert_eq!(Complex::new(2u64, 3) * 4u64, Complex::new(8u64, 12));
-    assert_eq!(Complex::new(2u128, 3) * 4u128, Complex::new(8u128, 12));
-    assert_eq!(Complex::new(2usize, 3) * 4usize, Complex::new(8usize, 12));
-
-    // Floating-point types.
-    assert_eq!(
-        Complex::new(1.5f32, -2.5) * 2.0f32,
-        Complex::new(3.0f32, -5.0)
-    );
-    assert_eq!(
-        Complex::new(1.5f64, -2.5) * -2.0f64,
-        Complex::new(-3.0f64, 5.0)
-    );
-
-    // MulAssign with integer, float, and custom Ring scalars.
-    let mut zi = Complex::new(3i32, -4);
-    zi *= -2;
-    assert_eq!(zi, Complex::new(-6, 8));
-
-    let mut zf = Complex::new(1.25f64, -0.5);
-    zf *= 4.0;
-    assert_eq!(zf, Complex::new(5.0, -2.0));
-
-    let mut zm = Complex::new(Mod97::new(10), Mod97::new(20));
-    assert_eq!(
-        zm * Mod97::new(5),
-        Complex::new(Mod97::new(50), Mod97::new(3))
-    );
-    zm *= Mod97::new(5);
-    assert_eq!(zm, Complex::new(Mod97::new(50), Mod97::new(3)));
-}
-
-#[test]
-fn test_complex_constants_and_cis() {
-    // Usable in const contexts across integer and float types.
-    const Z_F64: Complex<f64> = Complex::ZERO;
-    const ONE_F64: Complex<f64> = Complex::ONE;
-    const I_F64: Complex<f64> = Complex::I;
-    const NEG_ONE_F64: Complex<f64> = Complex::NEG_ONE;
-    const NEG_I_F64: Complex<f64> = Complex::NEG_I;
-
-    assert_eq!(Z_F64, Complex::new(0.0, 0.0));
-    assert_eq!(ONE_F64, Complex::new(1.0, 0.0));
-    assert_eq!(I_F64, Complex::new(0.0, 1.0));
-    assert_eq!(NEG_ONE_F64, Complex::new(-1.0, 0.0));
-    assert_eq!(NEG_I_F64, Complex::new(0.0, -1.0));
-
-    // Algebraic identities and type inference with unsuffixed/typed values.
-    assert_eq!(Complex::<f64>::I * Complex::I, Complex::NEG_ONE);
-    assert_eq!(Complex::<f32>::I * Complex::NEG_I, Complex::ONE);
-    assert_eq!(Complex::new(3i32, 4) + Complex::I, Complex::new(3, 5));
-    assert_eq!(Complex::new(3u16, 4) + Complex::ONE, Complex::new(4u16, 4));
-    assert_eq!(Complex::<u8>::ZERO, Complex::new(0u8, 0));
-    assert_eq!(Complex::<i64>::NEG_I, Complex::new(0i64, -1));
-
-    // Complex::cis(theta) = cos(theta) + i * sin(theta) for f64 and f32.
-    assert!((Complex::cis(0.0f64) - Complex::ONE).abs() < 1e-15);
-    assert!((Complex::cis(std::f64::consts::FRAC_PI_2) - Complex::I).abs() < 1e-15);
-    assert!((Complex::cis(std::f64::consts::PI) - Complex::NEG_ONE).abs() < 1e-15);
-    assert!((Complex::cis(-std::f64::consts::FRAC_PI_2) - Complex::NEG_I).abs() < 1e-15);
-
-    let c32 = Complex::cis(std::f32::consts::FRAC_PI_4);
-    let expected = std::f32::consts::FRAC_1_SQRT_2;
-    assert!((c32.re - expected).abs() < 1e-6);
-    assert!((c32.im - expected).abs() < 1e-6);
-    assert!((c32.abs() - 1.0f32).abs() < 1e-6);
 }

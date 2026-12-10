@@ -731,19 +731,27 @@ pub trait Ring:
             let b_row = &b_packed[p * nr..p * nr + nr_eff];
             for (acc_row, &ai) in acc.iter_mut().take(mr_eff).zip(a_row) {
                 for (acc_cell, &bj) in acc_row.iter_mut().take(nr_eff).zip(b_row) {
-                    *acc_cell = ai * bj + *acc_cell;
+                    acc_cell.re += ai.re * bj.re - ai.im * bj.im;
+                    acc_cell.im += ai.re * bj.im + ai.im * bj.re;
                 }
             }
         }
-        let beta_zero = beta.is_zero();
+        let beta_zero = beta.re.is_zero() && beta.im.is_zero();
         for (i, acc_row) in acc.iter().take(mr_eff).enumerate() {
             for (j, &acc_cell) in acc_row.iter().take(nr_eff).enumerate() {
-                let prod = alpha * acc_cell;
+                let prod = Complex::new(
+                    alpha.re * acc_cell.re - alpha.im * acc_cell.im,
+                    alpha.re * acc_cell.im + alpha.im * acc_cell.re,
+                );
                 let cell = c.get_mut(i, j);
                 if beta_zero {
                     *cell = prod;
                 } else {
-                    *cell = beta * *cell + prod;
+                    let cur = *cell;
+                    *cell = Complex::new(
+                        beta.re * cur.re - beta.im * cur.im + prod.re,
+                        beta.re * cur.im + beta.im * cur.re + prod.im,
+                    );
                 }
             }
         }
@@ -835,20 +843,6 @@ pub trait PivotNorm: Field {
     fn pivot_tol() -> f64;
 }
 
-/// Compile-time additive and multiplicative identity constants for [`Ring`] types.
-pub trait RingConsts: Ring {
-    /// Additive identity `0`.
-    const ZERO: Self;
-    /// Multiplicative identity `1`.
-    const ONE: Self;
-}
-
-/// Compile-time negative unit constant for [`SignedRing`] types.
-pub trait SignedRingConsts: SignedRing + RingConsts {
-    /// Negative multiplicative identity `-1`.
-    const NEG_ONE: Self;
-}
-
 /// Real floating-point field (`f32`, `f64`) supporting numerical linear algebra
 /// decompositions ([`crate::Cholesky`], [`crate::Qr`], [`crate::SymmetricEigen`], [`crate::Svd`]).
 pub trait Float: PivotNorm + PartialOrd {
@@ -925,48 +919,8 @@ macro_rules! impl_signed_int {
     };
 }
 
-macro_rules! impl_ring_consts_int {
-    ($($t:ty),*) => {
-        $(
-            impl RingConsts for $t {
-                const ZERO: Self = 0;
-                const ONE: Self = 1;
-            }
-        )*
-    };
-}
-
-macro_rules! impl_signed_ring_consts_int {
-    ($($t:ty),*) => {
-        $(
-            impl SignedRingConsts for $t {
-                const NEG_ONE: Self = -1;
-            }
-        )*
-    };
-}
-
 impl_scalar_ring_int!(i8, i16, i128, isize, u8, u16, u32, u64, u128, usize);
 impl_signed_int!(i8, i16, i32, i64, i128, isize);
-impl_ring_consts_int!(
-    i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
-);
-impl_signed_ring_consts_int!(i8, i16, i32, i64, i128, isize);
-
-impl RingConsts for f32 {
-    const ZERO: Self = 0.0;
-    const ONE: Self = 1.0;
-}
-impl SignedRingConsts for f32 {
-    const NEG_ONE: Self = -1.0;
-}
-impl RingConsts for f64 {
-    const ZERO: Self = 0.0;
-    const ONE: Self = 1.0;
-}
-impl SignedRingConsts for f64 {
-    const NEG_ONE: Self = -1.0;
-}
 
 impl Scalar for i32 {}
 impl Scalar for i64 {}
