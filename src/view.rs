@@ -22,7 +22,7 @@
 //! ```
 
 use std::fmt;
-use std::ops::{Index, IndexMut, Range};
+use std::ops::{Index, IndexMut, Mul, MulAssign, Range};
 
 use crate::error::{MatrixError, Result};
 use crate::matrix::Matrix;
@@ -335,6 +335,34 @@ impl<T: Ring> MatrixView<'_, T> {
         crate::ops::kronecker_views(*self, rhs)
     }
 
+    /// Scalar multiplication `alpha * self`, returning an owned contiguous [`Matrix<T>`].
+    #[must_use]
+    pub fn scale(&self, alpha: T) -> Matrix<T> {
+        if self.is_empty() {
+            return Matrix::zeros(self.rows, self.cols);
+        }
+        let mut out = vec![T::zero(); self.rows * self.cols];
+        if let Some(sl) = self.as_contiguous_slice() {
+            T::scale_contiguous(alpha, sl, &mut out);
+        } else if self.col_stride == 1 {
+            for r in 0..self.rows {
+                let src_start = self.offset + r * self.row_stride;
+                let src_row = &self.data[src_start..src_start + self.cols];
+                let dst_row = &mut out[r * self.cols..(r + 1) * self.cols];
+                T::scale_contiguous(alpha, src_row, dst_row);
+            }
+        } else {
+            for r in 0..self.rows {
+                let row_base = self.offset + r * self.row_stride;
+                let dst_row = &mut out[r * self.cols..(r + 1) * self.cols];
+                for (c, cell) in dst_row.iter_mut().enumerate() {
+                    *cell = alpha * self.data[row_base + c * self.col_stride];
+                }
+            }
+        }
+        Matrix::from_vec_unchecked(self.rows, self.cols, out)
+    }
+
     /// Trace (sum of diagonal elements) for square views.
     ///
     /// # Errors
@@ -367,6 +395,75 @@ impl<T> Index<(usize, usize)> for MatrixView<'_, T> {
         &self.data[self.offset + r * self.row_stride + c * self.col_stride]
     }
 }
+
+impl<T: Ring> Mul<T> for MatrixView<'_, T> {
+    type Output = Matrix<T>;
+    #[inline]
+    fn mul(self, scalar: T) -> Matrix<T> {
+        self.scale(scalar)
+    }
+}
+
+impl<T: Ring> Mul<T> for &MatrixView<'_, T> {
+    type Output = Matrix<T>;
+    #[inline]
+    fn mul(self, scalar: T) -> Matrix<T> {
+        self.scale(scalar)
+    }
+}
+
+macro_rules! impl_left_scalar_mul_view {
+    ($($t:ty),* $(,)?) => {
+        $(
+            impl Mul<MatrixView<'_, $t>> for $t {
+                type Output = Matrix<$t>;
+                #[inline]
+                fn mul(self, rhs: MatrixView<'_, $t>) -> Matrix<$t> {
+                    rhs.scale(self)
+                }
+            }
+
+            impl Mul<&MatrixView<'_, $t>> for $t {
+                type Output = Matrix<$t>;
+                #[inline]
+                fn mul(self, rhs: &MatrixView<'_, $t>) -> Matrix<$t> {
+                    rhs.scale(self)
+                }
+            }
+        )*
+    };
+}
+
+impl_left_scalar_mul_view!(
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    f32,
+    f64,
+    crate::complex::Complex<i8>,
+    crate::complex::Complex<i16>,
+    crate::complex::Complex<i32>,
+    crate::complex::Complex<i64>,
+    crate::complex::Complex<i128>,
+    crate::complex::Complex<isize>,
+    crate::complex::Complex<u8>,
+    crate::complex::Complex<u16>,
+    crate::complex::Complex<u32>,
+    crate::complex::Complex<u64>,
+    crate::complex::Complex<u128>,
+    crate::complex::Complex<usize>,
+    crate::complex::Complex<f32>,
+    crate::complex::Complex<f64>,
+);
 
 impl<T: PartialEq> PartialEq for MatrixView<'_, T> {
     fn eq(&self, other: &Self) -> bool {
@@ -622,6 +719,40 @@ impl<'a, T> MatrixViewMut<'a, T> {
                 }
             }
         }
+    }
+}
+
+impl<T: Ring> MatrixViewMut<'_, T> {
+    /// In-place scalar multiplication `self *= alpha`.
+    pub fn scale_in_place(&mut self, alpha: T) {
+        if let Some(sl) = self.as_contiguous_slice_mut() {
+            for x in sl {
+                *x *= alpha;
+            }
+            return;
+        }
+        if self.col_stride == 1 {
+            for r in 0..self.rows {
+                let start = self.offset + r * self.row_stride;
+                for x in &mut self.data[start..start + self.cols] {
+                    *x *= alpha;
+                }
+            }
+        } else {
+            for r in 0..self.rows {
+                let base = self.offset + r * self.row_stride;
+                for c in 0..self.cols {
+                    self.data[base + c * self.col_stride] *= alpha;
+                }
+            }
+        }
+    }
+}
+
+impl<T: Ring> MulAssign<T> for MatrixViewMut<'_, T> {
+    #[inline]
+    fn mul_assign(&mut self, scalar: T) {
+        self.scale_in_place(scalar);
     }
 }
 

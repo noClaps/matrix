@@ -5,7 +5,7 @@
 //! tight inner loops where heap allocation overhead would dominate.
 
 use std::fmt;
-use std::ops::{Add, AddAssign, Index, IndexMut, Mul, Neg, Sub, SubAssign};
+use std::ops::{Add, AddAssign, Index, IndexMut, Mul, MulAssign, Neg, Sub, SubAssign};
 
 use crate::error::{MatrixError, Result};
 use crate::matrix::Matrix;
@@ -203,12 +203,18 @@ impl<T: Ring, const R: usize, const C: usize> SMatrix<T, R, C> {
     #[must_use]
     pub fn scale(&self, alpha: T) -> Self {
         let mut out = *self;
-        for row in &mut out.data {
+        out.scale_in_place(alpha);
+        out
+    }
+
+    /// In-place scalar multiplication `self *= alpha`.
+    #[inline]
+    pub fn scale_in_place(&mut self, alpha: T) {
+        for row in &mut self.data {
             for cell in row {
                 *cell *= alpha;
             }
         }
-        out
     }
 
     /// Returns the Frobenius / Euclidean inner product `sum_{r,c} self[r,c] * rhs[r,c]`.
@@ -574,6 +580,84 @@ impl<T: Ring, const R: usize, const K: usize, const C: usize> Mul<SMatrix<T, K, 
         self.matmul(&rhs)
     }
 }
+
+impl<T: Ring, const R: usize, const C: usize> Mul<T> for SMatrix<T, R, C> {
+    type Output = Self;
+    #[inline]
+    fn mul(mut self, scalar: T) -> Self {
+        self.scale_in_place(scalar);
+        self
+    }
+}
+
+impl<T: Ring, const R: usize, const C: usize> Mul<T> for &SMatrix<T, R, C> {
+    type Output = SMatrix<T, R, C>;
+    #[inline]
+    fn mul(self, scalar: T) -> SMatrix<T, R, C> {
+        self.scale(scalar)
+    }
+}
+
+impl<T: Ring, const R: usize, const C: usize> MulAssign<T> for SMatrix<T, R, C> {
+    #[inline]
+    fn mul_assign(&mut self, scalar: T) {
+        self.scale_in_place(scalar);
+    }
+}
+
+macro_rules! impl_left_scalar_mul_smatrix {
+    ($($t:ty),* $(,)?) => {
+        $(
+            impl<const R: usize, const C: usize> Mul<SMatrix<$t, R, C>> for $t {
+                type Output = SMatrix<$t, R, C>;
+                #[inline]
+                fn mul(self, mut rhs: SMatrix<$t, R, C>) -> SMatrix<$t, R, C> {
+                    rhs.scale_in_place(self);
+                    rhs
+                }
+            }
+
+            impl<const R: usize, const C: usize> Mul<&SMatrix<$t, R, C>> for $t {
+                type Output = SMatrix<$t, R, C>;
+                #[inline]
+                fn mul(self, rhs: &SMatrix<$t, R, C>) -> SMatrix<$t, R, C> {
+                    rhs.scale(self)
+                }
+            }
+        )*
+    };
+}
+
+impl_left_scalar_mul_smatrix!(
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    f32,
+    f64,
+    crate::complex::Complex<i8>,
+    crate::complex::Complex<i16>,
+    crate::complex::Complex<i32>,
+    crate::complex::Complex<i64>,
+    crate::complex::Complex<i128>,
+    crate::complex::Complex<isize>,
+    crate::complex::Complex<u8>,
+    crate::complex::Complex<u16>,
+    crate::complex::Complex<u32>,
+    crate::complex::Complex<u64>,
+    crate::complex::Complex<u128>,
+    crate::complex::Complex<usize>,
+    crate::complex::Complex<f32>,
+    crate::complex::Complex<f64>,
+);
 
 impl<T: SignedRing, const R: usize, const C: usize> Neg for SMatrix<T, R, C> {
     type Output = Self;

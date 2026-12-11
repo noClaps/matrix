@@ -1528,3 +1528,157 @@ fn test_matrix_macro_square_and_rectangular() {
     assert_eq!(strings.shape(), (2, 3));
     assert_eq!(strings[(1, 2)], "f");
 }
+
+#[test]
+fn test_scalar_multiplication_matrix() {
+    let m = Matrix::from_rows(&[&[1.0f64, -2.0, 3.0], &[4.0, 5.0, -6.0]]).unwrap();
+    let expected = Matrix::from_rows(&[&[2.5f64, -5.0, 7.5], &[10.0, 12.5, -15.0]]).unwrap();
+
+    assert_eq!(&m * 2.5, expected);
+    assert_eq!(2.5 * &m, expected);
+    assert_eq!(m.clone() * 2.5, expected);
+    assert_eq!(2.5 * m.clone(), expected);
+
+    let mut m_mut = m.clone();
+    m_mut *= 2.5;
+    assert_eq!(m_mut, expected);
+
+    // Integer scalars
+    let mi = Matrix::from_rows(&[&[1i32, 2], &[3, 4], &[5, 6]]).unwrap();
+    let expected_i = Matrix::from_rows(&[&[3i32, 6], &[9, 12], &[15, 18]]).unwrap();
+    assert_eq!(3 * &mi, expected_i);
+    assert_eq!(3 * mi.clone(), expected_i);
+    assert_eq!(&mi * 3, expected_i);
+    assert_eq!(mi * 3, expected_i);
+
+    // Complex scalars
+    let mc = Matrix::from_rows(&[
+        &[Complex::new(1.0f64, 2.0), Complex::new(3.0, -1.0)],
+        &[Complex::new(0.0, 4.0), Complex::new(-2.0, 0.0)],
+    ])
+    .unwrap();
+    let alpha = Complex::new(0.0, 2.0);
+    let expected_c = Matrix::from_rows(&[
+        &[Complex::new(-4.0f64, 2.0), Complex::new(2.0, 6.0)],
+        &[Complex::new(-8.0, 0.0), Complex::new(0.0, -4.0)],
+    ])
+    .unwrap();
+    assert_eq!(alpha * &mc, expected_c);
+    assert_eq!(alpha * mc.clone(), expected_c);
+    assert_eq!(&mc * alpha, expected_c);
+    assert_eq!(mc * alpha, expected_c);
+
+    // Empty matrix
+    let empty = Matrix::<f64>::zeros(0, 3);
+    assert_eq!(5.0 * &empty, empty);
+    assert_eq!(5.0 * empty.clone(), empty);
+}
+
+#[test]
+fn test_scalar_multiplication_square_matrix() {
+    let sq = SquareMatrix::from_rows(&[&[1.0f64, 2.0], &[3.0, 4.0]]).unwrap();
+    let expected = SquareMatrix::from_rows(&[&[-3.0f64, -6.0], &[-9.0, -12.0]]).unwrap();
+
+    assert_eq!(&sq * -3.0, expected);
+    assert_eq!(-3.0 * &sq, expected);
+    assert_eq!(sq.clone() * -3.0, expected);
+    assert_eq!(-3.0 * sq.clone(), expected);
+
+    let mut sq_mut = sq.clone();
+    sq_mut *= -3.0;
+    assert_eq!(sq_mut, expected);
+
+    let sqc = SquareMatrix::from_rows(&[
+        &[Complex::new(1.0f32, 1.0), Complex::new(2.0, 0.0)],
+        &[Complex::new(0.0, -1.0), Complex::new(3.0, 2.0)],
+    ])
+    .unwrap();
+    let s = Complex::new(2.0f32, -1.0);
+    assert_eq!(s * &sqc, &sqc * s);
+    assert_eq!(s * sqc.clone(), sqc * s);
+}
+
+#[test]
+#[allow(clippy::op_ref)]
+fn test_scalar_multiplication_smatrix() {
+    let sm = SMatrix::from_array([[1.0f64, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+    let expected = SMatrix::from_array([[2.0f64, 4.0, 6.0], [8.0, 10.0, 12.0]]);
+
+    assert_eq!(sm * 2.0, expected);
+    assert_eq!(&sm * 2.0, expected);
+    assert_eq!(2.0 * sm, expected);
+    assert_eq!(2.0 * &sm, expected);
+
+    let mut sm_mut = sm;
+    sm_mut *= 2.0;
+    assert_eq!(sm_mut, expected);
+
+    // Custom Ring right-hand scaling and MulAssign
+    let sm_mod = SMatrix::from_array([
+        [Mod97::new(10), Mod97::new(20)],
+        [Mod97::new(50), Mod97::new(96)],
+    ]);
+    let expected_mod = SMatrix::from_array([
+        [Mod97::new(20), Mod97::new(40)],
+        [Mod97::new(3), Mod97::new(95)],
+    ]);
+    assert_eq!(sm_mod * Mod97::new(2), expected_mod);
+    assert_eq!(&sm_mod * Mod97::new(2), expected_mod);
+    let mut sm_mod_mut = sm_mod;
+    sm_mod_mut *= Mod97::new(2);
+    assert_eq!(sm_mod_mut, expected_mod);
+
+    // Complex SMatrix left and right scaling
+    let smc = SMatrix::from_array([[Complex::new(1.0f64, -1.0), Complex::new(2.0, 3.0)]]);
+    let alpha = Complex::new(0.0, 1.0);
+    assert_eq!(alpha * smc, smc * alpha);
+    assert_eq!(alpha * &smc, &smc * alpha);
+}
+
+#[test]
+fn test_scalar_multiplication_views() {
+    let mut m = Matrix::from_rows(&[
+        &[1.0f64, 2.0, 3.0, 4.0],
+        &[5.0, 6.0, 7.0, 8.0],
+        &[9.0, 10.0, 11.0, 12.0],
+    ])
+    .unwrap();
+
+    // Contiguous view
+    let v = m.as_view();
+    let expected_full = &m * 3.0;
+    assert_eq!(v * 3.0, expected_full);
+    assert_eq!(&v * 3.0, expected_full);
+    assert_eq!(3.0 * v, expected_full);
+    assert_eq!(3.0 * &v, expected_full);
+
+    // Row-strided submatrix slice (col_stride == 1, row_stride > cols)
+    let sub = m.slice(0..2, 1..3).unwrap();
+    let expected_sub = Matrix::from_rows(&[&[4.0f64, 6.0], &[12.0, 14.0]]).unwrap();
+    assert_eq!(sub * 2.0, expected_sub);
+    assert_eq!(2.0 * sub, expected_sub);
+    assert_eq!(2.0 * &sub, expected_sub);
+
+    // Transposed view (col_stride != 1)
+    let sub_t = sub.t();
+    let expected_sub_t = Matrix::from_rows(&[&[4.0f64, 12.0], &[6.0, 14.0]]).unwrap();
+    assert_eq!(sub_t * 2.0, expected_sub_t);
+    assert_eq!(2.0 * sub_t, expected_sub_t);
+
+    // Mutable view in-place scaling on submatrix slice
+    let mut sub_mut = m.slice_mut(0..2, 1..3).unwrap();
+    sub_mut *= 10.0;
+    assert_eq!(m[(0, 0)], 1.0);
+    assert_eq!(m[(0, 1)], 20.0);
+    assert_eq!(m[(0, 2)], 30.0);
+    assert_eq!(m[(1, 1)], 60.0);
+    assert_eq!(m[(1, 2)], 70.0);
+    assert_eq!(m[(2, 1)], 10.0);
+
+    // Mutable view in-place scaling on transposed view
+    let mut t_mut = m.t_mut();
+    t_mut *= 0.5;
+    assert_eq!(m[(0, 0)], 0.5);
+    assert_eq!(m[(0, 1)], 10.0);
+    assert_eq!(m[(2, 3)], 6.0);
+}

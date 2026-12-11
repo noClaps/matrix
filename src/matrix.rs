@@ -1060,6 +1060,60 @@ impl<T: Ring> MulAssign<T> for Matrix<T> {
     }
 }
 
+macro_rules! impl_left_scalar_mul_matrix {
+    ($($t:ty),* $(,)?) => {
+        $(
+            impl Mul<Matrix<$t>> for $t {
+                type Output = Matrix<$t>;
+                #[inline]
+                fn mul(self, mut rhs: Matrix<$t>) -> Matrix<$t> {
+                    rhs.scale_in_place(self);
+                    rhs
+                }
+            }
+
+            impl Mul<&Matrix<$t>> for $t {
+                type Output = Matrix<$t>;
+                #[inline]
+                fn mul(self, rhs: &Matrix<$t>) -> Matrix<$t> {
+                    rhs.scale(self)
+                }
+            }
+        )*
+    };
+}
+
+impl_left_scalar_mul_matrix!(
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    f32,
+    f64,
+    crate::complex::Complex<i8>,
+    crate::complex::Complex<i16>,
+    crate::complex::Complex<i32>,
+    crate::complex::Complex<i64>,
+    crate::complex::Complex<i128>,
+    crate::complex::Complex<isize>,
+    crate::complex::Complex<u8>,
+    crate::complex::Complex<u16>,
+    crate::complex::Complex<u32>,
+    crate::complex::Complex<u64>,
+    crate::complex::Complex<u128>,
+    crate::complex::Complex<usize>,
+    crate::complex::Complex<f32>,
+    crate::complex::Complex<f64>,
+);
+
 impl<T: Field> Div<T> for &Matrix<T> {
     type Output = Matrix<T>;
     fn div(self, scalar: T) -> Matrix<T> {
