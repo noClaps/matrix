@@ -9,7 +9,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use matrix::{Complex, Matrix, SMatrix, SquareMatrix, global_pool, matmul_views};
+use matrix::{ColVector, Complex, Matrix, RowVector, SMatrix, SquareMatrix, global_pool, matmul_views};
 
 fn bench<F: FnMut()>(label: &str, iters: usize, flops: f64, mut f: F) {
     // Warmup
@@ -281,6 +281,73 @@ fn bench_square_matrix() {
     );
 }
 
+fn bench_vectors() {
+    println!("\n[8] RowVector & ColVector Operations (f64)");
+    let n_dot = 1_000_000usize;
+    let r = RowVector::from_fn(n_dot, |i| ((i * 7 + 3) % 19) as f64 * 0.1);
+    let c = ColVector::from_fn(n_dot, |i| ((i * 5 + 11) % 17) as f64 * 0.1);
+    bench(
+        "RowVector * ColVector 1,000,000 (dot)",
+        20,
+        2.0 * n_dot as f64,
+        || {
+            black_box(&r * &c);
+        },
+    );
+
+    let n_outer = 512usize;
+    let oc = ColVector::from_fn(n_outer, |i| ((i * 7 + 3) % 19) as f64 * 0.1);
+    let or = RowVector::from_fn(n_outer, |i| ((i * 5 + 11) % 17) as f64 * 0.1);
+    bench(
+        "ColVector * RowVector 512x512 (outer)",
+        20,
+        (n_outer * n_outer) as f64,
+        || {
+            black_box(&oc * &or);
+        },
+    );
+
+    let n_mv = 1024usize;
+    let a = Matrix::from_fn(n_mv, n_mv, |i, j| ((i * 7 + j * 3) % 19) as f64 * 0.1);
+    let vc = ColVector::from_fn(n_mv, |i| ((i * 5 + 11) % 17) as f64 * 0.1);
+    let vr = RowVector::from_fn(n_mv, |i| ((i * 5 + 11) % 17) as f64 * 0.1);
+    bench(
+        "Matrix * ColVector 1024x1024",
+        20,
+        2.0 * (n_mv * n_mv) as f64,
+        || {
+            black_box(&a * &vc);
+        },
+    );
+    bench(
+        "RowVector * Matrix 1024x1024",
+        20,
+        2.0 * (n_mv * n_mv) as f64,
+        || {
+            black_box(&vr * &a);
+        },
+    );
+
+    let mut y = ColVector::from_fn(n_dot, |i| ((i * 5 + 11) % 17) as f64 * 0.1);
+    bench(
+        "ColVector axpy 1,000,000",
+        20,
+        2.0 * n_dot as f64,
+        || {
+            y.axpy(2.5, &c).unwrap();
+            black_box(&y);
+        },
+    );
+    bench(
+        "ColVector norm_l2 1,000,000",
+        20,
+        2.0 * n_dot as f64,
+        || {
+            black_box(c.norm_l2());
+        },
+    );
+}
+
 fn main() {
     println!("=== Matrix Library Benchmark Suite ===");
     println!(
@@ -294,4 +361,5 @@ fn main() {
     bench_smatrix_and_ops();
     bench_linalg();
     bench_square_matrix();
+    bench_vectors();
 }

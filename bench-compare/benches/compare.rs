@@ -10,11 +10,11 @@ use std::time::Duration;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use faer::linalg::matmul::matmul as faer_matmul;
 use faer::linalg::solvers::DenseSolveCore;
-use faer::{Accum, Mat as FaerMat, Par, Side};
+use faer::{Accum, Col as FaerCol, Mat as FaerMat, Par, Row as FaerRow, Scale as FaerScale, Side};
 use glam::{DMat4, Mat4};
-use matrix::{Matrix, SMatrix, SquareMatrix, matmul_views};
-use nalgebra::{DMatrix, Matrix4};
-use ndarray::Array2;
+use matrix::{ColVector, Matrix, RowVector, SMatrix, SquareMatrix, matmul_views};
+use nalgebra::{DMatrix, DVector, Matrix4, RowDVector};
+use ndarray::{Array1, Array2, Axis as NdAxis};
 
 fn bench_gemm_f32(c: &mut Criterion) {
     let mut group = c.benchmark_group("gemm_f32");
@@ -456,6 +456,190 @@ fn bench_square_matrix_f64(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_vector_f64(c: &mut Criterion) {
+    let mut group = c.benchmark_group("vector_f64");
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(2));
+    group.sample_size(50);
+
+    // 1. Inner product (RowVector * ColVector): 4096 (L1/L2) & 1,000,000 (DRAM)
+    for &n in &[4_096usize, 1_000_000] {
+        let x_data: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % 19) as f64 * 0.1).collect();
+        let y_data: Vec<f64> = (0..n).map(|i| ((i * 5 + 11) % 17) as f64 * 0.1).collect();
+
+        let mr = RowVector::from_vec(x_data.clone());
+        let mc = ColVector::from_vec(y_data.clone());
+        let fr = FaerRow::from_fn(n, |i| x_data[i]);
+        let fc = FaerCol::from_fn(n, |i| y_data[i]);
+        let nr = RowDVector::from_vec(x_data.clone());
+        let nc = DVector::from_vec(y_data.clone());
+        let nd_x = Array1::from_vec(x_data.clone());
+        let nd_y = Array1::from_vec(y_data.clone());
+
+        let m_val: f64 = &mr * &mc;
+        let f_val: f64 = &fr * &fc;
+        assert!((m_val - f_val).abs() < 1e-6 * m_val.abs().max(1.0));
+
+        let label = if n == 1_000_000 { "dot_1m" } else { "dot_4096" };
+        group.bench_function(format!("{label}/matrix"), |b| {
+            b.iter(|| black_box(black_box(&mr) * black_box(&mc)));
+        });
+        group.bench_function(format!("{label}/faer"), |b| {
+            b.iter(|| black_box(black_box(&fr) * black_box(&fc)));
+        });
+        group.bench_function(format!("{label}/ndarray_accelerate"), |b| {
+            b.iter(|| black_box(black_box(&nd_x).dot(black_box(&nd_y))));
+        });
+        group.bench_function(format!("{label}/nalgebra"), |b| {
+            b.iter(|| black_box((black_box(&nr) * black_box(&nc))[(0, 0)]));
+        });
+    }
+
+    // 2. Outer product (ColVector * RowVector): 512 x 512
+    {
+        let n = 512usize;
+        let x_data: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % 19) as f64 * 0.1).collect();
+        let y_data: Vec<f64> = (0..n).map(|i| ((i * 5 + 11) % 17) as f64 * 0.1).collect();
+
+        let mc = ColVector::from_vec(x_data.clone());
+        let mr = RowVector::from_vec(y_data.clone());
+        let fc = FaerCol::from_fn(n, |i| x_data[i]);
+        let fr = FaerRow::from_fn(n, |i| y_data[i]);
+        let nc = DVector::from_vec(x_data.clone());
+        let nr = RowDVector::from_vec(y_data.clone());
+        let nd_c = Array1::from_vec(x_data).insert_axis(NdAxis(1));
+        let nd_r = Array1::from_vec(y_data).insert_axis(NdAxis(0));
+
+        group.bench_function("outer_512/matrix", |b| {
+            b.iter(|| black_box(black_box(&mc) * black_box(&mr)));
+        });
+        group.bench_function("outer_512/faer", |b| {
+            b.iter(|| black_box(black_box(&fc) * black_box(&fr)));
+        });
+        group.bench_function("outer_512/ndarray", |b| {
+            b.iter(|| black_box(black_box(&nd_c) * black_box(&nd_r)));
+        });
+        group.bench_function("outer_512/nalgebra", |b| {
+            b.iter(|| black_box(black_box(&nc) * black_box(&nr)));
+        });
+    }
+
+    // 3. Matrix-vector (Matrix * ColVector) & Vector-matrix (RowVector * Matrix): 1024 x 1024
+    {
+        let n = 1024usize;
+        let a_data: Vec<f64> = (0..n * n)
+            .map(|i| ((i * 7 + 3) % 19) as f64 * 0.1)
+            .collect();
+        let v_data: Vec<f64> = (0..n).map(|i| ((i * 5 + 11) % 17) as f64 * 0.1).collect();
+
+        let ma = Matrix::from_vec(n, n, a_data.clone()).unwrap();
+        let mc = ColVector::from_vec(v_data.clone());
+        let mr = RowVector::from_vec(v_data.clone());
+
+        let fa = FaerMat::from_fn(n, n, |r, c| a_data[r * n + c]);
+        let fc = FaerCol::from_fn(n, |i| v_data[i]);
+        let fr = FaerRow::from_fn(n, |i| v_data[i]);
+
+        let na = DMatrix::from_row_slice(n, n, &a_data);
+        let nc = DVector::from_vec(v_data.clone());
+        let nr = RowDVector::from_vec(v_data.clone());
+
+        let nd_a = Array2::from_shape_vec((n, n), a_data).unwrap();
+        let nd_v = Array1::from_vec(v_data);
+
+        let m_mv = &ma * &mc;
+        let f_mv = &fa * &fc;
+        assert!((m_mv[0] - f_mv[0]).abs() < 1e-8);
+
+        let m_vm = &mr * &ma;
+        let f_vm = &fr * &fa;
+        assert!((m_vm[0] - f_vm[0]).abs() < 1e-8);
+
+        group.bench_function("matvec_1024/matrix", |b| {
+            b.iter(|| black_box(black_box(&ma) * black_box(&mc)));
+        });
+        group.bench_function("matvec_1024/faer", |b| {
+            b.iter(|| black_box(black_box(&fa) * black_box(&fc)));
+        });
+        group.bench_function("matvec_1024/ndarray_accelerate", |b| {
+            b.iter(|| black_box(black_box(&nd_a).dot(black_box(&nd_v))));
+        });
+        group.bench_function("matvec_1024/nalgebra", |b| {
+            b.iter(|| black_box(black_box(&na) * black_box(&nc)));
+        });
+
+        group.bench_function("vecmat_1024/matrix", |b| {
+            b.iter(|| black_box(black_box(&mr) * black_box(&ma)));
+        });
+        group.bench_function("vecmat_1024/faer", |b| {
+            b.iter(|| black_box(black_box(&fr) * black_box(&fa)));
+        });
+        group.bench_function("vecmat_1024/ndarray_accelerate", |b| {
+            b.iter(|| black_box(black_box(&nd_v).dot(black_box(&nd_a))));
+        });
+        group.bench_function("vecmat_1024/nalgebra", |b| {
+            b.iter(|| black_box(black_box(&nr) * black_box(&na)));
+        });
+    }
+
+    // 4. AXPY (y += alpha * x) & L2 norm: 1,000,000 elements
+    {
+        let n = 1_000_000usize;
+        let x_data: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % 19) as f64 * 0.1).collect();
+        let y_data: Vec<f64> = (0..n).map(|i| ((i * 5 + 11) % 17) as f64 * 0.1).collect();
+        let alpha = 2.5f64;
+
+        let mx = ColVector::from_vec(x_data.clone());
+        let mut my = ColVector::from_vec(y_data.clone());
+        let fx = FaerCol::from_fn(n, |i| x_data[i]);
+        let mut fy = FaerCol::from_fn(n, |i| y_data[i]);
+        let nx = DVector::from_vec(x_data.clone());
+        let mut ny = DVector::from_vec(y_data.clone());
+        let nd_x = Array1::from_vec(x_data);
+        let mut nd_y = Array1::from_vec(y_data);
+
+        group.bench_function("axpy_1m/matrix", |b| {
+            b.iter(|| {
+                my.axpy(alpha, black_box(&mx)).unwrap();
+                black_box(&my);
+            });
+        });
+        group.bench_function("axpy_1m/faer", |b| {
+            b.iter(|| {
+                fy += FaerScale(alpha) * black_box(&fx);
+                black_box(&fy);
+            });
+        });
+        group.bench_function("axpy_1m/ndarray", |b| {
+            b.iter(|| {
+                nd_y.scaled_add(alpha, black_box(&nd_x));
+                black_box(&nd_y);
+            });
+        });
+        group.bench_function("axpy_1m/nalgebra", |b| {
+            b.iter(|| {
+                ny.axpy(alpha, black_box(&nx), 1.0);
+                black_box(&ny);
+            });
+        });
+
+        group.bench_function("norm_l2_1m/matrix", |b| {
+            b.iter(|| black_box(black_box(&mx).norm_l2()));
+        });
+        group.bench_function("norm_l2_1m/faer", |b| {
+            b.iter(|| black_box(black_box(&fx).norm_l2()));
+        });
+        group.bench_function("norm_l2_1m/ndarray_accelerate", |b| {
+            b.iter(|| black_box(black_box(&nd_x).dot(black_box(&nd_x)).sqrt()));
+        });
+        group.bench_function("norm_l2_1m/nalgebra", |b| {
+            b.iter(|| black_box(black_box(&nx).norm()));
+        });
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_gemm_f32,
@@ -463,5 +647,6 @@ criterion_group!(
     bench_small_4x4,
     bench_linalg_f64,
     bench_square_matrix_f64,
+    bench_vector_f64,
 );
 criterion_main!(benches);
