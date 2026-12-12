@@ -304,14 +304,15 @@ impl ThreadPool {
         }
 
         let trait_obj: &(dyn Fn(usize) + Sync) = &f;
-        // SAFETY: Lifetime erasure to `'static` raw pointer is sound because `CallerCloseGuard`
-        // clears `OPEN_BIT` and waits until `active_workers == 0` before returning or unwinding.
-        let func_ptr: *const (dyn Fn(usize) + Sync) = unsafe {
-            std::mem::transmute::<&(dyn Fn(usize) + Sync), *const (dyn Fn(usize) + Sync)>(trait_obj)
-        };
-
         debug_assert_eq!(self.shared.job_state.0.load(Ordering::Acquire), 0);
+        // SAFETY: `job_state == 0` guarantees no worker is reading `func_ptr`, and lifetime
+        // erasure to `'static` raw pointer is sound because `CallerCloseGuard` clears `OPEN_BIT`
+        // and waits until `active_workers == 0` before returning or unwinding.
         unsafe {
+            let func_ptr: *const (dyn Fn(usize) + Sync) = std::mem::transmute::<
+                &(dyn Fn(usize) + Sync),
+                *const (dyn Fn(usize) + Sync),
+            >(trait_obj);
             *self.shared.meta.0.func_ptr.get() = func_ptr;
         }
         self.shared

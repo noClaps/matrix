@@ -10,17 +10,14 @@
     clippy::inline_always,
     clippy::too_many_arguments,
     clippy::similar_names,
-    clippy::float_cmp
+    clippy::float_cmp,
+    clippy::unused_self
 )]
 
-use std::arch::aarch64::{
-    float32x4_t, vdupq_n_u64, vgetq_lane_u64, vreinterpretq_f32_f64, vreinterpretq_f32_u64,
-    vreinterpretq_f64_f32, vreinterpretq_u64_f32, vsetq_lane_u64, vtrn1q_f32, vtrn2q_f32,
-    vzip1q_f64, vzip2q_f64,
-};
 use std::arch::asm;
 use std::cell::Cell;
 
+use crate::kernels::pack_panel_safe;
 use crate::traits::{MicroTileMut, MicroTileRef, assert_packed_len};
 
 /// Mask for the 56-bit virtual address field in AMX memory operands.
@@ -36,9 +33,18 @@ struct AmxGuard {
     owned: bool,
 }
 
+const OP_LDX: u32 = 0x0020_1000;
+const OP_LDY: u32 = 0x0020_1020;
+const OP_STY: u32 = 0x0020_1060;
+const OP_EXTRY: u32 = 0x0020_1120;
+const OP_LDZ: u32 = 0x0020_1080;
+const OP_STZ: u32 = 0x0020_10a0;
+const OP_FMA32: u32 = 0x0020_1180;
+const OP_FMA64: u32 = 0x0020_1140;
+
 impl AmxGuard {
     #[inline(always)]
-    unsafe fn enter() -> Self {
+    fn enter() -> Self {
         let already = AMX_ACTIVE.with(|c| {
             if c.get() {
                 true
@@ -48,7 +54,7 @@ impl AmxGuard {
             }
         });
         if !already {
-            // SAFETY: Caller is on `aarch64-apple-darwin` where EL0 AMX is supported.
+            // SAFETY: `src/amx.rs` is compiled only on `aarch64-apple-darwin` where EL0 AMX is supported.
             unsafe {
                 asm!(
                     "nop",
@@ -60,6 +66,92 @@ impl AmxGuard {
             }
         }
         Self { owned: !already }
+    }
+
+    #[inline(always)]
+    fn reg_op<const OP: u32>(&self, operand: u64) {
+        // SAFETY: `&self` proves AMX is active on this thread, and `OP` is a
+        // register-only AMX instruction (EXTRY/FMA32/FMA64) that never touches memory.
+        unsafe {
+            asm!(
+                ".word {op}",
+                op = const OP,
+                in("x0") operand,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn load_pair<const OP: u32, T, const N: usize>(&self, reg_slot: u64, src: &[T; N]) {
+        const { assert!(std::mem::size_of::<[T; N]>() == 128) };
+        let op = (1u64 << 62) | (reg_slot << 56) | ((src.as_ptr() as u64) & PTR_MASK);
+        // SAFETY: `&self` proves AMX is active; `src` is a valid shared reference to
+        // exactly 128 readable bytes; `OP` is a paired 128-byte AMX load (LDX/LDY/LDZ).
+        unsafe {
+            asm!(
+                ".word {op}",
+                op = const OP,
+                in("x0") op,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn store_pair<const OP: u32, T, const N: usize>(&self, reg_slot: u64, dst: &mut [T; N]) {
+        const { assert!(std::mem::size_of::<[T; N]>() == 128) };
+        let op = (1u64 << 62) | (reg_slot << 56) | ((dst.as_mut_ptr() as u64) & PTR_MASK);
+        // SAFETY: `&self` proves AMX is active; `dst` is a valid exclusive reference to
+        // exactly 128 writable bytes; `OP` is a paired 128-byte AMX store (STY/STZ).
+        unsafe {
+            asm!(
+                ".word {op}",
+                op = const OP,
+                in("x0") op,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn ldx_pair<T, const N: usize>(&self, reg_slot: u64, src: &[T; N]) {
+        self.load_pair::<OP_LDX, T, N>(reg_slot, src);
+    }
+
+    #[inline(always)]
+    fn ldy_pair<T, const N: usize>(&self, reg_slot: u64, src: &[T; N]) {
+        self.load_pair::<OP_LDY, T, N>(reg_slot, src);
+    }
+
+    #[inline(always)]
+    fn ldz_pair<T, const N: usize>(&self, z_row: u64, src: &[T; N]) {
+        self.load_pair::<OP_LDZ, T, N>(z_row, src);
+    }
+
+    #[inline(always)]
+    fn sty_pair<T, const N: usize>(&self, reg_slot: u64, dst: &mut [T; N]) {
+        self.store_pair::<OP_STY, T, N>(reg_slot, dst);
+    }
+
+    #[inline(always)]
+    fn stz_pair<T, const N: usize>(&self, z_row: u64, dst: &mut [T; N]) {
+        self.store_pair::<OP_STZ, T, N>(z_row, dst);
+    }
+
+    #[inline(always)]
+    fn extry(&self, operand: u64) {
+        self.reg_op::<OP_EXTRY>(operand);
+    }
+
+    #[inline(always)]
+    fn fma32(&self, operand: u64) {
+        self.reg_op::<OP_FMA32>(operand);
+    }
+
+    #[inline(always)]
+    fn fma64(&self, operand: u64) {
+        self.reg_op::<OP_FMA64>(operand);
     }
 }
 
@@ -86,65 +178,8 @@ impl Drop for AmxGuard {
 /// across all micro-kernel invocations in a thread's tile loop).
 #[inline]
 pub(crate) fn with_amx_ctx<R, F: FnOnce() -> R>(f: F) -> R {
-    // SAFETY: `src/amx.rs` is compiled only on `aarch64-apple-darwin`.
-    let _guard = unsafe { AmxGuard::enter() };
+    let _guard = AmxGuard::enter();
     f()
-}
-
-#[inline(always)]
-unsafe fn amx_ldx(operand: u64) {
-    unsafe {
-        asm!(".word 0x00201000", in("x0") operand, options(nostack, preserves_flags));
-    }
-}
-
-#[inline(always)]
-unsafe fn amx_ldy(operand: u64) {
-    unsafe {
-        asm!(".word 0x00201020", in("x0") operand, options(nostack, preserves_flags));
-    }
-}
-
-#[inline(always)]
-unsafe fn amx_sty(operand: u64) {
-    unsafe {
-        asm!(".word 0x00201060", in("x0") operand, options(nostack, preserves_flags));
-    }
-}
-
-#[inline(always)]
-unsafe fn amx_extry(operand: u64) {
-    unsafe {
-        asm!(".word 0x00201120", in("x0") operand, options(nostack, preserves_flags));
-    }
-}
-
-#[inline(always)]
-unsafe fn amx_ldz(operand: u64) {
-    unsafe {
-        asm!(".word 0x00201080", in("x0") operand, options(nostack, preserves_flags));
-    }
-}
-
-#[inline(always)]
-unsafe fn amx_stz(operand: u64) {
-    unsafe {
-        asm!(".word 0x002010a0", in("x0") operand, options(nostack, preserves_flags));
-    }
-}
-
-#[inline(always)]
-unsafe fn amx_fma32(operand: u64) {
-    unsafe {
-        asm!(".word 0x00201180", in("x0") operand, options(nostack, preserves_flags));
-    }
-}
-
-#[inline(always)]
-unsafe fn amx_fma64(operand: u64) {
-    unsafe {
-        asm!(".word 0x00201140", in("x0") operand, options(nostack, preserves_flags));
-    }
 }
 
 #[inline(always)]
@@ -152,105 +187,9 @@ const fn fma_op(y_off_bytes: u64, x_off_bytes: u64, z_row: u64, z_skip: bool) ->
     y_off_bytes | (x_off_bytes << 10) | (z_row << 20) | if z_skip { 1u64 << 27 } else { 0 }
 }
 
-#[target_feature(enable = "neon")]
-#[inline]
-fn load4_f32(a: [f32; 4]) -> float32x4_t {
-    let lo = u64::from(a[0].to_bits()) | (u64::from(a[1].to_bits()) << 32);
-    let hi = u64::from(a[2].to_bits()) | (u64::from(a[3].to_bits()) << 32);
-    vreinterpretq_f32_u64(vsetq_lane_u64::<1>(hi, vdupq_n_u64(lo)))
-}
-
-#[target_feature(enable = "neon")]
-#[inline]
-#[allow(clippy::cast_possible_truncation)]
-fn store4_f32(v: float32x4_t) -> [f32; 4] {
-    let u = vreinterpretq_u64_f32(v);
-    let lo = vgetq_lane_u64::<0>(u);
-    let hi = vgetq_lane_u64::<1>(u);
-    [
-        f32::from_bits(lo as u32),
-        f32::from_bits((lo >> 32) as u32),
-        f32::from_bits(hi as u32),
-        f32::from_bits((hi >> 32) as u32),
-    ]
-}
-
-/// Pointer-free 4×4 `f32` NEON transpose helper using safe value intrinsics.
-#[target_feature(enable = "neon")]
-#[inline]
-fn transpose_4x4_f32(a0: [f32; 4], a1: [f32; 4], a2: [f32; 4], a3: [f32; 4]) -> [[f32; 4]; 4] {
-    let v0 = load4_f32(a0);
-    let v1 = load4_f32(a1);
-    let v2 = load4_f32(a2);
-    let v3 = load4_f32(a3);
-
-    let t0 = vtrn1q_f32(v0, v1);
-    let t1 = vtrn2q_f32(v0, v1);
-    let t2 = vtrn1q_f32(v2, v3);
-    let t3 = vtrn2q_f32(v2, v3);
-
-    let c0 = vreinterpretq_f32_f64(vzip1q_f64(
-        vreinterpretq_f64_f32(t0),
-        vreinterpretq_f64_f32(t2),
-    ));
-    let c1 = vreinterpretq_f32_f64(vzip1q_f64(
-        vreinterpretq_f64_f32(t1),
-        vreinterpretq_f64_f32(t3),
-    ));
-    let c2 = vreinterpretq_f32_f64(vzip2q_f64(
-        vreinterpretq_f64_f32(t0),
-        vreinterpretq_f64_f32(t2),
-    ));
-    let c3 = vreinterpretq_f32_f64(vzip2q_f64(
-        vreinterpretq_f64_f32(t1),
-        vreinterpretq_f64_f32(t3),
-    ));
-
-    [
-        store4_f32(c0),
-        store4_f32(c1),
-        store4_f32(c2),
-        store4_f32(c3),
-    ]
-}
-
-#[target_feature(enable = "neon")]
-#[inline]
-fn pack_32_f32_neon(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
-    assert!(rows.len() == 32 && dst.len() >= kc * 32);
-    let r_quads: [&[[f32; 4]]; 32] = std::array::from_fn(|i| rows[i][..kc].as_chunks::<4>().0);
-    let (dst_quads, dst_rem) = dst[..kc * 32].as_chunks_mut::<32>().0.as_chunks_mut::<4>();
-    for (p, [d0, d1, d2, d3]) in dst_quads.iter_mut().enumerate() {
-        let d0c = d0.as_chunks_mut::<4>().0;
-        let d1c = d1.as_chunks_mut::<4>().0;
-        let d2c = d2.as_chunks_mut::<4>().0;
-        let d3c = d3.as_chunks_mut::<4>().0;
-        for g in 0..8 {
-            let r = g * 4;
-            let [c0, c1, c2, c3] = transpose_4x4_f32(
-                r_quads[r][p],
-                r_quads[r + 1][p],
-                r_quads[r + 2][p],
-                r_quads[r + 3][p],
-            );
-            d0c[g] = c0;
-            d1c[g] = c1;
-            d2c[g] = c2;
-            d3c[g] = c3;
-        }
-    }
-    let rem_start = dst_quads.len() * 4;
-    for (k, d) in dst_rem.iter_mut().enumerate() {
-        let col = rem_start + k;
-        for r in 0..32 {
-            d[r] = rows[r][col];
-        }
-    }
-}
-
 /// Packs 32 rows × `kc` columns of `f32` into `kc` contiguous columns of height 32
-/// using Apple AMX `LDZ` + `EXTRY` + `STY` hardware 32×32 transpose for full 32-column
-/// blocks and pointer-free safe NEON for any `< 32`-column remainder.
+/// using Apple AMX `LDZ` + `EXTRY` + `STY` hardware 32×32 transpose for small full 32-column
+/// blocks and 100% safe Rust for remainders and large `kc`.
 #[inline]
 pub(crate) fn pack_32_f32(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
     assert!(rows.len() == 32 && dst.len() >= kc * 32);
@@ -259,42 +198,35 @@ pub(crate) fn pack_32_f32(rows: &[&[f32]], kc: usize, dst: &mut [f32]) {
     }
     let full_blks = if kc <= 256 { kc / 32 } else { 0 };
     if full_blks > 0 {
-        // SAFETY: `src/amx.rs` is compiled only on `aarch64-apple-darwin`; lengths verified above.
-        let _amx = unsafe { AmxGuard::enter() };
-        let dst_ptr = dst.as_mut_ptr();
-        unsafe {
-            for blk in 0..full_blks {
-                let p_off = blk * 32;
-                let d_base = dst_ptr.add(p_off * 32);
-                for (r, row) in rows.iter().enumerate().take(16) {
-                    let ptr = row.as_ptr().add(p_off) as u64;
-                    let z = (r as u64) * 4;
-                    amx_ldz((1u64 << 62) | (z << 56) | (ptr & PTR_MASK));
-                }
-                for (r, row) in rows[16..32].iter().enumerate() {
-                    let ptr = row.as_ptr().add(p_off) as u64;
-                    let z = (r as u64) * 4 + 2;
-                    amx_ldz((1u64 << 62) | (z << 56) | (ptr & PTR_MASK));
-                }
-                for c in 0..16usize {
-                    let base = (1u64 << 28) | (((c as u64) << 2) << 20);
-                    amx_extry(base);
-                    amx_extry(base | (2u64 << 20) | 0x40);
-                    amx_extry(base | (1u64 << 20) | 0x80);
-                    amx_extry(base | (3u64 << 20) | 0xc0);
-                    let d0 = d_base.add(c * 32) as u64;
-                    let d1 = d_base.add((c + 16) * 32) as u64;
-                    amx_sty((1u64 << 62) | (d0 & PTR_MASK));
-                    amx_sty((1u64 << 62) | (2u64 << 56) | (d1 & PTR_MASK));
-                }
+        let amx = AmxGuard::enter();
+        let (dst_cols, _) = dst[..full_blks * 32 * 32].as_chunks_mut::<32>();
+        for blk in 0..full_blks {
+            let p_off = blk * 32;
+            let d_cols = &mut dst_cols[p_off..p_off + 32];
+            for (r, row) in rows.iter().enumerate().take(16) {
+                let chunk: &[f32; 32] = row[p_off..p_off + 32].try_into().unwrap();
+                amx.ldz_pair((r as u64) * 4, chunk);
+            }
+            for (r, row) in rows[16..32].iter().enumerate() {
+                let chunk: &[f32; 32] = row[p_off..p_off + 32].try_into().unwrap();
+                amx.ldz_pair((r as u64) * 4 + 2, chunk);
+            }
+            let (d_lo, d_hi) = d_cols.split_at_mut(16);
+            for (c, (col0, col1)) in d_lo.iter_mut().zip(d_hi.iter_mut()).enumerate() {
+                let base = (1u64 << 28) | (((c as u64) << 2) << 20);
+                amx.extry(base);
+                amx.extry(base | (2u64 << 20) | 0x40);
+                amx.extry(base | (1u64 << 20) | 0x80);
+                amx.extry(base | (3u64 << 20) | 0xc0);
+                amx.sty_pair(0, col0);
+                amx.sty_pair(2, col1);
             }
         }
     }
     let done = full_blks * 32;
     if done < kc {
         let tail_rows: [&[f32]; 32] = std::array::from_fn(|i| &rows[i][done..kc]);
-        // SAFETY: `src/amx.rs` is compiled only on `aarch64-apple-darwin` where NEON is mandatory.
-        unsafe { pack_32_f32_neon(&tail_rows, kc - done, &mut dst[done * 32..]) }
+        pack_panel_safe::<f32, 32>(&tail_rows, kc - done, &mut dst[done * 32..]);
     }
 }
 
@@ -310,34 +242,28 @@ pub(crate) fn pack_f64_panel<const N: usize>(rows: &[&[f64]], kc: usize, dst: &m
     let mut done = 0usize;
     if N == 16 && (16..=128).contains(&kc) {
         let full_blks = kc / 16;
-        // SAFETY: `src/amx.rs` is compiled only on `aarch64-apple-darwin`; lengths verified above.
-        let _amx = unsafe { AmxGuard::enter() };
-        let dst_ptr = dst.as_mut_ptr();
-        unsafe {
-            for blk in 0..full_blks {
-                let p_off = blk * 16;
-                let d_base = dst_ptr.add(p_off * 16);
-                for (r, row) in rows.iter().enumerate().take(8) {
-                    let ptr = row.as_ptr().add(p_off) as u64;
-                    let z = (r as u64) * 8;
-                    amx_ldz((1u64 << 62) | (z << 56) | (ptr & PTR_MASK));
-                }
-                for (r, row) in rows[8..16].iter().enumerate() {
-                    let ptr = row.as_ptr().add(p_off) as u64;
-                    let z = (r as u64) * 8 + 2;
-                    amx_ldz((1u64 << 62) | (z << 56) | (ptr & PTR_MASK));
-                }
-                for c in 0..8usize {
-                    let base = ((c as u64) << 3) << 20;
-                    amx_extry(base);
-                    amx_extry(base | (2u64 << 20) | 0x40);
-                    amx_extry(base | (1u64 << 20) | 0x80);
-                    amx_extry(base | (3u64 << 20) | 0xc0);
-                    let d0 = d_base.add(c * 16) as u64;
-                    let d1 = d_base.add((c + 8) * 16) as u64;
-                    amx_sty((1u64 << 62) | (d0 & PTR_MASK));
-                    amx_sty((1u64 << 62) | (2u64 << 56) | (d1 & PTR_MASK));
-                }
+        let amx = AmxGuard::enter();
+        let (dst_cols, _) = dst[..full_blks * 16 * 16].as_chunks_mut::<16>();
+        for blk in 0..full_blks {
+            let p_off = blk * 16;
+            let d_cols = &mut dst_cols[p_off..p_off + 16];
+            for (r, row) in rows.iter().enumerate().take(8) {
+                let chunk: &[f64; 16] = row[p_off..p_off + 16].try_into().unwrap();
+                amx.ldz_pair((r as u64) * 8, chunk);
+            }
+            for (r, row) in rows[8..16].iter().enumerate() {
+                let chunk: &[f64; 16] = row[p_off..p_off + 16].try_into().unwrap();
+                amx.ldz_pair((r as u64) * 8 + 2, chunk);
+            }
+            let (d_lo, d_hi) = d_cols.split_at_mut(8);
+            for (c, (col0, col1)) in d_lo.iter_mut().zip(d_hi.iter_mut()).enumerate() {
+                let base = ((c as u64) << 3) << 20;
+                amx.extry(base);
+                amx.extry(base | (2u64 << 20) | 0x40);
+                amx.extry(base | (1u64 << 20) | 0x80);
+                amx.extry(base | (3u64 << 20) | 0xc0);
+                amx.sty_pair(0, col0);
+                amx.sty_pair(2, col1);
             }
         }
         done = full_blks * 16;
@@ -377,20 +303,15 @@ pub(crate) fn pack_f64_panel<const N: usize>(rows: &[&[f64]], kc: usize, dst: &m
 
 #[cold]
 #[inline(never)]
-fn epilogue_f32_general(_amx: &AmxGuard, alpha: f32, beta: f32, mut c: MicroTileMut<'_, f32>) {
+fn epilogue_f32_general(amx: &AmxGuard, alpha: f32, beta: f32, mut c: MicroTileMut<'_, f32>) {
     #[repr(align(64))]
     struct Aligned32([f32; 32 * 32]);
     let mut tmp = Aligned32([0.0; 32 * 32]);
-    let tp = tmp.0.as_mut_ptr();
-    // SAFETY: `_amx` guarantees AMX is enabled and `tmp.0` has 32×32 aligned elements.
-    unsafe {
-        for i in 0..16usize {
-            let r_top = tp.add(i * 32);
-            let r_bot = tp.add((i + 16) * 32);
-            let base = (i as u64) * 4;
-            amx_stz((1u64 << 62) | (base << 56) | ((r_top as u64) & PTR_MASK));
-            amx_stz((1u64 << 62) | ((base + 2) << 56) | ((r_bot as u64) & PTR_MASK));
-        }
+    let (top_rows, bot_rows) = tmp.0.as_chunks_mut::<32>().0.split_at_mut(16);
+    for (i, (r_top, r_bot)) in top_rows.iter_mut().zip(bot_rows.iter_mut()).enumerate() {
+        let base = (i as u64) * 4;
+        amx.stz_pair(base, r_top);
+        amx.stz_pair(base + 2, r_bot);
     }
     let mr_eff = c.rows();
     let nr_eff = c.cols();
@@ -431,22 +352,17 @@ fn epilogue_f32_general(_amx: &AmxGuard, alpha: f32, beta: f32, mut c: MicroTile
 
 #[cold]
 #[inline(never)]
-fn epilogue_f64_general(_amx: &AmxGuard, alpha: f64, beta: f64, mut c: MicroTileMut<'_, f64>) {
+fn epilogue_f64_general(amx: &AmxGuard, alpha: f64, beta: f64, mut c: MicroTileMut<'_, f64>) {
     #[repr(align(64))]
     struct Aligned64([f64; 16 * 32]);
     let mut tmp = Aligned64([0.0; 16 * 32]);
-    let tp = tmp.0.as_mut_ptr();
-    // SAFETY: `_amx` guarantees AMX is enabled and `tmp.0` has 16×32 aligned elements.
-    unsafe {
-        for i in 0..8usize {
-            let r_top = tp.add(i * 32);
-            let r_bot = tp.add((i + 8) * 32);
-            let base = (i as u64) * 8;
-            amx_stz((1u64 << 62) | (base << 56) | ((r_top as u64) & PTR_MASK));
-            amx_stz((1u64 << 62) | ((base + 2) << 56) | ((r_top.add(16) as u64) & PTR_MASK));
-            amx_stz((1u64 << 62) | ((base + 4) << 56) | ((r_bot as u64) & PTR_MASK));
-            amx_stz((1u64 << 62) | ((base + 6) << 56) | ((r_bot.add(16) as u64) & PTR_MASK));
-        }
+    let (top_rows, bot_rows) = tmp.0.as_chunks_mut::<16>().0.split_at_mut(16);
+    for i in 0..8usize {
+        let base = (i as u64) * 8;
+        amx.stz_pair(base, &mut top_rows[i * 2]);
+        amx.stz_pair(base + 2, &mut top_rows[i * 2 + 1]);
+        amx.stz_pair(base + 4, &mut bot_rows[i * 2]);
+        amx.stz_pair(base + 6, &mut bot_rows[i * 2 + 1]);
     }
     let mr_eff = c.rows();
     let nr_eff = c.cols();
@@ -496,7 +412,7 @@ pub(crate) fn micro_f32_32x32_strided_b(
     beta: f32,
     mut c: MicroTileMut<'_, f32>,
 ) {
-    let (c_rs, c_cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
+    let (c_cs, mr_eff, nr_eff) = (c.col_stride(), c.rows(), c.cols());
     let b_rs = b.row_stride();
     assert!(mr_eff <= 32 && nr_eff <= 32);
     assert_packed_len(a_packed.len(), kc, 32);
@@ -510,69 +426,66 @@ pub(crate) fn micro_f32_32x32_strided_b(
         return;
     }
 
-    let a_ptr = a_packed.as_ptr();
-    let b_ptr = b.as_ptr();
-    let amx = unsafe { AmxGuard::enter() };
+    let amx = AmxGuard::enter();
 
     let full_row_major = mr_eff == 32 && nr_eff == 32 && c_cs == 1;
     let direct_overwrite = full_row_major && alpha == 1.0 && beta == 0.0;
     let direct_accum = full_row_major && alpha == 1.0 && beta == 1.0;
     let b_stride_bytes = (b_rs * std::mem::size_of::<f32>()) as u64;
-    let cp = c.as_mut_ptr();
+    let (a_steps, _) = a_packed[..kc * 32].as_chunks::<32>();
 
-    unsafe {
-        if direct_accum {
-            for i in 0..16usize {
-                let r_top = cp.add(i * c_rs);
-                let r_bot = cp.add((i + 16) * c_rs);
-                let base = (i as u64) * 4;
-                amx_ldz((1u64 << 62) | (base << 56) | ((r_top as u64) & PTR_MASK));
-                amx_ldz((1u64 << 62) | ((base + 2) << 56) | ((r_bot as u64) & PTR_MASK));
-            }
+    if direct_accum {
+        for i in 0..16usize {
+            let base = (i as u64) * 4;
+            let r_top: &[f32; 32] = c.row_mut(i)[..32].try_into().unwrap();
+            amx.ldz_pair(base, r_top);
+            let r_bot: &[f32; 32] = c.row_mut(i + 16)[..32].try_into().unwrap();
+            amx.ldz_pair(base + 2, r_bot);
         }
+    }
 
-        let mut ap = a_ptr;
-        let mut bp = b_ptr;
-        let mut rem = kc;
+    // First k-step
+    {
+        let b0: &[f32; 32] = b.row(0)[..32].try_into().unwrap();
+        amx.ldy_pair(0, &a_steps[0]);
+        amx.ldx_pair(0, b0);
+        let skip = !direct_accum;
+        amx.fma32(fma_op(0, 0, 0, skip));
+        amx.fma32(fma_op(0, 64, 1, skip));
+        amx.fma32(fma_op(64, 0, 2, skip));
+        amx.fma32(fma_op(64, 64, 3, skip));
+    }
 
-        // First k-step
-        {
-            amx_ldy((1u64 << 62) | ((ap as u64) & PTR_MASK));
-            amx_ldx((1u64 << 62) | ((bp as u64) & PTR_MASK));
-            let skip = !direct_accum;
-            amx_fma32(fma_op(0, 0, 0, skip));
-            amx_fma32(fma_op(0, 64, 1, skip));
-            amx_fma32(fma_op(64, 0, 2, skip));
-            amx_fma32(fma_op(64, 64, 3, skip));
-            ap = ap.add(32);
-            bp = bp.add(b_rs);
-            rem -= 1;
-        }
+    let mut k_idx = 1usize;
+    let rem = kc - 1;
+    let quads = rem / 4;
+    if quads > 0 {
+        const F00: u64 = fma_op(0, 0, 0, false);
+        const F01: u64 = fma_op(0, 64, 1, false);
+        const F02: u64 = fma_op(64, 0, 2, false);
+        const F03: u64 = fma_op(64, 64, 3, false);
+        const F10: u64 = fma_op(128, 128, 0, false);
+        const F11: u64 = fma_op(128, 192, 1, false);
+        const F12: u64 = fma_op(192, 128, 2, false);
+        const F13: u64 = fma_op(192, 192, 3, false);
+        const F20: u64 = fma_op(256, 256, 0, false);
+        const F21: u64 = fma_op(256, 320, 1, false);
+        const F22: u64 = fma_op(320, 256, 2, false);
+        const F23: u64 = fma_op(320, 320, 3, false);
+        const F30: u64 = fma_op(384, 384, 0, false);
+        const F31: u64 = fma_op(384, 448, 1, false);
+        const F32: u64 = fma_op(448, 384, 2, false);
+        const F33: u64 = fma_op(448, 448, 3, false);
+        const PAIR0: u64 = 1u64 << 62;
+        const PAIR2: u64 = (1u64 << 62) | (2u64 << 56);
+        const PAIR4: u64 = (1u64 << 62) | (4u64 << 56);
+        const PAIR6: u64 = (1u64 << 62) | (6u64 << 56);
 
-        // Main k-loop: 4x unrolled quad-buffered across all Y0..Y7 and X0..X7 registers
-        let quads = rem / 4;
-        if quads > 0 {
-            const F00: u64 = fma_op(0, 0, 0, false);
-            const F01: u64 = fma_op(0, 64, 1, false);
-            const F02: u64 = fma_op(64, 0, 2, false);
-            const F03: u64 = fma_op(64, 64, 3, false);
-            const F10: u64 = fma_op(128, 128, 0, false);
-            const F11: u64 = fma_op(128, 192, 1, false);
-            const F12: u64 = fma_op(192, 128, 2, false);
-            const F13: u64 = fma_op(192, 192, 3, false);
-            const F20: u64 = fma_op(256, 256, 0, false);
-            const F21: u64 = fma_op(256, 320, 1, false);
-            const F22: u64 = fma_op(320, 256, 2, false);
-            const F23: u64 = fma_op(320, 320, 3, false);
-            const F30: u64 = fma_op(384, 384, 0, false);
-            const F31: u64 = fma_op(384, 448, 1, false);
-            const F32: u64 = fma_op(448, 384, 2, false);
-            const F33: u64 = fma_op(448, 448, 3, false);
-            const PAIR0: u64 = 1u64 << 62;
-            const PAIR2: u64 = (1u64 << 62) | (2u64 << 56);
-            const PAIR4: u64 = (1u64 << 62) | (4u64 << 56);
-            const PAIR6: u64 = (1u64 << 62) | (6u64 << 56);
-
+        let ap = a_steps[1].as_ptr();
+        let bp = b.row(1).as_ptr();
+        // SAFETY: `amx` proves AMX is active; `a_steps` has `kc >= 1 + quads * 4` 32-element
+        // chunks and `b` has `>= kc` row-contiguous rows of `>= 32` elements at stride `b_rs`.
+        unsafe {
             asm!(
                 "1:",
                 "orr x0, {ap}, {pair0}",
@@ -617,8 +530,8 @@ pub(crate) fn micro_f32_32x32_strided_b(
                 ".word 0x00201191",
                 "subs {cnt}, {cnt}, #1",
                 "b.ne 1b",
-                ap = inout(reg) ap,
-                bp = inout(reg) bp,
+                ap = inout(reg) ap => _,
+                bp = inout(reg) bp => _,
                 cnt = inout(reg) quads => _,
                 b_stride = in(reg) b_stride_bytes,
                 pair0 = in(reg) PAIR0,
@@ -645,33 +558,31 @@ pub(crate) fn micro_f32_32x32_strided_b(
                 in("x17") F33,
                 options(nostack)
             );
-            rem -= quads * 4;
         }
-
-        while rem != 0 {
-            amx_ldy((1u64 << 62) | ((ap as u64) & PTR_MASK));
-            amx_ldx((1u64 << 62) | ((bp as u64) & PTR_MASK));
-            amx_fma32(fma_op(0, 0, 0, false));
-            amx_fma32(fma_op(0, 64, 1, false));
-            amx_fma32(fma_op(64, 0, 2, false));
-            amx_fma32(fma_op(64, 64, 3, false));
-            ap = ap.add(32);
-            bp = bp.add(b_rs);
-            rem -= 1;
-        }
-
-        // Epilogue
-        if direct_overwrite || direct_accum {
-            for i in 0..16usize {
-                let r_top = cp.add(i * c_rs);
-                let r_bot = cp.add((i + 16) * c_rs);
-                let base = (i as u64) * 4;
-                amx_stz((1u64 << 62) | (base << 56) | ((r_top as u64) & PTR_MASK));
-                amx_stz((1u64 << 62) | ((base + 2) << 56) | ((r_bot as u64) & PTR_MASK));
-            }
-        }
+        k_idx += quads * 4;
     }
-    if !(direct_overwrite || direct_accum) {
+
+    while k_idx < kc {
+        let bk: &[f32; 32] = b.row(k_idx)[..32].try_into().unwrap();
+        amx.ldy_pair(0, &a_steps[k_idx]);
+        amx.ldx_pair(0, bk);
+        amx.fma32(fma_op(0, 0, 0, false));
+        amx.fma32(fma_op(0, 64, 1, false));
+        amx.fma32(fma_op(64, 0, 2, false));
+        amx.fma32(fma_op(64, 64, 3, false));
+        k_idx += 1;
+    }
+
+    // Epilogue
+    if direct_overwrite || direct_accum {
+        for i in 0..16usize {
+            let base = (i as u64) * 4;
+            let r_top: &mut [f32; 32] = (&mut c.row_mut(i)[..32]).try_into().unwrap();
+            amx.stz_pair(base, r_top);
+            let r_bot: &mut [f32; 32] = (&mut c.row_mut(i + 16)[..32]).try_into().unwrap();
+            amx.stz_pair(base + 2, r_bot);
+        }
+    } else {
         epilogue_f32_general(&amx, alpha, beta, c);
     }
 }
@@ -707,7 +618,7 @@ pub(crate) fn micro_f64_16x32_strided_b(
     beta: f64,
     mut c: MicroTileMut<'_, f64>,
 ) {
-    let (c_rs, c_cs, mr_eff, nr_eff) = (c.row_stride(), c.col_stride(), c.rows(), c.cols());
+    let (c_cs, mr_eff, nr_eff) = (c.col_stride(), c.rows(), c.cols());
     let b_rs = b.row_stride();
     assert!(mr_eff <= 16 && nr_eff <= 32);
     assert_packed_len(a_packed.len(), kc, 16);
@@ -721,76 +632,76 @@ pub(crate) fn micro_f64_16x32_strided_b(
         return;
     }
 
-    let a_ptr = a_packed.as_ptr();
-    let b_ptr = b.as_ptr();
-    let amx = unsafe { AmxGuard::enter() };
+    let amx = AmxGuard::enter();
 
     let full_row_major = mr_eff == 16 && nr_eff == 32 && c_cs == 1;
     let direct_overwrite = full_row_major && alpha == 1.0 && beta == 0.0;
     let direct_accum = full_row_major && alpha == 1.0 && beta == 1.0;
     let b_stride_bytes = (b_rs * std::mem::size_of::<f64>()) as u64;
-    let cp = c.as_mut_ptr();
+    let (a_steps, _) = a_packed[..kc * 16].as_chunks::<16>();
 
-    unsafe {
-        if direct_accum {
-            for i in 0..8usize {
-                let r_top = cp.add(i * c_rs);
-                let r_bot = cp.add((i + 8) * c_rs);
-                let base = (i as u64) * 8;
-                amx_ldz((1u64 << 62) | (base << 56) | ((r_top as u64) & PTR_MASK));
-                amx_ldz((1u64 << 62) | ((base + 2) << 56) | ((r_top.add(16) as u64) & PTR_MASK));
-                amx_ldz((1u64 << 62) | ((base + 4) << 56) | ((r_bot as u64) & PTR_MASK));
-                amx_ldz((1u64 << 62) | ((base + 6) << 56) | ((r_bot.add(16) as u64) & PTR_MASK));
-            }
+    if direct_accum {
+        for i in 0..8usize {
+            let base = (i as u64) * 8;
+            let r_top = c.row_mut(i);
+            let (t_lo, t_hi) = r_top[..32].split_at(16);
+            amx.ldz_pair(base, <&[f64; 16]>::try_from(t_lo).unwrap());
+            amx.ldz_pair(base + 2, <&[f64; 16]>::try_from(t_hi).unwrap());
+            let r_bot = c.row_mut(i + 8);
+            let (b_lo, b_hi) = r_bot[..32].split_at(16);
+            amx.ldz_pair(base + 4, <&[f64; 16]>::try_from(b_lo).unwrap());
+            amx.ldz_pair(base + 6, <&[f64; 16]>::try_from(b_hi).unwrap());
         }
+    }
 
-        let mut ap = a_ptr;
-        let mut bp = b_ptr;
-        let mut rem = kc;
+    // First k-step
+    {
+        let (b_lo, b_hi) = b.row(0)[..32].split_at(16);
+        amx.ldy_pair(0, &a_steps[0]);
+        amx.ldx_pair(0, <&[f64; 16]>::try_from(b_lo).unwrap());
+        amx.ldx_pair(2, <&[f64; 16]>::try_from(b_hi).unwrap());
+        let skip = !direct_accum;
+        amx.fma64(fma_op(0, 0, 0, skip));
+        amx.fma64(fma_op(0, 64, 1, skip));
+        amx.fma64(fma_op(0, 128, 2, skip));
+        amx.fma64(fma_op(0, 192, 3, skip));
+        amx.fma64(fma_op(64, 0, 4, skip));
+        amx.fma64(fma_op(64, 64, 5, skip));
+        amx.fma64(fma_op(64, 128, 6, skip));
+        amx.fma64(fma_op(64, 192, 7, skip));
+    }
 
-        // First k-step
-        {
-            amx_ldy((1u64 << 62) | ((ap as u64) & PTR_MASK));
-            amx_ldx((1u64 << 62) | ((bp as u64) & PTR_MASK));
-            amx_ldx((1u64 << 62) | (2u64 << 56) | ((bp.add(16) as u64) & PTR_MASK));
-            let skip = !direct_accum;
-            amx_fma64(fma_op(0, 0, 0, skip));
-            amx_fma64(fma_op(0, 64, 1, skip));
-            amx_fma64(fma_op(0, 128, 2, skip));
-            amx_fma64(fma_op(0, 192, 3, skip));
-            amx_fma64(fma_op(64, 0, 4, skip));
-            amx_fma64(fma_op(64, 64, 5, skip));
-            amx_fma64(fma_op(64, 128, 6, skip));
-            amx_fma64(fma_op(64, 192, 7, skip));
-            ap = ap.add(16);
-            bp = bp.add(b_rs);
-            rem -= 1;
-        }
+    // Main k-loop: 2x unrolled double-buffered across Y0..Y3 and X0..X7
+    let mut k_idx = 1usize;
+    let rem = kc - 1;
+    let pairs = rem / 2;
+    if pairs > 0 {
+        const F00: u64 = fma_op(0, 0, 0, false);
+        const F01: u64 = fma_op(0, 64, 1, false);
+        const F02: u64 = fma_op(0, 128, 2, false);
+        const F03: u64 = fma_op(0, 192, 3, false);
+        const F04: u64 = fma_op(64, 0, 4, false);
+        const F05: u64 = fma_op(64, 64, 5, false);
+        const F06: u64 = fma_op(64, 128, 6, false);
+        const F07: u64 = fma_op(64, 192, 7, false);
+        const F10: u64 = fma_op(128, 256, 0, false);
+        const F11: u64 = fma_op(128, 320, 1, false);
+        const F12: u64 = fma_op(128, 384, 2, false);
+        const F13: u64 = fma_op(128, 448, 3, false);
+        const F14: u64 = fma_op(192, 256, 4, false);
+        const F15: u64 = fma_op(192, 320, 5, false);
+        const F16: u64 = fma_op(192, 384, 6, false);
+        const F17: u64 = fma_op(192, 448, 7, false);
+        const PAIR0: u64 = 1u64 << 62;
+        const PAIR2: u64 = (1u64 << 62) | (2u64 << 56);
+        const PAIR4: u64 = (1u64 << 62) | (4u64 << 56);
+        const PAIR6: u64 = (1u64 << 62) | (6u64 << 56);
 
-        // Main k-loop: 2x unrolled double-buffered across Y0..Y3 and X0..X7
-        let pairs = rem / 2;
-        if pairs > 0 {
-            const F00: u64 = fma_op(0, 0, 0, false);
-            const F01: u64 = fma_op(0, 64, 1, false);
-            const F02: u64 = fma_op(0, 128, 2, false);
-            const F03: u64 = fma_op(0, 192, 3, false);
-            const F04: u64 = fma_op(64, 0, 4, false);
-            const F05: u64 = fma_op(64, 64, 5, false);
-            const F06: u64 = fma_op(64, 128, 6, false);
-            const F07: u64 = fma_op(64, 192, 7, false);
-            const F10: u64 = fma_op(128, 256, 0, false);
-            const F11: u64 = fma_op(128, 320, 1, false);
-            const F12: u64 = fma_op(128, 384, 2, false);
-            const F13: u64 = fma_op(128, 448, 3, false);
-            const F14: u64 = fma_op(192, 256, 4, false);
-            const F15: u64 = fma_op(192, 320, 5, false);
-            const F16: u64 = fma_op(192, 384, 6, false);
-            const F17: u64 = fma_op(192, 448, 7, false);
-            const PAIR0: u64 = 1u64 << 62;
-            const PAIR2: u64 = (1u64 << 62) | (2u64 << 56);
-            const PAIR4: u64 = (1u64 << 62) | (4u64 << 56);
-            const PAIR6: u64 = (1u64 << 62) | (6u64 << 56);
-
+        let ap = a_steps[1].as_ptr();
+        let bp = b.row(1).as_ptr();
+        // SAFETY: `amx` proves AMX is active; `a_steps` has `kc >= 1 + pairs * 2` 16-element
+        // chunks and `b` has `>= kc` row-contiguous rows of `>= 32` elements at stride `b_rs`.
+        unsafe {
             asm!(
                 "1:",
                 "orr x0, {ap}, {pair0}",
@@ -829,8 +740,8 @@ pub(crate) fn micro_f64_16x32_strided_b(
                 ".word 0x00201151", // fma64 x17
                 "subs {cnt}, {cnt}, #1",
                 "b.ne 1b",
-                ap = inout(reg) ap,
-                bp = inout(reg) bp,
+                ap = inout(reg) ap => _,
+                bp = inout(reg) bp => _,
                 cnt = inout(reg) pairs => _,
                 b_stride = in(reg) b_stride_bytes,
                 pair0 = in(reg) PAIR0,
@@ -857,37 +768,39 @@ pub(crate) fn micro_f64_16x32_strided_b(
                 in("x17") F17,
                 options(nostack)
             );
-            rem -= pairs * 2;
         }
-
-        if rem != 0 {
-            amx_ldy((1u64 << 62) | ((ap as u64) & PTR_MASK));
-            amx_ldx((1u64 << 62) | ((bp as u64) & PTR_MASK));
-            amx_ldx((1u64 << 62) | (2u64 << 56) | ((bp.add(16) as u64) & PTR_MASK));
-            amx_fma64(fma_op(0, 0, 0, false));
-            amx_fma64(fma_op(0, 64, 1, false));
-            amx_fma64(fma_op(0, 128, 2, false));
-            amx_fma64(fma_op(0, 192, 3, false));
-            amx_fma64(fma_op(64, 0, 4, false));
-            amx_fma64(fma_op(64, 64, 5, false));
-            amx_fma64(fma_op(64, 128, 6, false));
-            amx_fma64(fma_op(64, 192, 7, false));
-        }
-
-        // Epilogue
-        if direct_overwrite || direct_accum {
-            for i in 0..8usize {
-                let r_top = cp.add(i * c_rs);
-                let r_bot = cp.add((i + 8) * c_rs);
-                let base = (i as u64) * 8;
-                amx_stz((1u64 << 62) | (base << 56) | ((r_top as u64) & PTR_MASK));
-                amx_stz((1u64 << 62) | ((base + 2) << 56) | ((r_top.add(16) as u64) & PTR_MASK));
-                amx_stz((1u64 << 62) | ((base + 4) << 56) | ((r_bot as u64) & PTR_MASK));
-                amx_stz((1u64 << 62) | ((base + 6) << 56) | ((r_bot.add(16) as u64) & PTR_MASK));
-            }
-        }
+        k_idx += pairs * 2;
     }
-    if !(direct_overwrite || direct_accum) {
+
+    if k_idx < kc {
+        let (b_lo, b_hi) = b.row(k_idx)[..32].split_at(16);
+        amx.ldy_pair(0, &a_steps[k_idx]);
+        amx.ldx_pair(0, <&[f64; 16]>::try_from(b_lo).unwrap());
+        amx.ldx_pair(2, <&[f64; 16]>::try_from(b_hi).unwrap());
+        amx.fma64(fma_op(0, 0, 0, false));
+        amx.fma64(fma_op(0, 64, 1, false));
+        amx.fma64(fma_op(0, 128, 2, false));
+        amx.fma64(fma_op(0, 192, 3, false));
+        amx.fma64(fma_op(64, 0, 4, false));
+        amx.fma64(fma_op(64, 64, 5, false));
+        amx.fma64(fma_op(64, 128, 6, false));
+        amx.fma64(fma_op(64, 192, 7, false));
+    }
+
+    // Epilogue
+    if direct_overwrite || direct_accum {
+        for i in 0..8usize {
+            let base = (i as u64) * 8;
+            let r_top = c.row_mut(i);
+            let (t_lo, t_hi) = r_top[..32].split_at_mut(16);
+            amx.stz_pair(base, <&mut [f64; 16]>::try_from(t_lo).unwrap());
+            amx.stz_pair(base + 2, <&mut [f64; 16]>::try_from(t_hi).unwrap());
+            let r_bot = c.row_mut(i + 8);
+            let (b_lo, b_hi) = r_bot[..32].split_at_mut(16);
+            amx.stz_pair(base + 4, <&mut [f64; 16]>::try_from(b_lo).unwrap());
+            amx.stz_pair(base + 6, <&mut [f64; 16]>::try_from(b_hi).unwrap());
+        }
+    } else {
         epilogue_f64_general(&amx, alpha, beta, c);
     }
 }
