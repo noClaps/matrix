@@ -1960,16 +1960,13 @@ fn test_row_and_col_vector_algebraic_products_and_solvers() {
     assert!((dot_par - dot_ref).abs() < 1e-7 * dot_ref.abs().max(1.0));
 
     let norm_par = cy.norm_l2();
-    let norm_ref = cy
-        .as_slice()
-        .iter()
-        .map(|&v| v * v)
-        .sum::<f64>()
-        .sqrt();
+    let norm_ref = cy.as_slice().iter().map(|&v| v * v).sum::<f64>().sqrt();
     assert!((norm_par - norm_ref).abs() < 1e-9 * norm_ref);
 
     let mut cy_axpy = cy.clone();
-    cy_axpy.axpy(2.5, &ColVector::from_slice(rx.as_slice())).unwrap();
+    cy_axpy
+        .axpy(2.5, &ColVector::from_slice(rx.as_slice()))
+        .unwrap();
     for i in [0, 1, 131_071, 131_072, big_len - 1] {
         assert!((cy_axpy[i] - (cy[i] + 2.5 * rx[i])).abs() < 1e-12);
     }

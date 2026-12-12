@@ -9,7 +9,9 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use matrix::{ColVector, Complex, Matrix, RowVector, SMatrix, SquareMatrix, global_pool, matmul_views};
+use matrix::{
+    ColVector, Complex, Matrix, RowVector, SMatrix, SquareMatrix, global_pool, matmul_views,
+};
 
 fn bench<F: FnMut()>(label: &str, iters: usize, flops: f64, mut f: F) {
     // Warmup
@@ -329,15 +331,10 @@ fn bench_vectors() {
     );
 
     let mut y = ColVector::from_fn(n_dot, |i| ((i * 5 + 11) % 17) as f64 * 0.1);
-    bench(
-        "ColVector axpy 1,000,000",
-        20,
-        2.0 * n_dot as f64,
-        || {
-            y.axpy(2.5, &c).unwrap();
-            black_box(&y);
-        },
-    );
+    bench("ColVector axpy 1,000,000", 20, 2.0 * n_dot as f64, || {
+        y.axpy(2.5, &c).unwrap();
+        black_box(&y);
+    });
     bench(
         "ColVector norm_l2 1,000,000",
         20,

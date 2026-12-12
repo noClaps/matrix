@@ -1279,7 +1279,13 @@ macro_rules! impl_vector_common_traits {
 
         impl<T: fmt::Debug> fmt::Debug for $vec_ty<T> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}({}) {:?}", stringify!($vec_ty), self.len(), self.as_slice())
+                write!(
+                    f,
+                    "{}({}) {:?}",
+                    stringify!($vec_ty),
+                    self.len(),
+                    self.as_slice()
+                )
             }
         }
 
