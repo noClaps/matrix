@@ -3,6 +3,7 @@ use crate::gemm::gemm_sub;
 use crate::matrix::Matrix;
 use crate::submat::{SubMatMut, SubMatRef};
 use crate::traits::Float;
+use crate::vector::ColVector;
 
 /// Householder QR decomposition `A = Q * R` for any `m × n` matrix with `m >= n`.
 ///
@@ -14,7 +15,7 @@ use crate::traits::Float;
 /// # Example
 ///
 /// ```
-/// use matrix::{Matrix, Qr};
+/// use matrix::{ColVector, Matrix, Qr};
 ///
 /// // Overdetermined linear least-squares problem: fit y ≈ c0 + c1 * x
 /// let a = Matrix::from_rows(&[
@@ -22,11 +23,11 @@ use crate::traits::Float;
 ///     &[1.0, 1.0],
 ///     &[1.0, 2.0],
 /// ])?;
-/// let y = Matrix::from_col_vec(vec![1.0, 3.0, 5.0]);
+/// let y = ColVector::from_vec(vec![1.0, 3.0, 5.0]);
 /// let qr = Qr::decompose(&a)?;
-/// let coeffs = qr.solve_least_squares(&y)?;
-/// assert!((coeffs[(0, 0)] - 1.0).abs() < 1e-12);
-/// assert!((coeffs[(1, 0)] - 2.0).abs() < 1e-12);
+/// let coeffs = qr.solve_least_squares_vec(&y)?;
+/// assert!((coeffs[0] - 1.0).abs() < 1e-12);
+/// assert!((coeffs[1] - 2.0).abs() < 1e-12);
 /// # Ok::<(), matrix::MatrixError>(())
 /// ```
 #[derive(Clone, Debug)]
@@ -293,6 +294,19 @@ impl<T: Float> Qr<T> {
             }
         }
         Ok(x)
+    }
+
+    /// Solves the linear least-squares problem `min_x ||A * x - b||_2` for a column vector `b`,
+    /// returning a [`ColVector<T>`].
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `b.len() != m`, or
+    /// [`MatrixError::SingularMatrix`] if `R` is numerically rank-deficient.
+    #[inline]
+    pub fn solve_least_squares_vec(&self, b: &ColVector<T>) -> Result<ColVector<T>> {
+        Ok(ColVector::from_matrix_unchecked(
+            self.solve_least_squares(b.as_matrix())?,
+        ))
     }
 }
 
@@ -708,5 +722,16 @@ impl<T: Float> Matrix<T> {
     #[inline]
     pub fn solve_least_squares(&self, b: &Matrix<T>) -> Result<Matrix<T>> {
         Qr::decompose(self)?.solve_least_squares(b)
+    }
+
+    /// Solves the linear least-squares problem `min_x ||self * x - b||_2` for a column vector `b`,
+    /// returning a [`ColVector<T>`].
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::Underdetermined`], [`MatrixError::DimensionMismatch`], or
+    /// [`MatrixError::SingularMatrix`].
+    #[inline]
+    pub fn solve_least_squares_vec(&self, b: &ColVector<T>) -> Result<ColVector<T>> {
+        Qr::decompose(self)?.solve_least_squares_vec(b)
     }
 }

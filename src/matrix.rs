@@ -87,6 +87,20 @@ impl<T> Matrix<T> {
         self.rows == self.cols
     }
 
+    /// Returns `true` if `rows == 1`.
+    #[inline]
+    #[must_use]
+    pub fn is_row_vector(&self) -> bool {
+        self.rows == 1
+    }
+
+    /// Returns `true` if `cols == 1`.
+    #[inline]
+    #[must_use]
+    pub fn is_col_vector(&self) -> bool {
+        self.cols == 1
+    }
+
     /// Consumes this matrix and converts it into a [`crate::SquareMatrix<T>`] without copying.
     ///
     /// # Errors
@@ -94,6 +108,24 @@ impl<T> Matrix<T> {
     #[inline]
     pub fn into_square(self) -> Result<crate::SquareMatrix<T>> {
         crate::SquareMatrix::try_from_matrix(self)
+    }
+
+    /// Consumes this matrix and converts it into a [`crate::RowVector<T>`] without copying.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `self.rows() != 1`.
+    #[inline]
+    pub fn into_row_vector(self) -> Result<crate::RowVector<T>> {
+        crate::RowVector::try_from_matrix(self)
+    }
+
+    /// Consumes this matrix and converts it into a [`crate::ColVector<T>`] without copying.
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `self.cols() != 1`.
+    #[inline]
+    pub fn into_col_vector(self) -> Result<crate::ColVector<T>> {
+        crate::ColVector::try_from_matrix(self)
     }
 
     /// Returns a contiguous row-major slice of all matrix elements.
@@ -338,28 +370,6 @@ impl<T: Scalar> Matrix<T> {
             }
         }
         Self { rows, cols, data }
-    }
-
-    /// Creates a column vector (`len × 1`).
-    #[must_use]
-    pub fn from_col_vec(data: Vec<T>) -> Self {
-        let rows = data.len();
-        Self {
-            rows,
-            cols: 1,
-            data,
-        }
-    }
-
-    /// Creates a row vector (`1 × len`).
-    #[must_use]
-    pub fn from_row_vec(data: Vec<T>) -> Self {
-        let cols = data.len();
-        Self {
-            rows: 1,
-            cols,
-            data,
-        }
     }
 
     /// Cache-blocked owned transpose.
@@ -801,6 +811,17 @@ impl<T: Ring> Matrix<T> {
     #[inline]
     pub fn matmul(&self, rhs: &Self) -> Result<Self> {
         crate::gemm::matmul_views(self.as_view(), rhs.as_view())
+    }
+
+    /// Matrix-vector product `self * rhs` (`(m × n) * (n × 1) -> ColVector(m)`).
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `self.cols() != rhs.len()`.
+    #[inline]
+    pub fn mul_col(&self, rhs: &crate::ColVector<T>) -> Result<crate::ColVector<T>> {
+        Ok(crate::ColVector::from_matrix_unchecked(
+            self.matmul(rhs.as_matrix())?,
+        ))
     }
 
     /// High-performance matrix multiplication writing directly into pre-allocated `out`.

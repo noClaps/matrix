@@ -634,6 +634,15 @@ impl<T: Ring> SquareMatrix<T> {
         Ok(Self::from_matrix_unchecked(self.inner.matmul(&rhs.inner)?))
     }
 
+    /// Matrix-vector product `self * rhs` (`(n × n) * (n × 1) -> ColVector(n)`).
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `self.dim() != rhs.len()`.
+    #[inline]
+    pub fn mul_col(&self, rhs: &crate::ColVector<T>) -> Result<crate::ColVector<T>> {
+        self.inner.mul_col(rhs)
+    }
+
     /// High-performance matrix multiplication writing directly into pre-allocated `out`.
     ///
     /// # Errors
@@ -792,6 +801,17 @@ impl<T: PivotNorm> SquareMatrix<T> {
     #[inline]
     pub fn solve_square(&self, b: &Self) -> Result<Self> {
         Ok(Self::from_matrix_unchecked(self.lu().solve(&b.inner)?))
+    }
+
+    /// Solves the linear system `self * x = b` for a column vector `b`, returning a
+    /// [`crate::ColVector<T>`].
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `b.len() != self.dim()`, or
+    /// [`MatrixError::SingularMatrix`] if `self` is singular.
+    #[inline]
+    pub fn solve_vec(&self, b: &crate::ColVector<T>) -> Result<crate::ColVector<T>> {
+        self.lu().solve_vec(b)
     }
 
     /// Computes the matrix inverse `self^{-1}`, returning a [`SquareMatrix<T>`].

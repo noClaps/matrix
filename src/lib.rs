@@ -12,6 +12,9 @@
 //! - **Square [`SquareMatrix<T>`]**: Dynamically sized dense `n × n` matrices enforcing `rows == cols`
 //!   at the type level, with infallible [`SquareMatrix::trace`], [`SquareMatrix::transpose_in_place`],
 //!   [`SquareMatrix::lu`], [`SquareMatrix::det`], [`SquareMatrix::qr`], and [`SquareMatrix::pow`].
+//! - **Row & Column Vectors ([`RowVector<T>`], [`ColVector<T>`])**: Dynamically sized `1 × n` and
+//!   `n × 1` vector types enforcing orientation at the type level, with 1D indexing, zero-copy
+//!   [`Matrix<T>`] and [`MatrixView`] interop, and orientation-safe inner/outer/matrix-vector products.
 //! - **Zero-Copy Strided Views ([`MatrixView`], [`MatrixViewMut`])**: `O(1)` transpose
 //!   ([`Matrix::t`]) and submatrix slicing ([`Matrix::slice`]) directly consumable by GEMM
 //!   and Kronecker operations without copying.
@@ -68,19 +71,19 @@
 //! ## Linear Solvers and Decompositions
 //!
 //! ```
-//! use matrix::Matrix;
+//! use matrix::{ColVector, Matrix};
 //!
 //! let a = Matrix::from_rows(&[
 //!     &[4.0f64, 2.0],
 //!     &[2.0, 3.0],
 //! ])?;
-//! let rhs = Matrix::from_col_vec(vec![8.0, 7.0]);
+//! let rhs = ColVector::from_vec(vec![8.0, 7.0]);
 //!
 //! // Solve A x = rhs via LU or Cholesky (since A is SPD)
-//! let x_lu = a.solve(&rhs)?;
-//! let x_chol = a.cholesky()?.solve(&rhs)?;
-//! assert!((x_lu[(0, 0)] - 1.25).abs() < 1e-12);
-//! assert!((x_chol[(1, 0)] - 1.5).abs() < 1e-12);
+//! let x_lu = a.solve_vec(&rhs)?;
+//! let x_chol = a.cholesky()?.solve_vec(&rhs)?;
+//! assert!((x_lu[0] - 1.25).abs() < 1e-12);
+//! assert!((x_chol[1] - 1.5).abs() < 1e-12);
 //!
 //! // Symmetric eigendecomposition & SVD
 //! let eig = a.symmetric_eigen()?;
@@ -110,15 +113,15 @@
 //! ## Kronecker Product, Broadcasting, and Reductions
 //!
 //! ```
-//! use matrix::{Axis, Matrix};
+//! use matrix::{Axis, Matrix, RowVector};
 //!
 //! let a = Matrix::from_rows(&[&[1.0f64, 2.0], &[3.0, 4.0]])?;
 //! let b = Matrix::eye(2);
 //! let k = a.kron(&b);
 //! assert_eq!(k.shape(), (4, 4));
 //!
-//! let bias = Matrix::from_row_vec(vec![10.0, 20.0]);
-//! let shifted = a.broadcast_add(&bias)?;
+//! let bias = RowVector::from_vec(vec![10.0, 20.0]);
+//! let shifted = a.broadcast_add(bias.as_matrix())?;
 //! assert_eq!(shifted.sum_axis(Axis::Rows).as_slice(), &[24.0, 46.0]);
 //! # Ok::<(), matrix::MatrixError>(())
 //! ```
@@ -155,6 +158,7 @@ pub mod static_matrix;
 pub(crate) mod submat;
 pub mod thread_pool;
 pub mod traits;
+pub mod vector;
 pub mod view;
 
 pub use complex::*;
@@ -169,4 +173,5 @@ pub use square_matrix::SquareMatrix;
 pub use static_matrix::SMatrix;
 pub use thread_pool::{ThreadPool, global_pool};
 pub use traits::{Field, Float, PivotNorm, Ring, Scalar, SignedRing};
+pub use vector::{ColVector, RowVector};
 pub use view::{MatrixView, MatrixViewMut};

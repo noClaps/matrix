@@ -8,8 +8,8 @@
 use std::ops::{Add, AddAssign, Mul, MulAssign, Sub, SubAssign};
 
 use matrix::{
-    Axis, Cholesky, Complex, ComplexFloat, Lu, Matrix, MatrixError, Qr, Ring, SMatrix, Scalar,
-    SquareMatrix, Svd, SymmetricEigen, gemm_views, matmul_views,
+    Axis, Cholesky, ColVector, Complex, ComplexFloat, Lu, Matrix, MatrixError, Qr, Ring, RowVector,
+    SMatrix, Scalar, SquareMatrix, Svd, SymmetricEigen, gemm_views, matmul_views,
 };
 
 // Deterministic pseudo-random generator (zero dependencies)
@@ -1681,4 +1681,250 @@ fn test_scalar_multiplication_views() {
     assert_eq!(m[(0, 0)], 0.5);
     assert_eq!(m[(0, 1)], 10.0);
     assert_eq!(m[(2, 3)], 6.0);
+}
+
+#[test]
+fn test_row_and_col_vector_construction_and_conversions() {
+    // RowVector construction
+    let r1 = RowVector::from_vec(vec![1.0f64, 2.0, 3.0]);
+    assert_eq!(r1.shape(), (1, 3));
+    assert_eq!(r1.rows(), 1);
+    assert_eq!(r1.cols(), 3);
+    assert_eq!(r1.len(), 3);
+    assert!(!r1.is_empty());
+    assert_eq!(r1.as_slice(), &[1.0, 2.0, 3.0]);
+    assert_eq!(r1[1], 2.0);
+    assert_eq!(r1.get(2), Some(&3.0));
+    assert_eq!(r1.get(3), None);
+
+    let r_slice = RowVector::from_slice(&[1.0f64, 2.0, 3.0]);
+    let r_fn = RowVector::from_fn(3, |i| (i + 1) as f64);
+    let r_iter: RowVector<f64> = [1.0, 2.0, 3.0].into_iter().collect();
+    let r_from_vec: RowVector<f64> = vec![1.0, 2.0, 3.0].into();
+    assert_eq!(r1, r_slice);
+    assert_eq!(r1, r_fn);
+    assert_eq!(r1, r_iter);
+    assert_eq!(r1, r_from_vec);
+
+    // ColVector construction
+    let c1 = ColVector::from_vec(vec![4.0f64, 5.0, 6.0]);
+    assert_eq!(c1.shape(), (3, 1));
+    assert_eq!(c1.rows(), 3);
+    assert_eq!(c1.cols(), 1);
+    assert_eq!(c1.len(), 3);
+    assert!(!c1.is_empty());
+    assert_eq!(c1.as_slice(), &[4.0, 5.0, 6.0]);
+    assert_eq!(c1[0], 4.0);
+    assert_eq!(c1.get(2), Some(&6.0));
+    assert_eq!(c1.get(3), None);
+
+    let c_slice = ColVector::from_slice(&[4.0f64, 5.0, 6.0]);
+    let c_fn = ColVector::from_fn(3, |i| (i + 4) as f64);
+    let c_iter: ColVector<f64> = [4.0, 5.0, 6.0].into_iter().collect();
+    let c_from_vec: ColVector<f64> = vec![4.0, 5.0, 6.0].into();
+    assert_eq!(c1, c_slice);
+    assert_eq!(c1, c_fn);
+    assert_eq!(c1, c_iter);
+    assert_eq!(c1, c_from_vec);
+
+    // Empty vectors
+    let r_empty = RowVector::<f64>::zeros(0);
+    assert_eq!(r_empty.shape(), (1, 0));
+    assert!(r_empty.is_empty());
+    let c_empty = ColVector::<f64>::zeros(0);
+    assert_eq!(c_empty.shape(), (0, 1));
+    assert!(c_empty.is_empty());
+
+    // Matrix <-> RowVector / ColVector zero-copy conversions
+    let rm: Matrix<f64> = r1.clone().into();
+    assert!(rm.is_row_vector());
+    assert!(!rm.is_col_vector());
+    assert_eq!(rm.shape(), (1, 3));
+    let r_back = rm.into_row_vector().unwrap();
+    assert_eq!(r_back, r1);
+
+    let cm: Matrix<f64> = c1.clone().into();
+    assert!(cm.is_col_vector());
+    assert!(!cm.is_row_vector());
+    assert_eq!(cm.shape(), (3, 1));
+    let c_back = cm.into_col_vector().unwrap();
+    assert_eq!(c_back, c1);
+
+    // Shape enforcement on TryFrom<Matrix>
+    let rect = Matrix::zeros(2, 3);
+    assert!(matches!(
+        RowVector::<f64>::try_from(rect.clone()),
+        Err(MatrixError::DimensionMismatch {
+            expected: (1, 3),
+            actual: (2, 3),
+        })
+    ));
+    assert!(matches!(
+        ColVector::<f64>::try_from(rect),
+        Err(MatrixError::DimensionMismatch {
+            expected: (2, 1),
+            actual: (2, 3),
+        })
+    ));
+
+    // Row <-> Col transpose & zero-copy reinterpret
+    let r_as_c = r1.transpose();
+    assert_eq!(r_as_c.shape(), (3, 1));
+    assert_eq!(r_as_c.as_slice(), r1.as_slice());
+    assert_eq!(r_as_c.transpose(), r1);
+    assert_eq!(r1.clone().into_col().into_row(), r1);
+
+    // SMatrix interop
+    let s_row = SMatrix::from_array([[1.0f64, 2.0, 3.0]]);
+    let r_from_s = RowVector::from(s_row);
+    assert_eq!(r_from_s, r1);
+    let s_row_back: SMatrix<f64, 1, 3> = (&r_from_s).try_into().unwrap();
+    assert_eq!(s_row_back, s_row);
+    assert!(r_from_s.try_to_smatrix::<2>().is_err());
+
+    let s_col = SMatrix::from_array([[4.0f64], [5.0], [6.0]]);
+    let c_from_s = ColVector::from(s_col);
+    assert_eq!(c_from_s, c1);
+    let s_col_back: SMatrix<f64, 3, 1> = (&c_from_s).try_into().unwrap();
+    assert_eq!(s_col_back, s_col);
+    assert!(c_from_s.try_to_smatrix::<4>().is_err());
+}
+
+#[test]
+fn test_row_and_col_vector_ops_norms_and_operators() {
+    let mut r = RowVector::from_vec(vec![3.0f64, -4.0, 0.0]);
+    let r2 = RowVector::from_vec(vec![1.0f64, 2.0, 5.0]);
+
+    // Norms (especially L_inf == max |v_i|, NOT L1)
+    assert!((r.norm_l2() - 5.0).abs() < 1e-12);
+    assert!((r.norm_l1() - 7.0).abs() < 1e-12);
+    assert!((r.norm_inf() - 4.0).abs() < 1e-12);
+    assert!((r.norm_max() - 4.0).abs() < 1e-12);
+    assert!((r.mean().unwrap() - (-1.0 / 3.0)).abs() < 1e-12);
+
+    let r_unit = r.normalize().unwrap();
+    assert!((r_unit.norm_l2() - 1.0).abs() < 1e-12);
+    assert!(RowVector::<f64>::zeros(3).normalize().is_err());
+
+    let c = ColVector::from_vec(vec![3.0f64, -4.0, 0.0]);
+    assert!((c.norm_l2() - 5.0).abs() < 1e-12);
+    assert!((c.norm_l1() - 7.0).abs() < 1e-12);
+    assert!((c.norm_inf() - 4.0).abs() < 1e-12);
+    assert!((c.normalize().unwrap().norm_l2() - 1.0).abs() < 1e-12);
+    assert!(ColVector::<f64>::zeros(3).normalize().is_err());
+
+    // Arithmetic & scalar ops
+    assert_eq!((&r + &r2).as_slice(), &[4.0, -2.0, 5.0]);
+    assert_eq!((&r - &r2).as_slice(), &[2.0, -6.0, -5.0]);
+    assert_eq!((-&r).as_slice(), &[-3.0, 4.0, 0.0]);
+    assert_eq!((&r * 2.0).as_slice(), &[6.0, -8.0, 0.0]);
+    assert_eq!((2.0 * &r).as_slice(), &[6.0, -8.0, 0.0]);
+    assert_eq!((2.0 * r.clone()).as_slice(), &[6.0, -8.0, 0.0]);
+    assert_eq!((&r / 2.0).as_slice(), &[1.5, -2.0, 0.0]);
+    assert_eq!(r.hadamard(&r2).unwrap().as_slice(), &[3.0, -8.0, 0.0]);
+    assert_eq!(r.dot(&r2).unwrap(), -5.0);
+    assert_eq!(r.sum(), -1.0);
+
+    r.axpy(2.0, &r2).unwrap();
+    assert_eq!(r.as_slice(), &[5.0, 0.0, 10.0]);
+    r.swap(0, 2);
+    assert_eq!(r.as_slice(), &[10.0, 0.0, 5.0]);
+
+    // Subvector slicing
+    let sub_r = r.slice(1..3).unwrap();
+    assert_eq!(sub_r.shape(), (1, 2));
+    assert_eq!(sub_r[(0, 0)], 0.0);
+    assert_eq!(sub_r[(0, 1)], 5.0);
+
+    let sub_c = c.slice(0..2).unwrap();
+    assert_eq!(sub_c.shape(), (2, 1));
+    assert_eq!(sub_c[(0, 0)], 3.0);
+    assert_eq!(sub_c[(1, 0)], -4.0);
+
+    // Complex left & right scaling
+    let vc = ColVector::from_vec(vec![Complex::new(1.0f64, 2.0), Complex::new(-1.0, 3.0)]);
+    let alpha = Complex::new(0.0, 1.0);
+    assert_eq!(alpha * &vc, &vc * alpha);
+    assert_eq!(alpha * vc.clone(), vc * alpha);
+
+    // Kronecker product preserves orientation
+    let rk = RowVector::from_vec(vec![1i32, 2]).kron(&RowVector::from_vec(vec![3, 4]));
+    assert_eq!(rk.shape(), (1, 4));
+    assert_eq!(rk.as_slice(), &[3, 4, 6, 8]);
+    let ck = ColVector::from_vec(vec![1i32, 2]).kron(&ColVector::from_vec(vec![3, 4]));
+    assert_eq!(ck.shape(), (4, 1));
+    assert_eq!(ck.as_slice(), &[3, 4, 6, 8]);
+
+    // Debug & Display
+    let dbg_r = format!("{:?}", RowVector::from_vec(vec![1, 2]));
+    assert_eq!(dbg_r, "RowVector(2) [1, 2]");
+    let dbg_c = format!("{:?}", ColVector::from_vec(vec![1, 2]));
+    assert_eq!(dbg_c, "ColVector(2) [1, 2]");
+}
+
+#[test]
+fn test_row_and_col_vector_algebraic_products_and_solvers() {
+    let row = RowVector::from_vec(vec![1.0f64, 2.0, 3.0]);
+    let col = ColVector::from_vec(vec![4.0f64, 5.0, 6.0]);
+
+    // Inner product: RowVector * ColVector -> scalar
+    assert_eq!(&row * &col, 32.0);
+    assert_eq!(row.clone() * col.clone(), 32.0);
+    assert!(row.mul_col(&ColVector::from_vec(vec![1.0, 2.0])).is_err());
+
+    // Outer product: ColVector * RowVector -> Matrix
+    let outer = &col * &row;
+    assert_eq!(outer.shape(), (3, 3));
+    assert_eq!(outer[(0, 0)], 4.0);
+    assert_eq!(outer[(1, 2)], 15.0);
+    assert_eq!(outer[(2, 2)], 18.0);
+    assert_eq!(col.clone() * row.clone(), outer);
+
+    // Matrix * ColVector -> ColVector
+    let a = Matrix::from_rows(&[&[1.0f64, 0.0, 2.0], &[0.0, 3.0, -1.0]]).unwrap();
+    let y = &a * &col;
+    assert_eq!(y.shape(), (2, 1));
+    assert_eq!(y.as_slice(), &[16.0, 9.0]);
+    assert_eq!(a.clone() * col.clone(), y);
+    assert!(a.mul_col(&ColVector::from_vec(vec![1.0, 2.0])).is_err());
+
+    // RowVector * Matrix -> RowVector
+    let r2 = RowVector::from_vec(vec![2.0f64, -1.0]);
+    let w = &r2 * &a;
+    assert_eq!(w.shape(), (1, 3));
+    assert_eq!(w.as_slice(), &[2.0, -3.0, 5.0]);
+    assert_eq!(r2.clone() * a, w);
+
+    // SquareMatrix * ColVector and RowVector * SquareMatrix
+    let sq = SquareMatrix::from_rows(&[&[4.0f64, 2.0], &[2.0, 3.0]]).unwrap();
+    let b = ColVector::from_vec(vec![8.0f64, 7.0]);
+    let x_sq = sq.solve_vec(&b).unwrap();
+    assert!((x_sq[0] - 1.25).abs() < 1e-12);
+    assert!((x_sq[1] - 1.5).abs() < 1e-12);
+    let recon = &sq * &x_sq;
+    assert!((&recon - &b).norm_max() < 1e-12);
+
+    let r_sq = &RowVector::from_vec(vec![1.0f64, 2.0]) * &sq;
+    assert_eq!(r_sq.as_slice(), &[8.0, 8.0]);
+
+    // Matrix::solve_vec, Lu::solve_vec, Cholesky::solve_vec
+    let m = sq.as_matrix();
+    let x_lu = m.solve_vec(&b).unwrap();
+    let x_chol = m.cholesky().unwrap().solve_vec(&b).unwrap();
+    assert!((&x_lu - &x_sq).norm_max() < 1e-12);
+    assert!((&x_chol - &x_sq).norm_max() < 1e-12);
+
+    // Qr::solve_least_squares_vec & Matrix::solve_least_squares_vec
+    let design = Matrix::from_rows(&[&[1.0f64, 0.0], &[1.0, 1.0], &[1.0, 2.0]]).unwrap();
+    let target = ColVector::from_vec(vec![1.0, 3.0, 5.0]);
+    let coeffs = design.solve_least_squares_vec(&target).unwrap();
+    assert_eq!(coeffs.len(), 2);
+    assert!((coeffs[0] - 1.0).abs() < 1e-12);
+    assert!((coeffs[1] - 2.0).abs() < 1e-12);
+
+    // Broadcasting with RowVector / ColVector via as_matrix()
+    let mat = Matrix::from_rows(&[&[1.0f64, 2.0], &[3.0, 4.0]]).unwrap();
+    let bias = RowVector::from_vec(vec![10.0, 20.0]);
+    let shifted = mat.broadcast_add(bias.as_matrix()).unwrap();
+    assert_eq!(shifted.as_slice(), &[11.0, 22.0, 13.0, 24.0]);
 }

@@ -8,6 +8,7 @@ A fast, **zero-dependency** generic matrix and linear algebra library in Rust.
 
 - **Dynamic `Matrix<T>`**: Contiguous row-major dense matrices backed by safe `Vec<T>`.
 - **Square `SquareMatrix<T>`**: Dynamically sized dense `n × n` matrices enforcing `rows == cols` at the type level, with zero-copy `Matrix` conversions and infallible `trace`, `transpose_in_place`, `lu`, `det`, `qr`, and binary exponentiation (`pow`).
+- **Row & Column Vectors (`RowVector<T>` / `ColVector<T>`)**: Dynamically sized `1 × n` and `n × 1` vectors enforcing orientation at the type level, with 1D indexing, zero-copy `Matrix`/`MatrixView` conversions, and orientation-safe inner/outer/matrix-vector products.
 - **Zero-Copy Strided Views (`MatrixView` / `MatrixViewMut`)**: `O(1)` transpose (`.t()`) and submatrix slicing (`.slice()`) consumed directly by GEMM and Kronecker operations with no intermediate copies.
 - **Stack-Allocated `SMatrix<T, R, C>`**: Const-generic fixed-size matrices with zero heap allocation, safe view interop, closed-form 2×2 and 3×3 determinants/inverses, and 3D `cross`.
 - **Generic Over Arbitrary Rings & Fields**:
@@ -28,7 +29,7 @@ A fast, **zero-dependency** generic matrix and linear algebra library in Rust.
 ## Quick Start
 
 ```rust
-use matrix::{Axis, Matrix, SMatrix, gemm_views, matmul_views};
+use matrix::{Axis, ColVector, Matrix, RowVector, SMatrix, gemm_views, matmul_views};
 
 fn main() -> matrix::Result<()> {
     // Dynamic matrices & high-performance GEMM
@@ -36,12 +37,12 @@ fn main() -> matrix::Result<()> {
         &[4.0f64, 2.0],
         &[2.0, 3.0],
     ])?;
-    let b = Matrix::from_col_vec(vec![8.0, 7.0]);
+    let b = ColVector::from_vec(vec![8.0, 7.0]);
 
     // Linear solvers & decompositions
-    let x = a.solve(&b)?;                  // Blocked LU
+    let x = a.solve_vec(&b)?;              // Blocked LU
     let chol = a.cholesky()?;              // Blocked Cholesky (SPD)
-    let x_spd = chol.solve(&b)?;
+    let x_spd = chol.solve_vec(&b)?;
     let eig = a.symmetric_eigen()?;        // A = V D V^T
     let svd = a.svd()?;                    // A = U Σ V^T
 
@@ -54,8 +55,8 @@ fn main() -> matrix::Result<()> {
 
     // Kronecker product, broadcasting, and axis reductions
     let k = a.kron(&Matrix::eye(2));
-    let bias = Matrix::from_row_vec(vec![1.0, -1.0]);
-    let shifted = a.broadcast_add(&bias)?;
+    let bias = RowVector::from_vec(vec![1.0, -1.0]);
+    let shifted = a.broadcast_add(bias.as_matrix())?;
     let col_sums = shifted.sum_axis(Axis::Rows);
 
     // Stack-allocated fixed-size matrix

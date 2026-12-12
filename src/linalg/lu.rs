@@ -4,6 +4,7 @@ use crate::matrix::Matrix;
 use crate::submat::{SubMatMut, SubMatRef};
 use crate::thread_pool::global_pool;
 use crate::traits::PivotNorm;
+use crate::vector::ColVector;
 
 /// LU decomposition with partial pivoting: `P * A = L * U`.
 ///
@@ -14,19 +15,19 @@ use crate::traits::PivotNorm;
 /// # Example
 ///
 /// ```
-/// use matrix::{Lu, Matrix};
+/// use matrix::{ColVector, Lu, Matrix};
 ///
 /// let a = Matrix::from_rows(&[
 ///     &[2.0f64, 1.0, -1.0],
 ///     &[-3.0, -1.0, 2.0],
 ///     &[-2.0, 1.0, 2.0],
 /// ])?;
-/// let b = Matrix::from_col_vec(vec![8.0, -11.0, -3.0]);
+/// let b = ColVector::from_vec(vec![8.0, -11.0, -3.0]);
 /// let lu = Lu::decompose(&a)?;
-/// let x = lu.solve(&b)?;
-/// assert!((x[(0, 0)] - 2.0).abs() < 1e-12);
-/// assert!((x[(1, 0)] - 3.0).abs() < 1e-12);
-/// assert!((x[(2, 0)] - (-1.0)).abs() < 1e-12);
+/// let x = lu.solve_vec(&b)?;
+/// assert!((x[0] - 2.0).abs() < 1e-12);
+/// assert!((x[1] - 3.0).abs() < 1e-12);
+/// assert!((x[2] - (-1.0)).abs() < 1e-12);
 /// # Ok::<(), matrix::MatrixError>(())
 /// ```
 #[derive(Clone, Debug)]
@@ -586,6 +587,16 @@ impl<T: PivotNorm> Lu<T> {
         Ok(x)
     }
 
+    /// Solves `A * x = b` for a column vector `b`, returning a [`ColVector<T>`].
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `b.len() != n`, or
+    /// [`MatrixError::SingularMatrix`] if the factored matrix is singular.
+    #[inline]
+    pub fn solve_vec(&self, b: &ColVector<T>) -> Result<ColVector<T>> {
+        Ok(ColVector::from_matrix_unchecked(self.solve(b.as_matrix())?))
+    }
+
     /// Computes the matrix inverse `A^{-1}`.
     ///
     /// Uses recursive Level-3 unit-lower triangular inversion `Y = L^{-1}`,
@@ -673,6 +684,17 @@ impl<T: PivotNorm> Matrix<T> {
     /// [`MatrixError::SingularMatrix`].
     pub fn solve(&self, b: &Matrix<T>) -> Result<Matrix<T>> {
         Lu::decompose(self)?.solve(b)
+    }
+
+    /// Solves the linear system `self * x = b` for a column vector `b`, returning a
+    /// [`ColVector<T>`].
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::NotSquare`], [`MatrixError::DimensionMismatch`], or
+    /// [`MatrixError::SingularMatrix`].
+    #[inline]
+    pub fn solve_vec(&self, b: &ColVector<T>) -> Result<ColVector<T>> {
+        Lu::decompose(self)?.solve_vec(b)
     }
 
     /// Computes the matrix inverse `self^{-1}`.

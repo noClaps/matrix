@@ -4,6 +4,7 @@ use crate::matrix::Matrix;
 use crate::submat::{SubMatMut, SubMatRef};
 use crate::thread_pool::global_pool;
 use crate::traits::Float;
+use crate::vector::ColVector;
 
 /// Cholesky decomposition `A = L * L^T` for symmetric positive definite matrices.
 ///
@@ -278,6 +279,15 @@ impl<T: Float> Cholesky<T> {
         }
 
         Ok(x)
+    }
+
+    /// Solves `A * x = b` (`L * L^T * x = b`) for a column vector `b`, returning a [`ColVector<T>`].
+    ///
+    /// # Errors
+    /// Returns [`MatrixError::DimensionMismatch`] if `b.len() != self.l().rows()`.
+    #[inline]
+    pub fn solve_vec(&self, b: &ColVector<T>) -> Result<ColVector<T>> {
+        Ok(ColVector::from_matrix_unchecked(self.solve(b.as_matrix())?))
     }
 
     /// Computes `A^{-1}` using the Cholesky factor.
