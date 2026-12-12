@@ -1927,4 +1927,50 @@ fn test_row_and_col_vector_algebraic_products_and_solvers() {
     let bias = RowVector::from_vec(vec![10.0, 20.0]);
     let shifted = mat.broadcast_add(bias.as_matrix()).unwrap();
     assert_eq!(shifted.as_slice(), &[11.0, 22.0, 13.0, 24.0]);
+
+    // Large non-power-of-2 parallel GEMV / outer / dot / axpy / norm_l2 paths
+    let rows = 301usize;
+    let cols = 257usize;
+    let big_a = Matrix::from_fn(rows, cols, |r, c| ((r * 7 + c * 13) % 23) as f64 * 0.1);
+    let big_col = ColVector::from_fn(cols, |i| ((i * 5 + 3) % 19) as f64 * 0.1);
+    let big_row = RowVector::from_fn(rows, |i| ((i * 11 + 1) % 17) as f64 * 0.1);
+
+    let mv = &big_a * &big_col;
+    let mv_ref = big_a.matmul(big_col.as_matrix()).unwrap();
+    assert!((mv.as_matrix() - &mv_ref).norm_max() < 1e-10);
+
+    let vm = &big_row * &big_a;
+    let vm_ref = big_row.as_matrix().matmul(&big_a).unwrap();
+    assert!((vm.as_matrix() - &vm_ref).norm_max() < 1e-10);
+
+    let outer_big = &big_col * &big_row;
+    let outer_ref = big_col.as_matrix().matmul(big_row.as_matrix()).unwrap();
+    assert!((&outer_big - &outer_ref).norm_max() < 1e-10);
+
+    let big_len = 200_003usize;
+    let rx = RowVector::from_fn(big_len, |i| ((i * 3 + 1) % 13) as f64 * 0.1);
+    let cy = ColVector::from_fn(big_len, |i| ((i * 5 + 2) % 11) as f64 * 0.1);
+    let dot_par: f64 = &rx * &cy;
+    let dot_ref: f64 = rx
+        .as_slice()
+        .iter()
+        .zip(cy.as_slice().iter())
+        .map(|(&a, &b)| a * b)
+        .sum();
+    assert!((dot_par - dot_ref).abs() < 1e-7 * dot_ref.abs().max(1.0));
+
+    let norm_par = cy.norm_l2();
+    let norm_ref = cy
+        .as_slice()
+        .iter()
+        .map(|&v| v * v)
+        .sum::<f64>()
+        .sqrt();
+    assert!((norm_par - norm_ref).abs() < 1e-9 * norm_ref);
+
+    let mut cy_axpy = cy.clone();
+    cy_axpy.axpy(2.5, &ColVector::from_slice(rx.as_slice())).unwrap();
+    for i in [0, 1, 131_071, 131_072, big_len - 1] {
+        assert!((cy_axpy[i] - (cy[i] + 2.5 * rx[i])).abs() < 1e-12);
+    }
 }

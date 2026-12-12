@@ -69,13 +69,13 @@ Comparing `matrix::{RowVector, ColVector}` against `faer::{Row, Col}`, `ndarray:
 
 | Operation | `matrix` | `faer` | `ndarray` | `nalgebra` |
 |---|---:|---:|---:|---:|
-| Dot `Row * Col` (`4096`) | 609.28 ns | 640.72 ns | **188.95 ns** | 3.69 µs |
-| Dot `Row * Col` (`1M`) | 190.40 µs | 243.26 µs | **82.90 µs** | 894.27 µs |
-| Outer `Col * Row` (`512×512`) | 48.05 µs | 88.46 µs | 101.33 µs | **30.23 µs** |
-| MatVec `Matrix * Col` (`1024²`) | 3.585 ms | 118.04 µs | **38.51 µs** | 164.85 µs |
-| VecMat `Row * Matrix` (`1024²`) | 151.33 µs | 93.42 µs | **37.13 µs** | 843.81 µs |
-| AXPY `y += αx` (`1M`) | **224.57 µs** | 627.38 µs | 225.96 µs | 224.69 µs |
-| L2 Norm (`1M`) | 150.86 µs | 506.97 µs | **77.61 µs** | 115.39 µs |
+| Dot `Row * Col` (`4096`) | 610.02 ns | 647.20 ns | **185.64 ns** | 3.79 µs |
+| Dot `Row * Col` (`1M`) | 168.41 µs | 228.40 µs | **101.56 µs** | 913.57 µs |
+| Outer `Col * Row` (`512×512`) | **29.65 µs** | 83.47 µs | 93.95 µs | 32.28 µs |
+| MatVec `Matrix * Col` (`1024²`) | 71.75 µs | 115.96 µs | **29.61 µs** | 164.83 µs |
+| VecMat `Row * Matrix` (`1024²`) | 129.08 µs | 91.60 µs | **27.28 µs** | 837.89 µs |
+| AXPY `y += αx` (`1M`) | **185.17 µs** | 602.76 µs | 221.02 µs | 222.46 µs |
+| L2 Norm (`1M`) | **68.33 µs** | 503.15 µs | 69.97 µs | 112.88 µs |
 
 ---
 
@@ -113,12 +113,12 @@ Run with `cargo run --release --example bench` ([examples/bench.rs](examples/ben
 | `SquareMatrix::det` `3×3` × 1,000,000 (`f64`, closed-form) | 1.339 ms | — |
 | `SquareMatrix::det` `512×512` (`f64`, LU) | 2.008 ms | **44.57 GFLOP/s** |
 | `SquareMatrix::inverse` `512×512` (`f64`, LU) | 3.329 ms | **80.64 GFLOP/s** |
-| `RowVector * ColVector` `1,000,000` (`f64`, dot) | 0.185 ms | **10.82 GFLOP/s** |
-| `ColVector * RowVector` `512×512` (`f64`, outer) | 0.058 ms | **4.51 GFLOP/s** |
-| `Matrix * ColVector` `1024×1024` (`f64`) | 3.486 ms | **0.60 GFLOP/s** |
-| `RowVector * Matrix` `1024×1024` (`f64`) | 0.143 ms | **14.70 GFLOP/s** |
-| `ColVector::axpy` `1,000,000` (`f64`) | 0.213 ms | **9.39 GFLOP/s** |
-| `ColVector::norm_l2` `1,000,000` (`f64`) | 0.147 ms | **13.63 GFLOP/s** |
+| `RowVector * ColVector` `1,000,000` (`f64`, dot) | 0.126 ms | **15.93 GFLOP/s** |
+| `ColVector * RowVector` `512×512` (`f64`, outer) | 0.023 ms | **11.17 GFLOP/s** |
+| `Matrix * ColVector` `1024×1024` (`f64`) | 0.044 ms | **47.22 GFLOP/s** |
+| `RowVector * Matrix` `1024×1024` (`f64`) | 0.089 ms | **23.48 GFLOP/s** |
+| `ColVector::axpy` `1,000,000` (`f64`) | 0.128 ms | **15.58 GFLOP/s** |
+| `ColVector::norm_l2` `1,000,000` (`f64`) | 0.043 ms | **46.20 GFLOP/s** |
 
 ---
 

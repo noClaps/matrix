@@ -750,7 +750,19 @@ impl<T: Ring> Matrix<T> {
                 actual: x.shape(),
             });
         }
-        T::axpy_contiguous(alpha, &x.data, &mut self.data);
+        let len = self.data.len();
+        let pool = crate::thread_pool::global_pool();
+        if len >= 131_072 && pool.num_threads() > 1 {
+            let n_chunks = pool.num_threads().min(8);
+            let chunk = len.div_ceil(n_chunks);
+            let src = x.data.as_slice();
+            pool.parallel_for_chunks_mut(&mut self.data, chunk, |tid, y_chunk| {
+                let start = tid * chunk;
+                T::axpy_contiguous(alpha, &src[start..start + y_chunk.len()], y_chunk);
+            });
+        } else {
+            T::axpy_contiguous(alpha, &x.data, &mut self.data);
+        }
         Ok(())
     }
 
@@ -765,27 +777,7 @@ impl<T: Ring> Matrix<T> {
                 actual: rhs.shape(),
             });
         }
-        let len = self.data.len();
-        let pool = crate::thread_pool::global_pool();
-        if len >= 131_072 && pool.num_threads() > 1 {
-            let n_chunks = pool.num_threads().min(16);
-            let chunk = len.div_ceil(n_chunks);
-            let actual = len.div_ceil(chunk);
-            let mut partials = [T::zero(); 16];
-            let a = self.data.as_slice();
-            let b = rhs.data.as_slice();
-            pool.parallel_for_chunks_mut(&mut partials[..actual], 1, |tid, slot| {
-                let start = tid * chunk;
-                let end = (start + chunk).min(len);
-                slot[0] = T::dot_contiguous(&a[start..end], &b[start..end]);
-            });
-            let mut sum = T::zero();
-            for &v in &partials[..actual] {
-                sum += v;
-            }
-            return Ok(sum);
-        }
-        Ok(T::dot_contiguous(&self.data, &rhs.data))
+        Ok(dot_slices(&self.data, &rhs.data))
     }
 
     /// Outer product `u * v^T` from two 1D slices, returning an `u.len() × v.len()` matrix.
@@ -793,10 +785,33 @@ impl<T: Ring> Matrix<T> {
     pub fn outer(u: &[T], v: &[T]) -> Self {
         let m = u.len();
         let n = v.len();
-        let mut data = vec![T::zero(); m * n];
-        for (i, &ui) in u.iter().enumerate() {
-            T::scale_contiguous(ui, v, &mut data[i * n..(i + 1) * n]);
+        let total = m * n;
+        if total == 0 {
+            return Self {
+                rows: m,
+                cols: n,
+                data: Vec::new(),
+            };
         }
+        let pool = crate::thread_pool::global_pool();
+        let data = if total >= 65_536 && m >= 4 && pool.num_threads() > 1 {
+            let max_t = pool.num_threads().min(4);
+            let rows_per_task = m.div_ceil(max_t);
+            let chunk_elems = rows_per_task * n;
+            pool.parallel_init_vec_capped(max_t, total, chunk_elems, |tid, writer| {
+                let r_start = tid * rows_per_task;
+                let r_end = (r_start + rows_per_task).min(m);
+                for &ui in &u[r_start..r_end] {
+                    writer.write_mapped(v, |vj| ui * vj);
+                }
+            })
+        } else {
+            let mut data = Vec::with_capacity(total);
+            for &ui in u {
+                data.extend(v.iter().map(|&vj| ui * vj));
+            }
+            data
+        };
         Self {
             rows: m,
             cols: n,
@@ -815,13 +830,66 @@ impl<T: Ring> Matrix<T> {
 
     /// Matrix-vector product `self * rhs` (`(m × n) * (n × 1) -> ColVector(m)`).
     ///
+    /// Uses a dedicated row-wise 4-row fused SIMD dot-product kernel (parallelized across
+    /// output row slabs for large matrices) rather than general matrix-matrix packing.
+    ///
     /// # Errors
     /// Returns [`MatrixError::DimensionMismatch`] if `self.cols() != rhs.len()`.
-    #[inline]
     pub fn mul_col(&self, rhs: &crate::ColVector<T>) -> Result<crate::ColVector<T>> {
-        Ok(crate::ColVector::from_matrix_unchecked(
-            self.matmul(rhs.as_matrix())?,
-        ))
+        let (rows, cols) = self.shape();
+        if cols != rhs.len() {
+            return Err(MatrixError::DimensionMismatch {
+                expected: (cols, 1),
+                actual: rhs.shape(),
+            });
+        }
+        if rows == 0 || cols == 0 {
+            return Ok(crate::ColVector::zeros(rows));
+        }
+
+        let mat = self.data.as_slice();
+        let vec = rhs.as_slice();
+        let mut out = vec![T::zero(); rows];
+
+        let compute_rows = |r_start: usize, dst: &mut [T]| {
+            let count = dst.len();
+            let mut local = 0usize;
+            while local + 4 <= count {
+                let row = r_start + local;
+                let base = row * cols;
+                let dots = T::dot4_contiguous(
+                    &mat[base..base + cols],
+                    &mat[base + cols..base + 2 * cols],
+                    &mat[base + 2 * cols..base + 3 * cols],
+                    &mat[base + 3 * cols..base + 4 * cols],
+                    vec,
+                );
+                dst[local] = dots[0];
+                dst[local + 1] = dots[1];
+                dst[local + 2] = dots[2];
+                dst[local + 3] = dots[3];
+                local += 4;
+            }
+            while local < count {
+                let row = r_start + local;
+                let base = row * cols;
+                dst[local] = T::dot_contiguous(&mat[base..base + cols], vec);
+                local += 1;
+            }
+        };
+
+        let pool = crate::thread_pool::global_pool();
+        if rows * cols >= 65_536 && rows >= 16 && pool.num_threads() > 1 {
+            let n_chunks = pool.num_threads().min(rows / 4);
+            let chunk_rows = rows.div_ceil(n_chunks).div_ceil(4) * 4;
+            pool.parallel_for_chunks_mut(&mut out, chunk_rows, |tid, dst| {
+                compute_rows(tid * chunk_rows, dst);
+            });
+        } else {
+            compute_rows(0, &mut out);
+        }
+
+        Ok(crate::ColVector::from_vec(out))
     }
 
     /// High-performance matrix multiplication writing directly into pre-allocated `out`.
@@ -909,7 +977,7 @@ impl<T: Float> Matrix<T> {
     /// Frobenius (L2) norm `sqrt(sum_ij a_ij^2)`.
     #[must_use]
     pub fn norm_fro(&self) -> T {
-        T::dot_contiguous(&self.data, &self.data).sqrt()
+        dot_slices(&self.data, &self.data).sqrt()
     }
 
     /// Alias for Frobenius / Euclidean L2 norm.
@@ -956,6 +1024,31 @@ impl<T: Float> Matrix<T> {
         }
         Ok(self.sum() / T::from_usize(self.len()))
     }
+}
+
+/// Parallel SIMD dot product of two equal-length contiguous slices.
+#[inline]
+pub(crate) fn dot_slices<T: Ring>(a: &[T], b: &[T]) -> T {
+    debug_assert_eq!(a.len(), b.len());
+    let len = a.len();
+    let pool = crate::thread_pool::global_pool();
+    if len >= 131_072 && pool.num_threads() > 1 {
+        let n_chunks = pool.num_threads().min(16);
+        let chunk = len.div_ceil(n_chunks);
+        let actual = len.div_ceil(chunk);
+        let mut partials = [T::zero(); 16];
+        pool.parallel_for_chunks_mut(&mut partials[..actual], 1, |tid, slot| {
+            let start = tid * chunk;
+            let end = (start + chunk).min(len);
+            slot[0] = T::dot_contiguous(&a[start..end], &b[start..end]);
+        });
+        let mut sum = T::zero();
+        for &v in &partials[..actual] {
+            sum += v;
+        }
+        return sum;
+    }
+    T::dot_contiguous(a, b)
 }
 
 // ============================================================================

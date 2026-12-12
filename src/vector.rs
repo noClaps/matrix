@@ -447,16 +447,72 @@ impl<T: Ring> RowVector<T> {
                 actual: rhs.shape(),
             });
         }
-        Ok(T::dot_contiguous(self.as_slice(), rhs.as_slice()))
+        Ok(crate::matrix::dot_slices(self.as_slice(), rhs.as_slice()))
     }
 
     /// Vector-matrix product `self * rhs` (`(1 × m) * (m × n) -> RowVector(n)`).
     ///
+    /// Uses a dedicated column-chunked 4-row fused SIMD AXPY kernel (parallelized across
+    /// output column slabs for large matrices).
+    ///
     /// # Errors
     /// Returns [`MatrixError::DimensionMismatch`] if `self.len() != rhs.rows()`.
-    #[inline]
     pub fn mul_matrix(&self, rhs: &Matrix<T>) -> Result<Self> {
-        Ok(Self::from_matrix_unchecked(self.inner.matmul(rhs)?))
+        let (rows, cols) = rhs.shape();
+        if self.len() != rows {
+            return Err(MatrixError::DimensionMismatch {
+                expected: (self.len(), cols),
+                actual: rhs.shape(),
+            });
+        }
+        if rows == 0 || cols == 0 {
+            return Ok(Self::zeros(cols));
+        }
+
+        let vec = self.as_slice();
+        let mat = rhs.as_slice();
+        let mut out = vec![T::zero(); cols];
+
+        let compute_cols = |c_start: usize, dst: &mut [T]| {
+            let width = dst.len();
+            let mut row = 0usize;
+            while row + 4 <= rows {
+                let r0 = row * cols + c_start;
+                let r1 = (row + 1) * cols + c_start;
+                let r2 = (row + 2) * cols + c_start;
+                let r3 = (row + 3) * cols + c_start;
+                T::axpy4_contiguous(
+                    [vec[row], vec[row + 1], vec[row + 2], vec[row + 3]],
+                    &mat[r0..r0 + width],
+                    &mat[r1..r1 + width],
+                    &mat[r2..r2 + width],
+                    &mat[r3..r3 + width],
+                    dst,
+                );
+                row += 4;
+            }
+            while row < rows {
+                let xr = vec[row];
+                if !xr.is_zero() {
+                    let row_off = row * cols + c_start;
+                    T::axpy_contiguous(xr, &mat[row_off..row_off + width], dst);
+                }
+                row += 1;
+            }
+        };
+
+        let pool = crate::thread_pool::global_pool();
+        if rows * cols >= 65_536 && cols >= 64 && pool.num_threads() > 1 {
+            let n_chunks = pool.num_threads().min(cols / 32);
+            let chunk_cols = cols.div_ceil(n_chunks).div_ceil(16) * 16;
+            pool.parallel_for_chunks_mut(&mut out, chunk_cols, |tid, dst| {
+                compute_cols(tid * chunk_cols, dst);
+            });
+        } else {
+            compute_cols(0, &mut out);
+        }
+
+        Ok(Self::from_vec(out))
     }
 
     /// Vector-matrix product `self * rhs` with a [`SquareMatrix<T>`].
