@@ -560,13 +560,13 @@ pub trait Ring:
     ) {
         let len = y.len();
         assert!(r0.len() == len && r1.len() == len && r2.len() == len && r3.len() == len);
-        let (cy, ry) = y.as_chunks_mut::<4>();
-        let (c0, t0) = r0.as_chunks::<4>();
-        let (c1, t1) = r1.as_chunks::<4>();
-        let (c2, t2) = r2.as_chunks::<4>();
-        let (c3, t3) = r3.as_chunks::<4>();
+        let (cy, ry) = y.as_chunks_mut::<8>();
+        let (c0, t0) = r0.as_chunks::<8>();
+        let (c1, t1) = r1.as_chunks::<8>();
+        let (c2, t2) = r2.as_chunks::<8>();
+        let (c3, t3) = r3.as_chunks::<8>();
         for ((((yc, x0), x1), x2), x3) in cy.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
-            for k in 0..4 {
+            for k in 0..8 {
                 let mut yk = yc[k];
                 yk = a[0].mul_add(x0[k], yk);
                 yk = a[1].mul_add(x1[k], yk);
@@ -631,8 +631,7 @@ pub trait Ring:
     }
 
     /// Specialized 4×4 row-major matrix multiplication `lhs * rhs` (length-16 arrays)
-    /// using a pairwise tree `(a0*b0 + a1*b1) + (a2*b2 + a3*b3)` that auto-vectorizes
-    /// cleanly across architectures.
+    /// using 4-way FMA chains (16 SIMD instructions total across 4 independent rows).
     #[inline(always)]
     #[allow(clippy::inline_always)]
     #[must_use]
@@ -648,12 +647,94 @@ pub trait Ring:
             let a2 = lhs[i * 4 + 2];
             let a3 = lhs[i * 4 + 3];
             for j in 0..4 {
-                let lo = a1.mul_add(b1[j], a0 * b0[j]);
-                let hi = a3.mul_add(b3[j], a2 * b2[j]);
-                out[i * 4 + j] = lo + hi;
+                out[i * 4 + j] =
+                    a3.mul_add(b3[j], a2.mul_add(b2[j], a1.mul_add(b1[j], a0 * b0[j])));
             }
         }
         out
+    }
+
+    /// Computes `dst[r] = dot(mat[r * cols .. (r + 1) * cols], x)` for `r in 0..dst.len()`.
+    #[doc(hidden)]
+    #[inline]
+    fn matvec_row_slab(mat: &[Self], cols: usize, x: &[Self], dst: &mut [Self]) {
+        let rows = dst.len();
+        assert_eq!(x.len(), cols);
+        assert!(mat.len() >= rows * cols);
+        let mut local = 0usize;
+        while local + 4 <= rows {
+            let base = local * cols;
+            let dots = Self::dot4_contiguous(
+                &mat[base..base + cols],
+                &mat[base + cols..base + 2 * cols],
+                &mat[base + 2 * cols..base + 3 * cols],
+                &mat[base + 3 * cols..base + 4 * cols],
+                x,
+            );
+            dst[local] = dots[0];
+            dst[local + 1] = dots[1];
+            dst[local + 2] = dots[2];
+            dst[local + 3] = dots[3];
+            local += 4;
+        }
+        while local < rows {
+            let base = local * cols;
+            dst[local] = Self::dot_contiguous(&mat[base..base + cols], x);
+            local += 1;
+        }
+    }
+
+    /// Computes `sum_i a[i] * a[i]` for a contiguous slice.
+    #[doc(hidden)]
+    #[inline]
+    fn sum_sq_contiguous(a: &[Self]) -> Self {
+        Self::dot_contiguous(a, a)
+    }
+
+    /// Returns `true` when single-threaded [`Self::vecmat_row_slab`] uses a hardware
+    /// coprocessor fast path (e.g., Apple AMX `VECFP` broadcast) that outperforms multi-threading.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    fn vecmat_single_threaded_fast(_rows: usize, _cols: usize) -> bool {
+        false
+    }
+
+    /// Computes `dst[0..cols] += sum_{r=0..x.len()} x[r] * mat[r * cols .. (r + 1) * cols]`
+    /// (or overwrites `dst` when `accumulate` is `false`).
+    #[doc(hidden)]
+    #[inline]
+    fn vecmat_row_slab(x: &[Self], mat: &[Self], cols: usize, dst: &mut [Self], accumulate: bool) {
+        let rows = x.len();
+        assert_eq!(dst.len(), cols);
+        assert!(mat.len() >= rows * cols);
+        if !accumulate {
+            dst.fill(Self::zero());
+        }
+        let mut row = 0usize;
+        while row + 4 <= rows {
+            let r0 = row * cols;
+            let r1 = (row + 1) * cols;
+            let r2 = (row + 2) * cols;
+            let r3 = (row + 3) * cols;
+            Self::axpy4_contiguous(
+                [x[row], x[row + 1], x[row + 2], x[row + 3]],
+                &mat[r0..r0 + cols],
+                &mat[r1..r1 + cols],
+                &mat[r2..r2 + cols],
+                &mat[r3..r3 + cols],
+                dst,
+            );
+            row += 4;
+        }
+        while row < rows {
+            let xr = x[row];
+            if !xr.is_zero() {
+                let row_off = row * cols;
+                Self::axpy_contiguous(xr, &mat[row_off..row_off + cols], dst);
+            }
+            row += 1;
+        }
     }
 
     /// GEMM micro-kernel height for `Complex<Self>`.

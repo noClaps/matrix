@@ -6,7 +6,6 @@
 
 use std::any::Any;
 use std::cell::UnsafeCell;
-use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -222,8 +221,8 @@ impl ThreadPool {
 
                     // SAFETY: Holding an active-worker count in `job_state` (acquired after
                     // caller's Release store of `OPEN_BIT`) guarantees `func_ptr` and `num_tasks`
-                    // remain valid until `_exit_guard` drops.
-                    let func_ptr = unsafe { *sh.meta.0.func_ptr.get() };
+                    // remain valid and immutable until `_exit_guard` drops.
+                    let func: &(dyn Fn(usize) + Sync) = unsafe { &*(*sh.meta.0.func_ptr.get()) };
                     let num_tasks = sh.meta.0.num_tasks.load(Ordering::Relaxed);
 
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -232,7 +231,7 @@ impl ThreadPool {
                             if task_id >= num_tasks {
                                 break;
                             }
-                            unsafe { (*func_ptr)(task_id) };
+                            func(task_id);
                         }
                     }));
                     if let Err(payload) = res {
@@ -443,9 +442,9 @@ impl ThreadPool {
         });
     }
 
-    /// Allocates a `Vec<T>` of length `len` without zero-filling and initializes it in parallel
-    /// across disjoint `chunk_size`-element [`ChunkWriter`] slabs using at most `max_threads`
-    /// participating threads.
+    /// Allocates a `Vec<T>` of length `len` and fills it in parallel across disjoint
+    /// `chunk_size`-element [`ChunkWriter`] slabs using at most `max_threads`
+    /// participating threads, avoiding an upfront zero-fill pass.
     ///
     /// # Panics
     /// Panics if `chunk_size == 0`, if `f` panics on any thread, or if any chunk fails to
@@ -479,9 +478,8 @@ impl ThreadPool {
                 writer.written
             );
         });
-        // SAFETY: `parallel_for_chunks_mut_capped` only returns normally if every chunk ran to
-        // completion without panicking (worker panics are propagated), and each chunk asserted
-        // `writer.written == chunk.len()` via sequential `MaybeUninit::write`.
+        // SAFETY: Every chunk covering `0..len` ran to completion and asserted
+        // `writer.written == expected`, so all `len` elements are initialized.
         unsafe {
             out.set_len(len);
         }
@@ -491,7 +489,7 @@ impl ThreadPool {
 
 /// Safe sequential initializer for a disjoint `&mut [MaybeUninit<T>]` chunk.
 pub(crate) struct ChunkWriter<'a, T> {
-    buf: &'a mut [MaybeUninit<T>],
+    buf: &'a mut [std::mem::MaybeUninit<T>],
     written: usize,
 }
 
@@ -556,6 +554,8 @@ fn dispatch_slice_chunks<'a, T, I, F>(
         run_stack!(8);
     } else if num_chunks <= 16 {
         run_stack!(16);
+    } else if num_chunks <= 32 {
+        run_stack!(32);
     } else if num_chunks <= 64 {
         run_stack!(64);
     } else {

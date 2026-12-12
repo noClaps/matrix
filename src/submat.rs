@@ -35,6 +35,15 @@ pub(crate) fn is_non_aliasing_strides(rows: usize, cols: usize, rs: usize, cs: u
     row_major_ok || col_major_ok
 }
 
+/// Advances a validated `NonNull<T>` pointer by `offset` elements within the same allocation.
+///
+/// Caller must guarantee `offset` lies within the bounds of the underlying allocation.
+#[inline]
+fn offset_nonnull<T>(ptr: NonNull<T>, offset: usize) -> NonNull<T> {
+    // SAFETY: All callers validate `(r0, c0)` / `second_offset` against parent view bounds.
+    unsafe { ptr.add(offset) }
+}
+
 /// Read-only 2D strided submatrix view backed by `NonNull<T>`.
 pub(crate) struct SubMatRef<'a, T> {
     ptr: NonNull<T>,
@@ -54,8 +63,7 @@ impl<T> Clone for SubMatRef<'_, T> {
 }
 
 // SAFETY: `SubMatRef<'a, T>` provides read-only access to `T` elements valid for `'a`,
-// mirroring `&'a [T]`'s `Send`/`Sync` bounds.
-unsafe impl<T: Sync> Send for SubMatRef<'_, T> {}
+// mirroring `&'a [T]`'s `Sync` bound.
 unsafe impl<T: Sync> Sync for SubMatRef<'_, T> {}
 
 impl<'a, T> SubMatRef<'a, T> {
@@ -175,8 +183,7 @@ impl<'a, T> SubMatRef<'a, T> {
                 _marker: PhantomData,
             };
         }
-        // SAFETY: `r0 < self.rows` and `c0 < self.cols`, so `(r0, c0)` is within the parent view.
-        let ptr = unsafe { self.ptr.add(r0 * self.rs + c0 * self.cs) };
+        let ptr = offset_nonnull(self.ptr, r0 * self.rs + c0 * self.cs);
         Self {
             ptr,
             rows,
@@ -246,9 +253,8 @@ pub(crate) struct SubMatMut<'a, T> {
 }
 
 // SAFETY: `SubMatMut<'a, T>` holds exclusive mutable access to its disjoint 2D elements
-// for `'a`, mirroring `&'a mut [T]`'s `Send`/`Sync` bounds.
+// for `'a`, mirroring `&'a mut [T]`'s `Send` bound.
 unsafe impl<T: Send> Send for SubMatMut<'_, T> {}
-unsafe impl<T: Sync> Sync for SubMatMut<'_, T> {}
 
 impl<'a, T> SubMatMut<'a, T> {
     /// Constructs a `SubMatMut` covering an entire owned [`Matrix`].
@@ -384,8 +390,7 @@ impl<'a, T> SubMatMut<'a, T> {
                 _marker: PhantomData,
             };
         }
-        // SAFETY: Subrectangle lies within the exclusively owned parent view.
-        let ptr = unsafe { self.ptr.add(r0 * self.rs + c0 * self.cs) };
+        let ptr = offset_nonnull(self.ptr, r0 * self.rs + c0 * self.cs);
         Self {
             ptr,
             rows,
@@ -423,9 +428,7 @@ impl<'a, T> SubMatMut<'a, T> {
             ptr: if r2 == 0 || c2 == 0 {
                 NonNull::dangling()
             } else {
-                // SAFETY: Non-aliasing parent view guarantees the two halves are strictly disjoint
-                // and `second_offset` points to the first element of the second half within bounds.
-                unsafe { self.ptr.add(second_offset) }
+                offset_nonnull(self.ptr, second_offset)
             },
             rows: r2,
             cols: c2,

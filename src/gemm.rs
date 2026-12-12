@@ -137,11 +137,7 @@ pub(crate) fn gemm_sub<T: Ring>(
     // ~300+ GF/s f64, so 128×128 runs fastest single-threaded and 256×256+ runs on 4-8 cores.
     // Non-AMX types (i32, Complex<f64>, other architectures) keep the 64³ threshold.
     let par_thresh: u128 = if T::GEMM_DIRECT_B {
-        if std::mem::size_of::<T>() == 4 {
-            260 * 260 * 260
-        } else {
-            200 * 200 * 200
-        }
+        260 * 260 * 260
     } else {
         64 * 64 * 64
     };

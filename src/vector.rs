@@ -473,43 +473,60 @@ impl<T: Ring> RowVector<T> {
         let mat = rhs.as_slice();
         let mut out = vec![T::zero(); cols];
 
-        let compute_cols = |c_start: usize, dst: &mut [T]| {
-            let width = dst.len();
-            let mut row = 0usize;
-            while row + 4 <= rows {
-                let r0 = row * cols + c_start;
-                let r1 = (row + 1) * cols + c_start;
-                let r2 = (row + 2) * cols + c_start;
-                let r3 = (row + 3) * cols + c_start;
-                T::axpy4_contiguous(
-                    [vec[row], vec[row + 1], vec[row + 2], vec[row + 3]],
-                    &mat[r0..r0 + width],
-                    &mat[r1..r1 + width],
-                    &mat[r2..r2 + width],
-                    &mat[r3..r3 + width],
-                    dst,
-                );
-                row += 4;
-            }
-            while row < rows {
-                let xr = vec[row];
-                if !xr.is_zero() {
-                    let row_off = row * cols + c_start;
-                    T::axpy_contiguous(xr, &mat[row_off..row_off + width], dst);
-                }
-                row += 1;
-            }
-        };
-
         let pool = crate::thread_pool::global_pool();
-        if rows * cols >= 65_536 && cols >= 64 && pool.num_threads() > 1 {
-            let n_chunks = pool.num_threads().min(cols / 32);
-            let chunk_cols = cols.div_ceil(n_chunks).div_ceil(16) * 16;
-            pool.parallel_for_chunks_mut(&mut out, chunk_cols, |tid, dst| {
-                compute_cols(tid * chunk_cols, dst);
+        if !T::vecmat_single_threaded_fast(rows, cols)
+            && rows * cols >= 65_536
+            && rows >= 32
+            && cols <= 4096
+            && pool.num_threads() > 1
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let n_workers = pool.num_threads().min(rows / 16).max(1);
+            let rows_per_slab = (rows / (n_workers * 8)).clamp(16, 64).div_ceil(8) * 8;
+            let n_slabs = rows.div_ceil(rows_per_slab);
+            let next_slab = AtomicUsize::new(0);
+            T::with_gemm_b_scratch(n_workers * cols, |partials| {
+                pool.parallel_for_chunks_mut(partials, cols, |_wid, dst| {
+                    let mut had_any = false;
+                    loop {
+                        let s = next_slab.fetch_add(1, Ordering::Relaxed);
+                        if s >= n_slabs {
+                            break;
+                        }
+                        let r_start = s * rows_per_slab;
+                        let r_end = (r_start + rows_per_slab).min(rows);
+                        T::vecmat_row_slab(
+                            &vec[r_start..r_end],
+                            &mat[r_start * cols..r_end * cols],
+                            cols,
+                            dst,
+                            had_any,
+                        );
+                        had_any = true;
+                    }
+                    if !had_any {
+                        dst.fill(T::zero());
+                    }
+                });
+                let mut slabs = partials.chunks_exact(cols);
+                if let Some(first) = slabs.next() {
+                    out.copy_from_slice(first);
+                    for slab in slabs {
+                        let (oc, orem) = out.as_chunks_mut::<8>();
+                        let (sc, srem) = slab.as_chunks::<8>();
+                        for (o, s) in oc.iter_mut().zip(sc) {
+                            for i in 0..8 {
+                                o[i] += s[i];
+                            }
+                        }
+                        for (o, &s) in orem.iter_mut().zip(srem) {
+                            *o += s;
+                        }
+                    }
+                }
             });
         } else {
-            compute_cols(0, &mut out);
+            T::vecmat_row_slab(vec, mat, cols, &mut out, false);
         }
 
         Ok(Self::from_vec(out))

@@ -795,8 +795,8 @@ impl<T: Ring> Matrix<T> {
         }
         let pool = crate::thread_pool::global_pool();
         let data = if total >= 65_536 && m >= 4 && pool.num_threads() > 1 {
-            let max_t = pool.num_threads().min(4);
-            let rows_per_task = m.div_ceil(max_t);
+            let max_t = pool.num_threads();
+            let rows_per_task = m.div_ceil(max_t * 2).max(1);
             let chunk_elems = rows_per_task * n;
             pool.parallel_init_vec_capped(max_t, total, chunk_elems, |tid, writer| {
                 let r_start = tid * rows_per_task;
@@ -853,35 +853,20 @@ impl<T: Ring> Matrix<T> {
 
         let compute_rows = |r_start: usize, dst: &mut [T]| {
             let count = dst.len();
-            let mut local = 0usize;
-            while local + 4 <= count {
-                let row = r_start + local;
-                let base = row * cols;
-                let dots = T::dot4_contiguous(
-                    &mat[base..base + cols],
-                    &mat[base + cols..base + 2 * cols],
-                    &mat[base + 2 * cols..base + 3 * cols],
-                    &mat[base + 3 * cols..base + 4 * cols],
-                    vec,
-                );
-                dst[local] = dots[0];
-                dst[local + 1] = dots[1];
-                dst[local + 2] = dots[2];
-                dst[local + 3] = dots[3];
-                local += 4;
-            }
-            while local < count {
-                let row = r_start + local;
-                let base = row * cols;
-                dst[local] = T::dot_contiguous(&mat[base..base + cols], vec);
-                local += 1;
-            }
+            T::matvec_row_slab(
+                &mat[r_start * cols..(r_start + count) * cols],
+                cols,
+                vec,
+                dst,
+            );
         };
 
         let pool = crate::thread_pool::global_pool();
         if rows * cols >= 65_536 && rows >= 16 && pool.num_threads() > 1 {
-            let n_chunks = pool.num_threads().min(rows / 4);
-            let chunk_rows = rows.div_ceil(n_chunks).div_ceil(4) * 4;
+            // Dynamic 32-row slabs across all threads (32 tasks for 1024 rows) to minimize
+            // lock overhead while letting fast P-cores steal more slabs than E-cores.
+            let target_chunks = (pool.num_threads() * 4).min(rows / 8).clamp(1, 32);
+            let chunk_rows = rows.div_ceil(target_chunks).div_ceil(8) * 8;
             pool.parallel_for_chunks_mut(&mut out, chunk_rows, |tid, dst| {
                 compute_rows(tid * chunk_rows, dst);
             });
@@ -977,7 +962,7 @@ impl<T: Float> Matrix<T> {
     /// Frobenius (L2) norm `sqrt(sum_ij a_ij^2)`.
     #[must_use]
     pub fn norm_fro(&self) -> T {
-        dot_slices(&self.data, &self.data).sqrt()
+        sum_sq_slice(&self.data).sqrt()
     }
 
     /// Alias for Frobenius / Euclidean L2 norm.
@@ -1026,17 +1011,52 @@ impl<T: Float> Matrix<T> {
     }
 }
 
+/// Parallel SIMD sum-of-squares of a contiguous slice (avoids AMX contention on L2-resident vectors).
+#[inline]
+pub(crate) fn sum_sq_slice<T: Ring>(a: &[T]) -> T {
+    if a.len() < 131_072 {
+        return T::sum_sq_contiguous(a);
+    }
+    let len = a.len();
+    let pool = crate::thread_pool::global_pool();
+    if pool.num_threads() > 1 {
+        let n_chunks = (pool.num_threads() * 4).min(64);
+        let chunk = len.div_ceil(n_chunks);
+        let actual = len.div_ceil(chunk);
+        let mut partials = [T::zero(); 64];
+        pool.parallel_for_chunks_mut(&mut partials[..actual], 1, |tid, slot| {
+            let start = tid * chunk;
+            let end = (start + chunk).min(len);
+            slot[0] = T::sum_sq_contiguous(&a[start..end]);
+        });
+        let mut acc = T::zero();
+        for &p in &partials[..actual] {
+            acc += p;
+        }
+        return acc;
+    }
+    T::sum_sq_contiguous(a)
+}
+
 /// Parallel SIMD dot product of two equal-length contiguous slices.
 #[inline]
 pub(crate) fn dot_slices<T: Ring>(a: &[T], b: &[T]) -> T {
     debug_assert_eq!(a.len(), b.len());
+    if a.len() < 131_072 {
+        return T::dot_contiguous(a, b);
+    }
+    dot_slices_parallel(a, b)
+}
+
+#[inline(never)]
+fn dot_slices_parallel<T: Ring>(a: &[T], b: &[T]) -> T {
     let len = a.len();
     let pool = crate::thread_pool::global_pool();
-    if len >= 131_072 && pool.num_threads() > 1 {
-        let n_chunks = pool.num_threads().min(16);
+    if pool.num_threads() > 1 {
+        let n_chunks = (pool.num_threads() * 4).min(64);
         let chunk = len.div_ceil(n_chunks);
         let actual = len.div_ceil(chunk);
-        let mut partials = [T::zero(); 16];
+        let mut partials = [T::zero(); 64];
         pool.parallel_for_chunks_mut(&mut partials[..actual], 1, |tid, slot| {
             let start = tid * chunk;
             let end = (start + chunk).min(len);

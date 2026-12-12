@@ -16,6 +16,7 @@
 
 use std::arch::asm;
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::kernels::pack_panel_safe;
 use crate::traits::{MicroTileMut, MicroTileRef, assert_packed_len};
@@ -33,6 +34,8 @@ struct AmxGuard {
     owned: bool,
 }
 
+const OP_SET: u32 = 0x0020_1220;
+const OP_CLR: u32 = 0x0020_1221;
 const OP_LDX: u32 = 0x0020_1000;
 const OP_LDY: u32 = 0x0020_1020;
 const OP_STY: u32 = 0x0020_1060;
@@ -41,8 +44,40 @@ const OP_LDZ: u32 = 0x0020_1080;
 const OP_STZ: u32 = 0x0020_10a0;
 const OP_FMA32: u32 = 0x0020_1180;
 const OP_FMA64: u32 = 0x0020_1140;
+const OP_VECFP: u32 = 0x0020_1260;
 
 impl AmxGuard {
+    #[inline(always)]
+    fn exec_raw<const OP: u32, const CTRL: bool>(operand: u64) {
+        // SAFETY: `src/amx.rs` is compiled only on `aarch64-apple-darwin` where EL0 AMX
+        // instructions are supported; `AMX_SET`/`AMX_CLR` (`CTRL == true`) ignore `x0`,
+        // and all data ops (`CTRL == false`) are invoked via `&self` with valid operands.
+        unsafe {
+            if CTRL {
+                asm!(
+                    "nop",
+                    "nop",
+                    "nop",
+                    ".word {op}",
+                    op = const OP,
+                    options(nostack, preserves_flags)
+                );
+            } else {
+                asm!(
+                    ".word {op}",
+                    op = const OP,
+                    in("x0") operand,
+                    options(nostack, preserves_flags)
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn ctrl<const OP: u32>() {
+        Self::exec_raw::<OP, true>(0);
+    }
+
     #[inline(always)]
     fn enter() -> Self {
         let already = AMX_ACTIVE.with(|c| {
@@ -54,64 +89,32 @@ impl AmxGuard {
             }
         });
         if !already {
-            // SAFETY: `src/amx.rs` is compiled only on `aarch64-apple-darwin` where EL0 AMX is supported.
-            unsafe {
-                asm!(
-                    "nop",
-                    "nop",
-                    "nop",
-                    ".word 0x00201220", // AMX_SET
-                    options(nostack, preserves_flags)
-                );
-            }
+            Self::ctrl::<OP_SET>();
         }
         Self { owned: !already }
     }
 
     #[inline(always)]
-    fn reg_op<const OP: u32>(&self, operand: u64) {
-        // SAFETY: `&self` proves AMX is active on this thread, and `OP` is a
-        // register-only AMX instruction (EXTRY/FMA32/FMA64) that never touches memory.
-        unsafe {
-            asm!(
-                ".word {op}",
-                op = const OP,
-                in("x0") operand,
-                options(nostack, preserves_flags)
-            );
-        }
+    fn exec_op<const OP: u32>(&self, operand: u64) {
+        Self::exec_raw::<OP, false>(operand);
     }
 
     #[inline(always)]
     fn load_pair<const OP: u32, T, const N: usize>(&self, reg_slot: u64, src: &[T; N]) {
         const { assert!(std::mem::size_of::<[T; N]>() == 128) };
-        let op = (1u64 << 62) | (reg_slot << 56) | ((src.as_ptr() as u64) & PTR_MASK);
-        // SAFETY: `&self` proves AMX is active; `src` is a valid shared reference to
-        // exactly 128 readable bytes; `OP` is a paired 128-byte AMX load (LDX/LDY/LDZ).
-        unsafe {
-            asm!(
-                ".word {op}",
-                op = const OP,
-                in("x0") op,
-                options(nostack, preserves_flags)
-            );
-        }
+        let ptr = src.as_ptr() as u64;
+        debug_assert_eq!(ptr & !PTR_MASK, 0);
+        let op = (1u64 << 62) | (reg_slot << 56) | ptr;
+        self.exec_op::<OP>(op);
     }
 
     #[inline(always)]
     fn store_pair<const OP: u32, T, const N: usize>(&self, reg_slot: u64, dst: &mut [T; N]) {
         const { assert!(std::mem::size_of::<[T; N]>() == 128) };
-        let op = (1u64 << 62) | (reg_slot << 56) | ((dst.as_mut_ptr() as u64) & PTR_MASK);
-        // SAFETY: `&self` proves AMX is active; `dst` is a valid exclusive reference to
-        // exactly 128 writable bytes; `OP` is a paired 128-byte AMX store (STY/STZ).
-        unsafe {
-            asm!(
-                ".word {op}",
-                op = const OP,
-                in("x0") op,
-                options(nostack, preserves_flags)
-            );
-        }
+        let ptr = dst.as_mut_ptr() as u64;
+        debug_assert_eq!(ptr & !PTR_MASK, 0);
+        let op = (1u64 << 62) | (reg_slot << 56) | ptr;
+        self.exec_op::<OP>(op);
     }
 
     #[inline(always)]
@@ -140,18 +143,30 @@ impl AmxGuard {
     }
 
     #[inline(always)]
+    fn stz_single<T, const N: usize>(&self, z_row: u64, dst: &mut [T; N]) {
+        const { assert!(std::mem::size_of::<[T; N]>() == 64) };
+        let op = (z_row << 56) | ((dst.as_mut_ptr() as u64) & PTR_MASK);
+        self.exec_op::<OP_STZ>(op);
+    }
+
+    #[inline(always)]
     fn extry(&self, operand: u64) {
-        self.reg_op::<OP_EXTRY>(operand);
+        self.exec_op::<OP_EXTRY>(operand);
     }
 
     #[inline(always)]
     fn fma32(&self, operand: u64) {
-        self.reg_op::<OP_FMA32>(operand);
+        self.exec_op::<OP_FMA32>(operand);
     }
 
     #[inline(always)]
     fn fma64(&self, operand: u64) {
-        self.reg_op::<OP_FMA64>(operand);
+        self.exec_op::<OP_FMA64>(operand);
+    }
+
+    #[inline(always)]
+    fn vecfp(&self, operand: u64) {
+        self.exec_op::<OP_VECFP>(operand);
     }
 }
 
@@ -159,16 +174,7 @@ impl Drop for AmxGuard {
     #[inline(always)]
     fn drop(&mut self) {
         if self.owned {
-            // SAFETY: Pairs with `AmxGuard::enter`.
-            unsafe {
-                asm!(
-                    "nop",
-                    "nop",
-                    "nop",
-                    ".word 0x00201221", // AMX_CLR
-                    options(nostack, preserves_flags)
-                );
-            }
+            Self::ctrl::<OP_CLR>();
             AMX_ACTIVE.with(|c| c.set(false));
         }
     }
@@ -240,7 +246,7 @@ pub(crate) fn pack_f64_panel<const N: usize>(rows: &[&[f64]], kc: usize, dst: &m
         assert!(r.len() >= kc);
     }
     let mut done = 0usize;
-    if N == 16 && (16..=128).contains(&kc) {
+    if N == 16 && kc >= 16 {
         let full_blks = kc / 16;
         let amx = AmxGuard::enter();
         let (dst_cols, _) = dst[..full_blks * 16 * 16].as_chunks_mut::<16>();
@@ -803,6 +809,409 @@ pub(crate) fn micro_f64_16x32_strided_b(
     } else {
         epilogue_f64_general(&amx, alpha, beta, c);
     }
+}
+
+/// Encodes an AMX vector-mode `fma64` operand (`Z[z_row][i] += X[i] * Y[i]`).
+#[inline(always)]
+const fn vec_fma64_op(y_off_bytes: u64, x_off_bytes: u64, z_row: u64, z_skip: bool) -> u64 {
+    (1u64 << 63)
+        | y_off_bytes
+        | (x_off_bytes << 10)
+        | (z_row << 20)
+        | if z_skip { 1u64 << 27 } else { 0 }
+}
+
+/// Builds an AMX `vecfp` 4×-repeated `f64` FMA operand (Apple M2+):
+/// accumulates `X[reg..reg+4] * Y[reg..reg+4]` into `Z[z_base], Z[z_base+16], Z[z_base+32], Z[z_base+48]`.
+#[inline(always)]
+const fn vecfp_f64_4x_op(reg_base: u64, z_base: u64) -> u64 {
+    let off = reg_base * 64;
+    (7u64 << 42) | (1u64 << 31) | (1u64 << 25) | (z_base << 20) | (off << 10) | off
+}
+
+/// Probes once whether the current Apple Silicon CPU supports M2+ `vecfp` 4× repetition.
+#[inline(always)]
+pub(crate) fn has_vecfp_4x() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    has_vecfp_4x_slow(&STATE)
+}
+
+#[cold]
+#[inline(never)]
+fn has_vecfp_4x_slow(state: &AtomicU8) -> bool {
+    let ones = [1.0f64; 16];
+    let mut out = [0.0f64; 16];
+    let amx = AmxGuard::enter();
+    if !amx.owned {
+        return false;
+    }
+    amx.ldx_pair(0, &ones);
+    amx.ldy_pair(0, &ones);
+    amx.ldx_pair(2, &ones);
+    amx.ldy_pair(2, &ones);
+    amx.vecfp(vecfp_f64_4x_op(0, 0));
+    amx.stz_pair(16, &mut out);
+    let supported = out[0] == 1.0 && out[7] == 1.0;
+    state.store(if supported { 2 } else { 1 }, Ordering::Relaxed);
+    supported
+}
+
+/// Cold M1 / nested-AMX fallback for `dot_f64_amx` using safe `AmxGuard` wrappers.
+#[cold]
+#[inline(never)]
+fn dot_f64_amx_fallback(ca64: &[[f64; 64]], cb64: &[[f64; 64]]) -> f64 {
+    #[repr(align(128))]
+    struct AlignedZ([[f64; 16]; 4]);
+
+    const F0: u64 = vec_fma64_op(0, 0, 0, false);
+    const F1: u64 = vec_fma64_op(64, 64, 1, false);
+    const F2: u64 = vec_fma64_op(128, 128, 2, false);
+    const F3: u64 = vec_fma64_op(192, 192, 3, false);
+    const F4: u64 = vec_fma64_op(256, 256, 4, false);
+    const F5: u64 = vec_fma64_op(320, 320, 5, false);
+    const F6: u64 = vec_fma64_op(384, 384, 6, false);
+    const F7: u64 = vec_fma64_op(448, 448, 7, false);
+
+    let amx = AmxGuard::enter();
+    let mut first = !amx.owned;
+    for (a64, b64) in ca64.iter().zip(cb64.iter()) {
+        let a4 = a64.as_chunks::<16>().0;
+        let b4 = b64.as_chunks::<16>().0;
+        amx.ldx_pair(0, &a4[0]);
+        amx.ldy_pair(0, &b4[0]);
+        amx.ldx_pair(2, &a4[1]);
+        amx.ldy_pair(2, &b4[1]);
+        if first {
+            amx.fma64(vec_fma64_op(0, 0, 0, true));
+            amx.fma64(vec_fma64_op(64, 64, 1, true));
+            amx.ldx_pair(4, &a4[2]);
+            amx.ldy_pair(4, &b4[2]);
+            amx.fma64(vec_fma64_op(128, 128, 2, true));
+            amx.fma64(vec_fma64_op(192, 192, 3, true));
+            amx.ldx_pair(6, &a4[3]);
+            amx.ldy_pair(6, &b4[3]);
+            amx.fma64(vec_fma64_op(256, 256, 4, true));
+            amx.fma64(vec_fma64_op(320, 320, 5, true));
+            amx.fma64(vec_fma64_op(384, 384, 6, true));
+            amx.fma64(vec_fma64_op(448, 448, 7, true));
+            first = false;
+        } else {
+            amx.fma64(F0);
+            amx.fma64(F1);
+            amx.ldx_pair(4, &a4[2]);
+            amx.ldy_pair(4, &b4[2]);
+            amx.fma64(F2);
+            amx.fma64(F3);
+            amx.ldx_pair(6, &a4[3]);
+            amx.ldy_pair(6, &b4[3]);
+            amx.fma64(F4);
+            amx.fma64(F5);
+            amx.fma64(F6);
+            amx.fma64(F7);
+        }
+    }
+
+    let mut z = AlignedZ([[0.0; 16]; 4]);
+    amx.stz_pair(0, &mut z.0[0]);
+    amx.stz_pair(2, &mut z.0[1]);
+    amx.stz_pair(4, &mut z.0[2]);
+    amx.stz_pair(6, &mut z.0[3]);
+
+    let mut s = [0.0f64; 8];
+    for i in 0..8 {
+        s[i] = (z.0[0][i] + z.0[0][i + 8])
+            + (z.0[1][i] + z.0[1][i + 8])
+            + (z.0[2][i] + z.0[2][i + 8])
+            + (z.0[3][i] + z.0[3][i + 8]);
+    }
+    ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]))
+}
+
+/// Apple AMX `f64` dot product using 128-byte paired `LDX`/`LDY` loads and M2+ 4×-repeated
+/// `VECFP` (with M1 `FMA64` vector-mode fallback), processing 64 `f64` elements per iteration.
+#[inline(never)]
+#[allow(clippy::too_many_lines)]
+pub(crate) fn dot_f64_amx(a: &[f64], b: &[f64]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let (ca64, ra64) = a.as_chunks::<64>();
+    let (cb64, rb64) = b.as_chunks::<64>();
+    let mut sum = 0.0f64;
+
+    if !ca64.is_empty() {
+        if has_vecfp_4x() && !AMX_ACTIVE.get() {
+            #[repr(align(128))]
+            struct AlignedZ(std::mem::MaybeUninit<[[f64; 16]; 4]>);
+
+            const V0: u64 = vecfp_f64_4x_op(0, 0);
+            const V1: u64 = vecfp_f64_4x_op(4, 1);
+            const P0: u64 = 1u64 << 62;
+            const P2: u64 = (1u64 << 62) | (2u64 << 56);
+            const P4: u64 = (1u64 << 62) | (4u64 << 56);
+            const P6: u64 = (1u64 << 62) | (6u64 << 56);
+
+            let ap = ca64.as_ptr() as u64;
+            let bp = cb64.as_ptr() as u64;
+            let mut z = AlignedZ(std::mem::MaybeUninit::uninit());
+
+            // SAFETY: `AMX_ACTIVE` is false and `has_vecfp_4x()` verified M2+ `vecfp` 4×;
+            // `ca64` and `cb64` each contain `ca64.len()` contiguous 512-byte chunks, and
+            // `z` is a 128-byte aligned 512-byte buffer completely initialized by the 4 `stz`
+            // pair stores. `AMX_SET` is paired with `AmxGuard::ctrl::<OP_CLR>()` immediately
+            // after reading `z`.
+            let z = unsafe {
+                asm!(
+                    "nop", "nop", "nop", ".word 0x00201220", // AMX_SET
+                    // Prologue: load X0..X3, Y0..Y3 from pre-tagged pointers x0..x1, x4..x5
+                    ".word 0x00201000", // ldx x0 (ap0 -> X0..X1)
+                    ".word 0x00201024", // ldy x4 (bp0 -> Y0..Y1)
+                    ".word 0x00201001", // ldx x1 (ap2 -> X2..X3)
+                    ".word 0x00201025", // ldy x5 (bp2 -> Y2..Y3)
+                    "add x0, x0, #512",
+                    "add x4, x4, #512",
+                    "add x1, x1, #512",
+                    "add x5, x5, #512",
+                    "subs x10, x10, #1",
+                    "b.eq 3f",
+                    "1:",
+                    ".word 0x00201002", // ldx x2 (ap4 -> X4..X5)
+                    ".word 0x00201026", // ldy x6 (bp4 -> Y4..Y5)
+                    ".word 0x00201268", // vecfp x8 (V0 -> Z0,16,32,48)
+                    ".word 0x00201003", // ldx x3 (ap6 -> X6..X7)
+                    ".word 0x00201027", // ldy x7 (bp6 -> Y6..Y7)
+                    "add x2, x2, #512",
+                    "add x6, x6, #512",
+                    "add x3, x3, #512",
+                    "add x7, x7, #512",
+                    ".word 0x00201000", // ldx x0 (ap0 -> X0..X1)
+                    ".word 0x00201024", // ldy x4 (bp0 -> Y0..Y1)
+                    ".word 0x00201269", // vecfp x9 (V1 -> Z1,17,33,49)
+                    ".word 0x00201001", // ldx x1 (ap2 -> X2..X3)
+                    ".word 0x00201025", // ldy x5 (bp2 -> Y2..Y3)
+                    "add x0, x0, #512",
+                    "add x4, x4, #512",
+                    "add x1, x1, #512",
+                    "add x5, x5, #512",
+                    "subs x10, x10, #1",
+                    "b.ne 1b",
+                    "3:",
+                    ".word 0x00201002", // ldx x2 (ap4 -> X4..X5)
+                    ".word 0x00201026", // ldy x6 (bp4 -> Y4..Y5)
+                    ".word 0x00201268", // vecfp x8 (V0)
+                    ".word 0x00201003", // ldx x3 (ap6 -> X6..X7)
+                    ".word 0x00201027", // ldy x7 (bp6 -> Y6..Y7)
+                    ".word 0x00201269", // vecfp x9 (V1)
+                    // Store Z0..1, Z16..17, Z32..33, Z48..49
+                    "movk x11, #0x4000, lsl #48", ".word 0x002010ab",
+                    "add x11, x11, #128",
+                    "movk x11, #0x5000, lsl #48", ".word 0x002010ab",
+                    "add x11, x11, #128",
+                    "movk x11, #0x6000, lsl #48", ".word 0x002010ab",
+                    "add x11, x11, #128",
+                    "movk x11, #0x7000, lsl #48", ".word 0x002010ab",
+                    inout("x0") (ap | P0) => _,
+                    inout("x1") ((ap + 128) | P2) => _,
+                    inout("x2") ((ap + 256) | P4) => _,
+                    inout("x3") ((ap + 384) | P6) => _,
+                    inout("x4") (bp | P0) => _,
+                    inout("x5") ((bp + 128) | P2) => _,
+                    inout("x6") ((bp + 256) | P4) => _,
+                    inout("x7") ((bp + 384) | P6) => _,
+                    in("x8") V0,
+                    in("x9") V1,
+                    inout("x10") ca64.len() => _,
+                    inout("x11") z.0.as_mut_ptr() => _,
+                    options(nostack)
+                );
+                z.0.assume_init()
+            };
+
+            // Read `z` BEFORE `AMX_CLR` (`AMX_CLR` before CPU reads `z` stalls ~220 ns on M2).
+            let mut s = [0.0f64; 8];
+            for i in 0..8 {
+                s[i] = (z[0][i] + z[0][i + 8])
+                    + (z[1][i] + z[1][i + 8])
+                    + (z[2][i] + z[2][i + 8])
+                    + (z[3][i] + z[3][i + 8]);
+            }
+            sum = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+            AmxGuard::ctrl::<OP_CLR>();
+        } else {
+            sum = dot_f64_amx_fallback(ca64, cb64);
+        }
+    }
+
+    if !ra64.is_empty() {
+        let (ca16, ra16) = ra64.as_chunks::<16>();
+        let (cb16, rb16) = rb64.as_chunks::<16>();
+        for (xa, xb) in ca16.iter().zip(cb16.iter()) {
+            for i in 0..16 {
+                sum = xa[i].mul_add(xb[i], sum);
+            }
+        }
+        for (&x, &y) in ra16.iter().zip(rb16.iter()) {
+            sum = x.mul_add(y, sum);
+        }
+    }
+    sum
+}
+
+/// Apple AMX `f64` vector-matrix product (`out = x * mat`) using M2+ 4×-repeated `VECFP`
+/// with Mode 7 (`Y` lane #0 broadcast), holding 512 output `f64`s (64 Z-rows) in `Z` across
+/// all rows with zero intermediate `out` traffic and zero new `unsafe` blocks.
+///
+/// Returns `true` if handled via AMX, or `false` if the caller should fall back to NEON.
+#[inline]
+#[allow(clippy::too_many_lines)]
+pub(crate) fn vecmat_f64_amx(x: &[f64], mat: &[f64], cols: usize, dst: &mut [f64]) -> bool {
+    const fn op4_bcast(x_reg: u64, z_base: u64) -> u64 {
+        (7u64 << 42)
+            | (7u64 << 32)
+            | (1u64 << 31)
+            | (1u64 << 25)
+            | (z_base << 20)
+            | ((x_reg * 64) << 10)
+    }
+    const O0: u64 = op4_bcast(0, 0);
+    const O1: u64 = op4_bcast(4, 1);
+    const O2: u64 = op4_bcast(0, 2);
+    const O3: u64 = op4_bcast(4, 3);
+    const O4: u64 = op4_bcast(0, 4);
+    const O5: u64 = op4_bcast(4, 5);
+    const O6: u64 = op4_bcast(0, 6);
+    const O7: u64 = op4_bcast(4, 7);
+    const O8: u64 = op4_bcast(0, 8);
+    const O9: u64 = op4_bcast(4, 9);
+    const O10: u64 = op4_bcast(0, 10);
+    const O11: u64 = op4_bcast(4, 11);
+    const O12: u64 = op4_bcast(0, 12);
+    const O13: u64 = op4_bcast(4, 13);
+    const O14: u64 = op4_bcast(0, 14);
+    const O15: u64 = op4_bcast(4, 15);
+
+    #[inline(always)]
+    fn accum_row_512(amx: &AmxGuard, row512: &[f64; 512], y_off: u64) {
+        let c = row512.as_chunks::<16>().0;
+        amx.ldx_pair(0, &c[0]);
+        amx.ldx_pair(2, &c[1]);
+        amx.ldx_pair(4, &c[2]);
+        amx.vecfp(O0 | y_off);
+        amx.ldx_pair(6, &c[3]);
+        amx.ldx_pair(0, &c[4]);
+        amx.vecfp(O1 | y_off);
+        amx.ldx_pair(2, &c[5]);
+        amx.ldx_pair(4, &c[6]);
+        amx.vecfp(O2 | y_off);
+        amx.ldx_pair(6, &c[7]);
+        amx.ldx_pair(0, &c[8]);
+        amx.vecfp(O3 | y_off);
+        amx.ldx_pair(2, &c[9]);
+        amx.ldx_pair(4, &c[10]);
+        amx.vecfp(O4 | y_off);
+        amx.ldx_pair(6, &c[11]);
+        amx.ldx_pair(0, &c[12]);
+        amx.vecfp(O5 | y_off);
+        amx.ldx_pair(2, &c[13]);
+        amx.ldx_pair(4, &c[14]);
+        amx.vecfp(O6 | y_off);
+        amx.ldx_pair(6, &c[15]);
+        amx.ldx_pair(0, &c[16]);
+        amx.vecfp(O7 | y_off);
+        amx.ldx_pair(2, &c[17]);
+        amx.ldx_pair(4, &c[18]);
+        amx.vecfp(O8 | y_off);
+        amx.ldx_pair(6, &c[19]);
+        amx.ldx_pair(0, &c[20]);
+        amx.vecfp(O9 | y_off);
+        amx.ldx_pair(2, &c[21]);
+        amx.ldx_pair(4, &c[22]);
+        amx.vecfp(O10 | y_off);
+        amx.ldx_pair(6, &c[23]);
+        amx.ldx_pair(0, &c[24]);
+        amx.vecfp(O11 | y_off);
+        amx.ldx_pair(2, &c[25]);
+        amx.ldx_pair(4, &c[26]);
+        amx.vecfp(O12 | y_off);
+        amx.ldx_pair(6, &c[27]);
+        amx.ldx_pair(0, &c[28]);
+        amx.vecfp(O13 | y_off);
+        amx.ldx_pair(2, &c[29]);
+        amx.ldx_pair(4, &c[30]);
+        amx.vecfp(O14 | y_off);
+        amx.ldx_pair(6, &c[31]);
+        amx.vecfp(O15 | y_off);
+    }
+
+    let rows = x.len();
+    if rows < 64 || cols < 512 || !has_vecfp_4x() || AMX_ACTIVE.get() {
+        return false;
+    }
+    assert_eq!(dst.len(), cols);
+    assert!(mat.len() >= rows * cols);
+
+    let (x64s, x_rem) = x.as_chunks::<64>();
+    let mut c0 = 0usize;
+    while c0 + 512 <= cols {
+        let amx = AmxGuard::enter();
+        for (blk, x64) in x64s.iter().enumerate() {
+            let x4 = x64.as_chunks::<16>().0;
+            amx.ldy_pair(0, &x4[0]);
+            amx.ldy_pair(2, &x4[1]);
+            amx.ldy_pair(4, &x4[2]);
+            amx.ldy_pair(6, &x4[3]);
+            let r_base = blk * 64;
+            for (ri, row) in mat[r_base * cols..(r_base + 64) * cols]
+                .chunks_exact(cols)
+                .enumerate()
+            {
+                let row512: &[f64; 512] = row[c0..c0 + 512].try_into().unwrap();
+                accum_row_512(&amx, row512, (ri as u64) * 8);
+            }
+        }
+        if !x_rem.is_empty() {
+            let mut x_tail = [0.0f64; 64];
+            x_tail[..x_rem.len()].copy_from_slice(x_rem);
+            let x4 = x_tail.as_chunks::<16>().0;
+            amx.ldy_pair(0, &x4[0]);
+            amx.ldy_pair(2, &x4[1]);
+            amx.ldy_pair(4, &x4[2]);
+            amx.ldy_pair(6, &x4[3]);
+            let r_base = x64s.len() * 64;
+            for ri in 0..x_rem.len() {
+                let off = (r_base + ri) * cols + c0;
+                let row512: &[f64; 512] = mat[off..off + 512].try_into().unwrap();
+                accum_row_512(&amx, row512, (ri as u64) * 8);
+            }
+        }
+        let dst_groups = dst[c0..c0 + 512].as_chunks_mut::<32>().0;
+        for (i, grp) in dst_groups.iter_mut().enumerate() {
+            let g8 = grp.as_chunks_mut::<8>().0;
+            let zi = i as u64;
+            amx.stz_single(zi, &mut g8[0]);
+            amx.stz_single(zi + 16, &mut g8[1]);
+            amx.stz_single(zi + 32, &mut g8[2]);
+            amx.stz_single(zi + 48, &mut g8[3]);
+        }
+        drop(amx);
+        c0 += 512;
+    }
+
+    if c0 < cols {
+        let rem_dst = &mut dst[c0..cols];
+        rem_dst.fill(0.0);
+        for (r, &xr) in x.iter().enumerate() {
+            if xr != 0.0 {
+                let row = &mat[r * cols + c0..r * cols + cols];
+                for (d, &a) in rem_dst.iter_mut().zip(row) {
+                    *d = xr.mul_add(a, *d);
+                }
+            }
+        }
+    }
+    true
 }
 
 /// `16×32` Apple AMX `f64` GEMM micro-kernel for packed `A` and packed `B`.

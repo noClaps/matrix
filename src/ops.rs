@@ -107,7 +107,7 @@ pub fn kronecker_views<T: Ring>(lhs: MatrixView<'_, T>, rhs: MatrixView<'_, T>) 
     let pool = global_pool();
     let out = if total >= 65_536 && lhs_rows >= 4 && pool.num_threads() > 1 {
         let max_t = pool.num_threads().min(2);
-        let num_tasks = (max_t * 2).min(lhs_rows);
+        let num_tasks = (max_t * 4).min(lhs_rows);
         let rows_per_task = lhs_rows.div_ceil(num_tasks);
         let chunk_elems = rows_per_task * rhs_rows * out_cols;
         pool.parallel_init_vec_capped(max_t, total, chunk_elems, |tid, writer| {
